@@ -23,7 +23,7 @@ import org.robolectric.annotation.Config
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
-@Config(application = Application::class)
+@Config(sdk = [34], application = Application::class)
 class TargetPortfolioManagerTest {
 
     private lateinit var db: TerBetDatabase
@@ -170,5 +170,33 @@ class TargetPortfolioManagerTest {
         val freshSplits = db.targetDao().getSplitsForTarget(freshDaily.id)
         assertEquals(2, freshSplits.size)
         assertTrue(freshSplits.all { it.currentAmount.compareTo(MoneyMath.ZERO) == 0 && it.status == "WAITING" })
+    }
+
+    @Test
+    fun seederCreatesNoDefaultSplitsAndSupportsMultiTargetTitleAndSplitDelete() = runTest {
+        TerBetDatabaseSeeder.seedIfEmpty(db)
+
+        // Fresh install should NOT have default multi-game target splits
+        val initialSplits = db.targetDao().getSplitsForTarget("target_daily_current")
+        assertTrue(initialSplits.isEmpty())
+
+        // User-created target with custom title coexists with existing daily target
+        val customTarget = manager.createTargetWithSplits(
+            timeframe = TargetTimeframe.DAILY,
+            targetAmount = MoneyMath.ngn(25000),
+            globalStopLoss = MoneyMath.ngn(6000),
+            splits = listOf(
+                SplitAllocationInput("FOOTBALL_COM", "SUPER_HERO", MoneyMath.ngn(12000), "strat_triggered_martingale")
+            ),
+            title = "Evening Sprint",
+            archivePrevious = false
+        )
+        assertEquals("Evening Sprint", db.targetDao().getTargetById(customTarget.id)?.title)
+        assertEquals(2, db.targetDao().getActiveTargets().count { it.timeframe == "DAILY" })
+
+        // Deleting a split removes it cleanly
+        val createdSplit = db.targetDao().getSplitsForTarget(customTarget.id).single()
+        db.targetDao().deleteSplit(createdSplit.id)
+        assertTrue(db.targetDao().getSplitsForTarget(customTarget.id).isEmpty())
     }
 }

@@ -124,7 +124,7 @@ dependencies {
   implementation(libs.sqlcipher.android)
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.geckoview)
-  // implementation(libs.coil.compose)
+  implementation(libs.coil.compose)
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
   // implementation(libs.firebase.firestore)

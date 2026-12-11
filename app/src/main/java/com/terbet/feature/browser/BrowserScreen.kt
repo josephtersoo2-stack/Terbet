@@ -557,25 +557,43 @@ fun BrowserScreen(
                                 }
                             }
 
-                            // Strategy selector + PAPER reset + REAL/PAPER toggle
-                            Row(
+                            // Strategy selector + REAL/PAPER toggle & Paper Reset (responsive 2-row layout)
+                            Column(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Box {
+                                Box(modifier = Modifier.fillMaxWidth()) {
                                     Surface(
                                         shape = RoundedCornerShape(8.dp),
                                         color = ext.surfaceInput,
                                         border = BorderStroke(1.dp, ext.borderSubtle),
-                                        modifier = Modifier.clickable { strategyMenuExpanded = true }
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { strategyMenuExpanded = true }
+                                            .testTag("hud_strategy_selector")
                                     ) {
-                                        Text(
-                                            text = "Rule: ${activeStrategy?.name ?: "Select"} ▾",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = ext.textPrimary,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                        )
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "Rule: ${activeStrategy?.name ?: "Select"}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = ext.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = "▾",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = ext.textSecondary
+                                            )
+                                        }
                                     }
                                     DropdownMenu(
                                         expanded = strategyMenuExpanded,
@@ -594,26 +612,10 @@ fun BrowserScreen(
                                 }
 
                                 Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    if (currentMode == ExecutionMode.PAPER) {
-                                        Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = ext.surfaceInput,
-                                            border = BorderStroke(1.dp, ext.borderSubtle),
-                                            modifier = Modifier
-                                                .clickable { onResetPaperWallet() }
-                                                .testTag("hud_reset_paper_wallet")
-                                        ) {
-                                            Text(
-                                                text = "₦50k ↺",
-                                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                                color = ext.textSecondary,
-                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)
-                                            )
-                                        }
-                                    }
                                     Row(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(50))
@@ -636,15 +638,38 @@ fun BrowserScreen(
                                                     .clickable {
                                                         if (activeTab != null) onSetExecutionMode(activeTab.tabId, mode)
                                                     }
-                                                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                                                    .testTag("hud_mode_${mode.name.lowercase()}")
+                                                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                                                    .testTag("hud_mode_${mode.name.lowercase()}"),
+                                                contentAlignment = Alignment.Center
                                             ) {
                                                 Text(
                                                     text = mode.label,
                                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                                    color = if (selected) Color.White else ext.textSecondary
+                                                    color = if (selected) Color.White else ext.textSecondary,
+                                                    maxLines = 1,
+                                                    softWrap = false
                                                 )
                                             }
+                                        }
+                                    }
+
+                                    if (currentMode == ExecutionMode.PAPER) {
+                                        Surface(
+                                            shape = RoundedCornerShape(50),
+                                            color = ext.surfaceInput,
+                                            border = BorderStroke(1.dp, ext.borderSubtle),
+                                            modifier = Modifier
+                                                .clickable { onResetPaperWallet() }
+                                                .testTag("hud_reset_paper_wallet")
+                                        ) {
+                                            Text(
+                                                text = "Reset ₦50k ↺",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                                color = ext.textSecondary,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                            )
                                         }
                                     }
                                 }
@@ -750,13 +775,13 @@ fun BrowserScreen(
                             // HUD Action Bar: Arm/Pause | OLED Dim | EMERGENCY STOP
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 OutlinedButton(
                                     onClick = onToggleBot,
                                     shape = RoundedCornerShape(12.dp),
                                     border = BorderStroke(1.dp, if (isBotRunning) ext.profitEmerald else ext.borderSubtle),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                                     modifier = Modifier
                                         .weight(0.95f)
                                         .height(48.dp)
@@ -765,12 +790,15 @@ fun BrowserScreen(
                                     Icon(
                                         imageVector = if (isBotRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                                         contentDescription = null,
-                                        modifier = Modifier.size(17.dp)
+                                        modifier = Modifier.size(16.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
                                     Text(
                                         text = if (isBotRunning) "Pause" else "Arm",
-                                        style = MaterialTheme.typography.labelLarge
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
 
@@ -778,19 +806,25 @@ fun BrowserScreen(
                                     onClick = onActivateOledDim,
                                     shape = RoundedCornerShape(12.dp),
                                     border = BorderStroke(1.dp, ext.borderSubtle),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                                     modifier = Modifier
-                                        .weight(1.05f)
+                                        .weight(1.15f)
                                         .height(48.dp)
                                         .testTag("hud_oled_dim_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.Bedtime,
                                         contentDescription = null,
-                                        modifier = Modifier.size(17.dp)
+                                        modifier = Modifier.size(15.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("OLED Dim", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = "OLED Dim",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
 
                                 Button(
@@ -800,22 +834,24 @@ fun BrowserScreen(
                                         contentColor = Color.White
                                     ),
                                     shape = RoundedCornerShape(12.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                                     modifier = Modifier
-                                        .weight(1.3f)
+                                        .weight(1.05f)
                                         .height(48.dp)
                                         .testTag("hud_emergency_stop_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.Warning,
                                         contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(15.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
                                     Text(
                                         text = "STOP",
-                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                        maxLines = 1
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }

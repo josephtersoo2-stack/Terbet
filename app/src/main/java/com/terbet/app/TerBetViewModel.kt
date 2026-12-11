@@ -60,6 +60,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.math.BigDecimal
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -789,17 +790,27 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // --- Targets & Splits ---
-    fun updateTargetGoalAmount(targetId: String, newAmount: BigDecimal) = viewModelScope.launch {
+    fun updateTargetGoal(targetId: String, newTitle: String, newAmount: BigDecimal) = viewModelScope.launch {
         val current = db.targetDao().getTargetById(targetId) ?: return@launch
+        val cleanTitle = newTitle.trim().ifBlank { current.title }
+        val cleanAmount = newAmount.max(MoneyMath.ngn(500))
         db.targetDao().updateTarget(
             current.copy(
-                targetAmount = newAmount.max(MoneyMath.ngn(500)),
+                title = cleanTitle,
+                targetAmount = cleanAmount,
                 syncedToCloud = 0,
                 updatedAt = System.currentTimeMillis()
             )
         )
         CloudSyncWorker.enqueueImmediate(app)
-        _syncFeedback.value = "Updated target goal to ${MoneyMath.formatNaira(newAmount)}"
+        _syncFeedback.value = "Updated target '${cleanTitle.ifBlank { current.timeframe }}' (${MoneyMath.formatNaira(cleanAmount)})"
+    }
+
+    fun deleteTarget(targetId: String) = viewModelScope.launch {
+        val current = db.targetDao().getTargetById(targetId) ?: return@launch
+        db.targetDao().deleteTarget(targetId)
+        CloudSyncWorker.enqueueImmediate(app)
+        _syncFeedback.value = "Deleted target '${current.title.ifBlank { current.timeframe }}'"
     }
 
     fun updateSplitAllocation(splitId: String, newAllocated: BigDecimal, newStatus: SplitStatus) = viewModelScope.launch {
@@ -814,19 +825,26 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         _syncFeedback.value = "Updated split allocation"
     }
 
+    fun deleteTargetSplit(splitId: String) = viewModelScope.launch {
+        db.targetDao().deleteSplit(splitId)
+        _syncFeedback.value = "Deleted target split"
+    }
+
     fun addTargetSplit(
+        targetId: String,
         providerId: String,
         gameName: String,
         allocatedAmount: BigDecimal,
         strategyId: String
     ) = viewModelScope.launch {
-        val dailyTargetId = uiState.value.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }?.id
+        val resolvedTargetId = targetId.takeIf { it.isNotBlank() }
+            ?: uiState.value.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }?.id
             ?: "target_daily_current"
         val cleanGameId = gameName.trim().uppercase().replace(Regex("[^A-Z0-9]+"), "_").ifBlank { "CRASH" }
         db.targetDao().upsertSplit(
             TargetSplitEntity(
                 id = "split_${UUID.randomUUID().toString().take(8)}",
-                targetId = dailyTargetId,
+                targetId = resolvedTargetId,
                 providerId = providerId,
                 gameId = cleanGameId,
                 allocatedAmount = allocatedAmount.max(MoneyMath.ngn(100)),
@@ -841,22 +859,29 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun createTargetWithSplits(
+        title: String,
         timeframe: TargetTimeframe,
         targetAmount: BigDecimal,
         globalStopLoss: BigDecimal,
-        splits: List<SplitAllocationInput>
+        splits: List<SplitAllocationInput>,
+        onCreated: (String) -> Unit = {}
     ) = viewModelScope.launch(Dispatchers.IO) {
-        container.targetPortfolioManager.createTargetWithSplits(
+        val created = container.targetPortfolioManager.createTargetWithSplits(
             timeframe = timeframe,
             targetAmount = targetAmount,
             globalStopLoss = globalStopLoss,
-            splits = splits
+            splits = splits,
+            title = title,
+            archivePrevious = false
         )
         if (timeframe == TargetTimeframe.DAILY) {
             container.preferencesRepository.setGlobalDailyStopLoss(globalStopLoss.max(MoneyMath.ngn(100)))
         }
         CloudSyncWorker.enqueueImmediate(app)
-        _syncFeedback.value = "Created ${timeframe.label} target (${MoneyMath.formatNaira(targetAmount)}) with ${splits.size} split(s)"
+        withContext(Dispatchers.Main) {
+            onCreated(created.id)
+        }
+        _syncFeedback.value = "Created '${created.title}' (${MoneyMath.formatNaira(created.targetAmount)})"
     }
 
     fun exportLedgerToUri(uri: Uri) = viewModelScope.launch(Dispatchers.IO) {
@@ -1215,6 +1240,7 @@ private fun StrategyConfig.toEntity(): StrategyEntity = StrategyEntity(
 
 private fun TargetWithSplitsRelation.toDomain(): TargetGoal = TargetGoal(
     id = target.id,
+    title = target.title,
     timeframe = runCatching { TargetTimeframe.valueOf(target.timeframe) }.getOrDefault(TargetTimeframe.DAILY),
     targetAmount = target.targetAmount,
     currentAmount = target.currentAmount,

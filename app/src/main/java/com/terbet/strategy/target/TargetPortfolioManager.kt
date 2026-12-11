@@ -56,15 +56,19 @@ class TargetPortfolioManager(
         targetAmount: BigDecimal,
         globalStopLoss: BigDecimal,
         splits: List<SplitAllocationInput>,
+        title: String = "",
+        archivePrevious: Boolean = true,
         nowMs: Long = System.currentTimeMillis()
     ): TargetEntity {
         val bounds = TargetTimeframeHelper.boundsFor(timeframe, nowMs)
         val cleanGoal = targetAmount.max(MoneyMath.ngn(500)).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
         val cleanStopLoss = globalStopLoss.max(MoneyMath.ngn(100)).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+        val cleanTitle = title.trim().ifBlank { "${timeframe.label} Profit Target" }
         val targetId = "target_${timeframe.name.lowercase()}_${UUID.randomUUID().toString().take(8)}"
 
         val parent = TargetEntity(
             id = targetId,
+            title = cleanTitle,
             timeframe = timeframe.name,
             targetAmount = cleanGoal,
             currentAmount = MoneyMath.ZERO,
@@ -92,7 +96,9 @@ class TargetPortfolioManager(
         }
 
         database.withTransaction {
-            database.targetDao().archiveTargetsForTimeframe(timeframe.name, nowMs)
+            if (archivePrevious) {
+                database.targetDao().archiveTargetsForTimeframe(timeframe.name, nowMs)
+            }
             database.targetDao().insertTargetWithSplits(parent, splitEntities)
 
             // Link existing tabs matching each split's provider + gameId so live bets credit the new split
@@ -130,6 +136,8 @@ class TargetPortfolioManager(
                     targetAmount = latest.targetAmount,
                     globalStopLoss = latest.globalStopLoss,
                     splits = nextInputs,
+                    title = latest.title,
+                    archivePrevious = true,
                     nowMs = nowMs
                 )
                 Log.i(TAG, "Rolled over expired ${timeframe.name} target (${latest.id}) for new WAT window")

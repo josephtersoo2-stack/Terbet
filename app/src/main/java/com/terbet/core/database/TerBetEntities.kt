@@ -33,6 +33,7 @@ data class StrategyEntity(
 @Entity(tableName = "targets")
 data class TargetEntity(
     @PrimaryKey val id: String,
+    val title: String = "",
     val timeframe: String,
     @ColumnInfo(name = "target_amount") val targetAmount: BigDecimal,
     @ColumnInfo(name = "current_amount") val currentAmount: BigDecimal,

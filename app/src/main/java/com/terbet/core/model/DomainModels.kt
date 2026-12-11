@@ -42,6 +42,7 @@ data class TargetSplit(
 
 data class TargetGoal(
     val id: String,
+    val title: String = "",
     val timeframe: TargetTimeframe,
     val targetAmount: BigDecimal,
     val currentAmount: BigDecimal,

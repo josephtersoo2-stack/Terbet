@@ -5,7 +5,9 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
+import androidx.room.migration.Migration
 import androidx.room.withTransaction
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.terbet.core.model.MoneyMath
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import java.math.BigDecimal
@@ -23,7 +25,7 @@ import java.util.concurrent.TimeUnit
         SportsbookSiteEntity::class,
         OtaSelectorCacheEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 @TypeConverters(TerBetTypeConverters::class)
@@ -85,6 +87,17 @@ abstract class TerBetDatabase : RoomDatabase() {
     companion object {
         const val DATABASE_NAME = "terbet_vault.db"
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE targets ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+                db.execSQL(
+                    "DELETE FROM target_splits " +
+                        "WHERE id IN ('split_super_hero', 'split_aviator', 'split_spacexy') " +
+                        "AND current_amount IN ('0', '0.0', '0.00')"
+                )
+            }
+        }
+
         fun createEncrypted(
             context: Context,
             passphraseBytes: ByteArray
@@ -100,6 +113,7 @@ abstract class TerBetDatabase : RoomDatabase() {
                 DATABASE_NAME
             )
                 .openHelperFactory(factory)
+                .addMigrations(MIGRATION_2_3)
                 .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()
         }
@@ -382,6 +396,7 @@ object TerBetDatabaseSeeder {
             db.targetDao().upsertTarget(
                 TargetEntity(
                     id = "target_daily_current",
+                    title = "Daily Profit Target",
                     timeframe = "DAILY",
                     targetAmount = MoneyMath.ngn(10000),
                     currentAmount = MoneyMath.ZERO,
@@ -396,6 +411,7 @@ object TerBetDatabaseSeeder {
             db.targetDao().upsertTarget(
                 TargetEntity(
                     id = "target_weekly_current",
+                    title = "Weekly Profit Target",
                     timeframe = "WEEKLY",
                     targetAmount = MoneyMath.ngn(50000),
                     currentAmount = MoneyMath.ZERO,
@@ -410,6 +426,7 @@ object TerBetDatabaseSeeder {
             db.targetDao().upsertTarget(
                 TargetEntity(
                     id = "target_monthly_current",
+                    title = "Monthly Profit Target",
                     timeframe = "MONTHLY",
                     targetAmount = MoneyMath.ngn(200000),
                     currentAmount = MoneyMath.ZERO,
@@ -419,46 +436,6 @@ object TerBetDatabaseSeeder {
                     status = "ACTIVE",
                     syncedToCloud = 0,
                     updatedAt = now
-                )
-            )
-            db.targetDao().upsertSplits(
-                listOf(
-                    TargetSplitEntity(
-                        id = "split_super_hero",
-                        targetId = "target_daily_current",
-                        providerId = "FOOTBALL_COM",
-                        gameId = "SUPER_HERO",
-                        allocatedAmount = MoneyMath.ngn(4000),
-                        currentAmount = MoneyMath.ZERO,
-                        strategyId = "strat_triggered_martingale",
-                        status = "WAITING",
-                        autoLockOnHit = 1,
-                        updatedAt = now
-                    ),
-                    TargetSplitEntity(
-                        id = "split_aviator",
-                        targetId = "target_daily_current",
-                        providerId = "SPORTYBET",
-                        gameId = "AVIATOR",
-                        allocatedAmount = MoneyMath.ngn(3500),
-                        currentAmount = MoneyMath.ZERO,
-                        strategyId = "strat_recovery_ladder",
-                        status = "WAITING",
-                        autoLockOnHit = 1,
-                        updatedAt = now
-                    ),
-                    TargetSplitEntity(
-                        id = "split_spacexy",
-                        targetId = "target_daily_current",
-                        providerId = "BET9JA",
-                        gameId = "SPACEXY",
-                        allocatedAmount = MoneyMath.ngn(2500),
-                        currentAmount = MoneyMath.ZERO,
-                        strategyId = "strat_dual_hedge",
-                        status = "WAITING",
-                        autoLockOnHit = 1,
-                        updatedAt = now
-                    )
                 )
             )
 
@@ -511,7 +488,7 @@ object TerBetDatabaseSeeder {
                     providerId = "FOOTBALL_COM",
                     gameId = "SUPER_HERO",
                     strategyId = "strat_triggered_martingale",
-                    targetSplitId = "split_super_hero",
+                    targetSplitId = null,
                     currentStep = 1,
                     currentStake = MoneyMath.ngn(100),
                     triggerStreakCount = 0,
@@ -532,7 +509,7 @@ object TerBetDatabaseSeeder {
                     providerId = "SPORTYBET",
                     gameId = "AVIATOR",
                     strategyId = "strat_recovery_ladder",
-                    targetSplitId = "split_aviator",
+                    targetSplitId = null,
                     currentStep = 1,
                     currentStake = MoneyMath.ngn(150),
                     triggerStreakCount = 0,
@@ -553,7 +530,7 @@ object TerBetDatabaseSeeder {
                     providerId = "BET9JA",
                     gameId = "SPACEXY",
                     strategyId = "strat_dual_hedge",
-                    targetSplitId = "split_spacexy",
+                    targetSplitId = null,
                     currentStep = 1,
                     currentStake = MoneyMath.ngn(200),
                     triggerStreakCount = 0,

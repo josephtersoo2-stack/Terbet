@@ -316,9 +316,11 @@ private fun TerBetRootHost(
                     TargetsAnalyticsScreen(
                         state = state,
                         onExportCsv = onExportCsvSaf,
-                        onUpdateTargetGoal = viewModel::updateTargetGoalAmount,
+                        onUpdateTargetGoal = viewModel::updateTargetGoal,
+                        onDeleteTarget = viewModel::deleteTarget,
                         onCreateTargetWithSplits = viewModel::createTargetWithSplits,
                         onUpdateSplit = viewModel::updateSplitAllocation,
+                        onDeleteSplit = viewModel::deleteTargetSplit,
                         onAddSplit = viewModel::addTargetSplit
                     )
                 }

@@ -44,15 +44,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
+import android.net.Uri
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.R
 import com.terbet.app.TerBetUiState
 import com.terbet.core.database.SportsbookSiteEntity
@@ -301,10 +307,15 @@ fun DashboardScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = stringResource(id = R.string.dashboard_todays_target),
+                        text = dailyTarget?.title?.takeIf { it.isNotBlank() }?.uppercase()
+                            ?: stringResource(id = R.string.dashboard_todays_target),
                         style = MaterialTheme.typography.labelMedium,
-                        color = ext.textSecondary
+                        color = ext.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
+                    Spacer(modifier = Modifier.width(8.dp))
                     StatusPill(
                         text = "${String.format("%.1f", pct)}%",
                         tone = PillTone.EMERALD
@@ -613,14 +624,39 @@ private fun SportsbookGridTile(
     modifier: Modifier = Modifier
 ) {
     val ext = TerBetThemeTokens.colors
+    val context = LocalContext.current
+    val fallbackLogoRes = remember(site.providerId) {
+        when (site.providerId.uppercase()) {
+            "FOOTBALL_COM" -> R.drawable.ic_logo_football_com
+            "SPORTYBET" -> R.drawable.ic_logo_sportybet
+            "BET9JA" -> R.drawable.ic_logo_bet9ja
+            else -> null
+        }
+    }
+    val logoUrl = remember(site.providerId, site.baseUrl) {
+        val rawHost = runCatching { Uri.parse(site.baseUrl).host.orEmpty() }.getOrDefault("")
+        val cleanDomain = when (site.providerId.uppercase()) {
+            "FOOTBALL_COM" -> "football.com"
+            "SPORTYBET" -> "sportybet.com"
+            "BET9JA" -> "bet9ja.com"
+            else -> rawHost.removePrefix("www.")
+        }
+        if (cleanDomain.isNotBlank()) {
+            "https://www.google.com/s2/favicons?domain=$cleanDomain&sz=128"
+        } else {
+            null
+        }
+    }
+    var imageFailed by remember(site.providerId, logoUrl) { mutableStateOf(false) }
+
     TerBetCard(
         modifier = modifier.testTag("sportsbook_tile_${site.providerId.lowercase()}"),
-        contentPadding = PaddingValues(14.dp),
+        contentPadding = PaddingValues(12.dp),
         onClick = onClick
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Box(
                 modifier = Modifier
@@ -630,18 +666,49 @@ private fun SportsbookGridTile(
                     .border(1.dp, ext.borderSubtle, RoundedCornerShape(10.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = site.logoKey.take(2),
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = ext.textPrimary
-                )
+                if (logoUrl != null && !imageFailed) {
+                    val fallbackPainter = fallbackLogoRes?.let { painterResource(id = it) }
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(logoUrl)
+                            .crossfade(true)
+                            .build(),
+                        contentDescription = "${site.displayName} logo",
+                        placeholder = fallbackPainter,
+                        error = fallbackPainter,
+                        contentScale = ContentScale.Crop,
+                        onError = {
+                            if (fallbackLogoRes == null) {
+                                imageFailed = true
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else if (fallbackLogoRes != null) {
+                    androidx.compose.foundation.Image(
+                        painter = painterResource(id = fallbackLogoRes),
+                        contentDescription = "${site.displayName} logo",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Text(
+                        text = site.logoKey.take(2),
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = ext.textPrimary
+                    )
+                }
             }
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 Text(
                     text = site.displayName,
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = ext.textPrimary,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
                 StatusPill(

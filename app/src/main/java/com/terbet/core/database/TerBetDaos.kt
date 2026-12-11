@@ -131,6 +131,12 @@ interface TargetDao {
         }
     }
 
+    @Query("DELETE FROM target_splits WHERE id = :splitId")
+    suspend fun deleteSplit(splitId: String)
+
+    @Query("DELETE FROM targets WHERE id = :targetId")
+    suspend fun deleteTarget(targetId: String)
+
     @Query("UPDATE targets SET synced_to_cloud = 1 WHERE id IN (:ids)")
     suspend fun markTargetsSynced(ids: List<String>)
 

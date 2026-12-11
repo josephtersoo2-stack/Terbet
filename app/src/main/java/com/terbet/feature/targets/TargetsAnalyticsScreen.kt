@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -25,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.TrackChanges
@@ -32,10 +35,12 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -81,13 +86,23 @@ import java.util.Calendar
 fun TargetsAnalyticsScreen(
     state: TerBetUiState,
     onExportCsv: () -> Unit,
-    onUpdateTargetGoal: (String, BigDecimal) -> Unit,
-    onCreateTargetWithSplits: (TargetTimeframe, BigDecimal, BigDecimal, List<SplitAllocationInput>) -> Unit,
+    onUpdateTargetGoal: (targetId: String, title: String, amount: BigDecimal) -> Unit,
+    onDeleteTarget: (targetId: String) -> Unit,
+    onCreateTargetWithSplits: (
+        title: String,
+        timeframe: TargetTimeframe,
+        targetAmount: BigDecimal,
+        globalStopLoss: BigDecimal,
+        splits: List<SplitAllocationInput>,
+        onCreated: (String) -> Unit
+    ) -> Unit,
     onUpdateSplit: (String, BigDecimal, SplitStatus) -> Unit,
-    onAddSplit: (providerId: String, gameName: String, allocatedAmount: BigDecimal, strategyId: String) -> Unit
+    onDeleteSplit: (String) -> Unit,
+    onAddSplit: (targetId: String, providerId: String, gameName: String, allocatedAmount: BigDecimal, strategyId: String) -> Unit
 ) {
     val ext = TerBetThemeTokens.colors
     var selectedTimeframe by remember { mutableStateOf(TargetTimeframe.DAILY) }
+    var selectedTargetId by remember { mutableStateOf<String?>(null) }
     var selectedMetricsMode by remember { mutableStateOf(ExecutionMode.REAL) }
     var editingTargetId by remember { mutableStateOf<String?>(null) }
     var editingSplit by remember { mutableStateOf<TargetSplit?>(null) }
@@ -95,9 +110,10 @@ fun TargetsAnalyticsScreen(
     var showNewTargetDialog by remember { mutableStateOf(false) }
     var inspectedHeatmapDay by remember { mutableStateOf<HeatmapDay?>(null) }
 
-    val activeTarget = state.targets.firstOrNull { it.timeframe == selectedTimeframe }
+    val timeframeTargets = state.targets.filter { it.timeframe == selectedTimeframe }
+    val activeTarget = timeframeTargets.firstOrNull { it.id == selectedTargetId }
+        ?: timeframeTargets.firstOrNull()
         ?: state.targets.firstOrNull()
-    val dailyTarget = state.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }
     val weeklyTarget = state.targets.firstOrNull { it.timeframe == TargetTimeframe.WEEKLY }
     val monthlyTarget = state.targets.firstOrNull { it.timeframe == TargetTimeframe.MONTHLY }
 
@@ -171,7 +187,10 @@ fun TargetsAnalyticsScreen(
                         options = TargetTimeframe.entries,
                         selected = selectedTimeframe,
                         labelProvider = { it.label },
-                        onSelect = { selectedTimeframe = it },
+                        onSelect = {
+                            selectedTimeframe = it
+                            selectedTargetId = null
+                        },
                         testTagPrefix = "timeframe"
                     )
                 }
@@ -196,9 +215,59 @@ fun TargetsAnalyticsScreen(
             }
         }
 
+        // 2b. Switchable Targets Strip (shows every target created for this timeframe)
+        if (timeframeTargets.size > 1) {
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    timeframeTargets.forEach { goal ->
+                        val isSelected = goal.id == activeTarget?.id
+                        val chipTitle = goal.title.ifBlank { "${goal.timeframe.label} Target" }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (isSelected) ext.profitPillBg else ext.surfaceInput,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSelected) ext.profitEmerald else ext.borderSubtle
+                            ),
+                            modifier = Modifier
+                                .clickable { selectedTargetId = goal.id }
+                                .testTag("target_chip_${goal.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = chipTitle,
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                    ),
+                                    color = if (isSelected) ext.profitEmerald else ext.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = MoneyMath.formatCompactNaira(goal.targetAmount),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                    color = ext.textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 3. Active Profit Target Hero Card
         if (activeTarget != null) {
             item {
+                val displayTitle = activeTarget.title.ifBlank { "${selectedTimeframe.label} Profit Target" }
                 val targetPillText = when (activeTarget.status) {
                     TargetStatus.COMPLETED -> "Completed"
                     TargetStatus.FAILED -> "Stop-Loss Hit"
@@ -225,20 +294,24 @@ fun TargetsAnalyticsScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Text(
-                                text = "${selectedTimeframe.label.uppercase()} PROFIT TARGET",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = ext.textSecondary
+                                text = displayTitle.uppercase(),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = ext.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Icon(
                                 imageVector = Icons.Filled.Edit,
-                                contentDescription = "Edit target goal",
+                                contentDescription = "Edit target title and goal",
                                 tint = ext.textSecondary,
                                 modifier = Modifier.size(14.dp)
                             )
                         }
+                        Spacer(modifier = Modifier.width(8.dp))
                         StatusPill(
                             text = targetPillText,
                             tone = targetPillTone,
@@ -314,7 +387,7 @@ fun TargetsAnalyticsScreen(
         }
 
         // 4. Multi-Game Target Splits
-        val splits = (activeTarget?.splits?.takeIf { it.isNotEmpty() } ?: dailyTarget?.splits).orEmpty()
+        val splits = activeTarget?.splits.orEmpty()
         item {
             TerBetCard(modifier = Modifier.testTag("targets_splits_card")) {
                 Row(
@@ -339,75 +412,106 @@ fun TargetsAnalyticsScreen(
                 }
                 Spacer(modifier = Modifier.height(8.dp))
 
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    splits.forEach { split ->
-                        val siteName = state.sportsbooks.firstOrNull { it.providerId == split.providerId }?.displayName
-                            ?: split.providerId
-                        val gameName = split.gameId.replace("_", " ").lowercase()
-                            .split(" ").joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
-                        val barColor = when (split.status) {
-                            SplitStatus.COMPLETED, SplitStatus.RUNNING -> ext.profitEmerald
-                            SplitStatus.FAILED -> ext.dangerCrimson
-                            SplitStatus.WAITING, SplitStatus.PAUSED -> ext.warningAmber
-                        }
-                        val pillTone = when (split.status) {
-                            SplitStatus.COMPLETED, SplitStatus.RUNNING -> PillTone.EMERALD
-                            SplitStatus.FAILED -> PillTone.CRIMSON
-                            SplitStatus.WAITING, SplitStatus.PAUSED -> PillTone.AMBER
-                        }
-                        val pillIcon = when (split.status) {
-                            SplitStatus.COMPLETED -> Icons.Filled.Check
-                            SplitStatus.FAILED -> Icons.Filled.Close
-                            else -> null
-                        }
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { editingSplit = split }
-                                .testTag("target_split_${split.id}")
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "$siteName • $gameName",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = ext.textPrimary,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "${MoneyMath.formatNaira(split.currentAmount)} / ${MoneyMath.formatNaira(split.allocatedAmount)}",
-                                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                                    color = ext.textPrimary
-                                )
+                if (splits.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(ext.surfaceInput.copy(alpha = 0.6f))
+                            .border(1.dp, ext.borderSubtle.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 14.dp, vertical = 16.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "No multi-game splits added yet. Tap + Add Split to assign profit slices to specific games.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.textSecondary
+                        )
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        splits.forEach { split ->
+                            val siteName = state.sportsbooks.firstOrNull { it.providerId == split.providerId }?.displayName
+                                ?: split.providerId
+                            val gameName = split.gameId.replace("_", " ").lowercase()
+                                .split(" ").joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
+                            val barColor = when (split.status) {
+                                SplitStatus.COMPLETED, SplitStatus.RUNNING -> ext.profitEmerald
+                                SplitStatus.FAILED -> ext.dangerCrimson
+                                SplitStatus.WAITING, SplitStatus.PAUSED -> ext.warningAmber
                             }
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            val pillTone = when (split.status) {
+                                SplitStatus.COMPLETED, SplitStatus.RUNNING -> PillTone.EMERALD
+                                SplitStatus.FAILED -> PillTone.CRIMSON
+                                SplitStatus.WAITING, SplitStatus.PAUSED -> PillTone.AMBER
+                            }
+                            val pillIcon = when (split.status) {
+                                SplitStatus.COMPLETED -> Icons.Filled.Check
+                                SplitStatus.FAILED -> Icons.Filled.Close
+                                else -> null
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { editingSplit = split }
+                                    .testTag("target_split_${split.id}")
                             ) {
-                                LinearProgressIndicator(
-                                    progress = { split.progressFraction.coerceIn(0f, 1f) },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(7.dp)
-                                        .clip(RoundedCornerShape(50)),
-                                    color = barColor,
-                                    trackColor = ext.surfaceInput
-                                )
-                                StatusPill(
-                                    text = split.status.label,
-                                    tone = pillTone,
-                                    showDot = pillIcon == null,
-                                    leadingIcon = pillIcon
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "$siteName • $gameName",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = ext.textPrimary,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "${MoneyMath.formatNaira(split.currentAmount)} / ${MoneyMath.formatNaira(split.allocatedAmount)}",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                                        color = ext.textPrimary
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    LinearProgressIndicator(
+                                        progress = { split.progressFraction.coerceIn(0f, 1f) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(7.dp)
+                                            .clip(RoundedCornerShape(50)),
+                                        color = barColor,
+                                        trackColor = ext.surfaceInput
+                                    )
+                                    StatusPill(
+                                        text = split.status.label,
+                                        tone = pillTone,
+                                        showDot = pillIcon == null,
+                                        leadingIcon = pillIcon
+                                    )
+                                    IconButton(
+                                        onClick = { onDeleteSplit(split.id) },
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .testTag("delete_split_${split.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.DeleteOutline,
+                                            contentDescription = "Delete $gameName split",
+                                            tint = ext.dangerCrimson,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -675,30 +779,34 @@ fun TargetsAnalyticsScreen(
         )
     }
 
-    // Dialog: Create New Target Goal & Split Portfolio
+    // Dialog: Create New Target Goal (no hardcoded default splits)
     if (showNewTargetDialog) {
         val defaultGoal = when (selectedTimeframe) {
             TargetTimeframe.DAILY -> "10000"
             TargetTimeframe.WEEKLY -> "50000"
             TargetTimeframe.MONTHLY -> "200000"
         }
-        val firstStratId = state.strategies.firstOrNull()?.id ?: "strat_triggered_martingale"
-        val secondStratId = state.strategies.getOrNull(1)?.id ?: firstStratId
-        val thirdStratId = state.strategies.getOrNull(5)?.id ?: firstStratId
+        val suggestedTitle = "${selectedTimeframe.label} Target ${timeframeTargets.size + 1}"
 
+        var titleInput by remember(selectedTimeframe, timeframeTargets.size) { mutableStateOf("") }
         var goalInput by remember(selectedTimeframe) { mutableStateOf(defaultGoal) }
         var stopLossInput by remember(selectedTimeframe) {
             mutableStateOf(state.preferences.globalDailyStopLossNgn.stripTrailingZeros().toPlainString())
         }
-        var slice1Pct by remember { mutableStateOf("40") }
-        var slice2Pct by remember { mutableStateOf("35") }
-        var slice3Pct by remember { mutableStateOf("25") }
 
         AlertDialog(
             onDismissRequest = { showNewTargetDialog = false },
-            title = { Text("New ${selectedTimeframe.label} Target & Splits") },
+            title = { Text("New ${selectedTimeframe.label} Target") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = titleInput,
+                        onValueChange = { titleInput = it },
+                        label = { Text("Target Title") },
+                        placeholder = { Text(suggestedTitle) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("new_target_title_input")
+                    )
                     OutlinedTextField(
                         value = goalInput,
                         onValueChange = { goalInput = it.filter { c -> c.isDigit() || c == '.' } },
@@ -715,89 +823,24 @@ fun TargetsAnalyticsScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("new_target_stoploss_input")
                     )
-                    Text(
-                        text = "Multi-Game Split Allocation (% of Goal)",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = ext.textSecondary
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = slice1Pct,
-                            onValueChange = { slice1Pct = it.filter(Char::isDigit).take(3) },
-                            label = { Text("Super Hero %") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = slice2Pct,
-                            onValueChange = { slice2Pct = it.filter(Char::isDigit).take(3) },
-                            label = { Text("Aviator %") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = slice3Pct,
-                            onValueChange = { slice3Pct = it.filter(Char::isDigit).take(3) },
-                            label = { Text("SpaceXY %") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
+                        val finalTitle = titleInput.trim().ifBlank { suggestedTitle }
                         val goal = MoneyMath.safeParseNgn(goalInput, MoneyMath.ngn(10000))
                         val stopLoss = MoneyMath.safeParseNgn(stopLossInput, state.preferences.globalDailyStopLossNgn)
-                        val p1 = (slice1Pct.toIntOrNull() ?: 40).coerceAtLeast(0)
-                        val p2 = (slice2Pct.toIntOrNull() ?: 35).coerceAtLeast(0)
-                        val p3 = (slice3Pct.toIntOrNull() ?: 25).coerceAtLeast(0)
-                        val totalPct = (p1 + p2 + p3).coerceAtLeast(1)
 
-                        val splitsInput = buildList {
-                            if (p1 > 0) {
-                                add(
-                                    SplitAllocationInput(
-                                        providerId = "FOOTBALL_COM",
-                                        gameId = "SUPER_HERO",
-                                        allocatedAmount = goal.multiply(BigDecimal(p1))
-                                            .divide(BigDecimal(totalPct), 2, MoneyMath.ROUNDING),
-                                        strategyId = firstStratId,
-                                        autoLockOnHit = true
-                                    )
-                                )
-                            }
-                            if (p2 > 0) {
-                                add(
-                                    SplitAllocationInput(
-                                        providerId = "SPORTYBET",
-                                        gameId = "AVIATOR",
-                                        allocatedAmount = goal.multiply(BigDecimal(p2))
-                                            .divide(BigDecimal(totalPct), 2, MoneyMath.ROUNDING),
-                                        strategyId = secondStratId,
-                                        autoLockOnHit = true
-                                    )
-                                )
-                            }
-                            if (p3 > 0) {
-                                add(
-                                    SplitAllocationInput(
-                                        providerId = "BET9JA",
-                                        gameId = "SPACEXY",
-                                        allocatedAmount = goal.multiply(BigDecimal(p3))
-                                            .divide(BigDecimal(totalPct), 2, MoneyMath.ROUNDING),
-                                        strategyId = thirdStratId,
-                                        autoLockOnHit = true
-                                    )
-                                )
-                            }
+                        onCreateTargetWithSplits(
+                            finalTitle,
+                            selectedTimeframe,
+                            goal,
+                            stopLoss,
+                            emptyList()
+                        ) { createdId ->
+                            selectedTargetId = createdId
                         }
-
-                        onCreateTargetWithSplits(selectedTimeframe, goal, stopLoss, splitsInput)
                         showNewTargetDialog = false
                     },
                     modifier = Modifier.testTag("new_target_confirm_button")
@@ -812,27 +855,66 @@ fun TargetsAnalyticsScreen(
     editingTargetId?.let { tid ->
         val currentGoal = state.targets.firstOrNull { it.id == tid }
         if (currentGoal != null) {
+            var titleInput by remember(tid) {
+                mutableStateOf(currentGoal.title.ifBlank { "${currentGoal.timeframe.label} Profit Target" })
+            }
             var amountInput by remember(tid) {
                 mutableStateOf(currentGoal.targetAmount.stripTrailingZeros().toPlainString())
             }
+            val canDeleteTarget = state.targets.count { it.timeframe == currentGoal.timeframe } > 1
             AlertDialog(
                 onDismissRequest = { editingTargetId = null },
-                title = { Text("Edit ${currentGoal.timeframe.label} Target Goal") },
+                title = { Text("Edit ${currentGoal.timeframe.label} Target") },
                 text = {
-                    OutlinedTextField(
-                        value = amountInput,
-                        onValueChange = { amountInput = it.filter { c -> c.isDigit() || c == '.' } },
-                        label = { Text("Target Amount (₦)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = titleInput,
+                            onValueChange = { titleInput = it },
+                            label = { Text("Target Title") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("edit_target_title_input")
+                        )
+                        OutlinedTextField(
+                            value = amountInput,
+                            onValueChange = { amountInput = it.filter { c -> c.isDigit() || c == '.' } },
+                            label = { Text("Target Amount (₦)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("edit_target_amount_input")
+                        )
+                        if (canDeleteTarget) {
+                            TextButton(
+                                onClick = {
+                                    onDeleteTarget(tid)
+                                    if (selectedTargetId == tid) selectedTargetId = null
+                                    editingTargetId = null
+                                },
+                                modifier = Modifier.testTag("edit_target_delete_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.DeleteOutline,
+                                    contentDescription = null,
+                                    tint = ext.dangerCrimson,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Delete Target", color = ext.dangerCrimson)
+                            }
+                        }
+                    }
                 },
                 confirmButton = {
-                    Button(onClick = {
-                        onUpdateTargetGoal(tid, MoneyMath.safeParseNgn(amountInput, currentGoal.targetAmount))
-                        editingTargetId = null
-                    }) { Text("Save") }
+                    Button(
+                        onClick = {
+                            onUpdateTargetGoal(
+                                tid,
+                                titleInput,
+                                MoneyMath.safeParseNgn(amountInput, currentGoal.targetAmount)
+                            )
+                            editingTargetId = null
+                        },
+                        modifier = Modifier.testTag("edit_target_save_button")
+                    ) { Text("Save") }
                 },
                 dismissButton = {
                     TextButton(onClick = { editingTargetId = null }) { Text("Cancel") }
@@ -866,6 +948,22 @@ fun TargetsAnalyticsScreen(
                         onSelect = { status = it },
                         testTagPrefix = "split_status"
                     )
+                    TextButton(
+                        onClick = {
+                            onDeleteSplit(sp.id)
+                            editingSplit = null
+                        },
+                        modifier = Modifier.testTag("edit_split_delete_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.DeleteOutline,
+                            contentDescription = null,
+                            tint = ext.dangerCrimson,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Delete Split", color = ext.dangerCrimson)
+                    }
                 }
             },
             confirmButton = {
@@ -884,7 +982,7 @@ fun TargetsAnalyticsScreen(
         val firstSite = state.sportsbooks.firstOrNull()?.providerId ?: "FOOTBALL_COM"
         val firstStrat = state.strategies.firstOrNull()?.id ?: "strat_triggered_martingale"
         var selectedProvider by remember { mutableStateOf(firstSite) }
-        var gameInput by remember { mutableStateOf("Aviator") }
+        var gameInput by remember { mutableStateOf("") }
         var allocInput by remember { mutableStateOf("2500") }
         AlertDialog(
             onDismissRequest = { showAddSplitDialog = false },
@@ -906,8 +1004,9 @@ fun TargetsAnalyticsScreen(
                         value = gameInput,
                         onValueChange = { gameInput = it },
                         label = { Text("Crash Game Name") },
+                        placeholder = { Text("e.g. Super Hero, Aviator, SpaceXY") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().testTag("add_split_game_input")
                     )
                     OutlinedTextField(
                         value = allocInput,
@@ -915,20 +1014,24 @@ fun TargetsAnalyticsScreen(
                         label = { Text("Allocated Profit Slice (₦)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().testTag("add_split_amount_input")
                     )
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    onAddSplit(
-                        selectedProvider,
-                        gameInput,
-                        MoneyMath.safeParseNgn(allocInput, MoneyMath.ngn(2500)),
-                        firstStrat
-                    )
-                    showAddSplitDialog = false
-                }) { Text("Add Split") }
+                Button(
+                    onClick = {
+                        onAddSplit(
+                            activeTarget?.id.orEmpty(),
+                            selectedProvider,
+                            gameInput.trim().ifBlank { "Crash Game" },
+                            MoneyMath.safeParseNgn(allocInput, MoneyMath.ngn(2500)),
+                            firstStrat
+                        )
+                        showAddSplitDialog = false
+                    },
+                    modifier = Modifier.testTag("add_split_confirm_button")
+                ) { Text("Add Split") }
             },
             dismissButton = {
                 TextButton(onClick = { showAddSplitDialog = false }) { Text("Cancel") }
