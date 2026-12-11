@@ -22,7 +22,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(application = Application::class)
+@Config(sdk = [34], application = Application::class)
 class CrashRecoveryReconcilerTest {
 
     private lateinit var db: TerBetDatabase
@@ -45,6 +45,7 @@ class CrashRecoveryReconcilerTest {
     @Test
     fun exactWinResolvesConfirmedWinAndResetsProgressionToStep1() = runTest {
         TerBetDatabaseSeeder.seedIfEmpty(db)
+        TerBetDatabaseSeeder.seedWorkspaceTabsForTest(db)
         prefs.setAutoResumeOnCleanRecovery(true)
 
         val now = System.currentTimeMillis()
@@ -95,6 +96,7 @@ class CrashRecoveryReconcilerTest {
     @Test
     fun exactLossResolvesConfirmedLossAndAdvancesToStep2() = runTest {
         TerBetDatabaseSeeder.seedIfEmpty(db)
+        TerBetDatabaseSeeder.seedWorkspaceTabsForTest(db)
         prefs.setAutoResumeOnCleanRecovery(true)
 
         val now = System.currentTimeMillis()
@@ -130,6 +132,7 @@ class CrashRecoveryReconcilerTest {
     @Test
     fun staleZeroDeltaCancelsUnsubmittedBetAndPreservesCurrentStep() = runTest {
         TerBetDatabaseSeeder.seedIfEmpty(db)
+        TerBetDatabaseSeeder.seedWorkspaceTabsForTest(db)
         prefs.setAutoResumeOnCleanRecovery(true)
 
         val now = System.currentTimeMillis()
@@ -166,6 +169,7 @@ class CrashRecoveryReconcilerTest {
     @Test
     fun ambiguousBalanceDeltaMarksUnverifiedAndRequiresManualConfirmation() = runTest {
         TerBetDatabaseSeeder.seedIfEmpty(db)
+        TerBetDatabaseSeeder.seedWorkspaceTabsForTest(db)
         prefs.setAutoResumeOnCleanRecovery(true)
 
         val now = System.currentTimeMillis()
@@ -197,6 +201,7 @@ class CrashRecoveryReconcilerTest {
     @Test
     fun cleanWinRequiresConfirmationWhenAutoResumePreferenceIsOff() = runTest {
         TerBetDatabaseSeeder.seedIfEmpty(db)
+        TerBetDatabaseSeeder.seedWorkspaceTabsForTest(db)
         prefs.setAutoResumeOnCleanRecovery(false)
 
         val now = System.currentTimeMillis()

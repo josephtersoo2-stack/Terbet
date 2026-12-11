@@ -25,7 +25,7 @@ import java.util.concurrent.TimeUnit
         SportsbookSiteEntity::class,
         OtaSelectorCacheEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 @TypeConverters(TerBetTypeConverters::class)
@@ -98,6 +98,21 @@ abstract class TerBetDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE targets ADD COLUMN strategy_id TEXT DEFAULT NULL")
+                db.execSQL(
+                    "DELETE FROM browser_tabs " +
+                        "WHERE tab_id IN ('tab_super_hero', 'tab_aviator', 'tab_spacexy') " +
+                        "AND tab_id IN (" +
+                        "SELECT tab_id FROM bot_runtime_state " +
+                        "WHERE is_running = 0 AND deepest_step_reached = 0 " +
+                        "AND session_profit IN ('0', '0.0', '0.00')" +
+                        ")"
+                )
+            }
+        }
+
         fun createEncrypted(
             context: Context,
             passphraseBytes: ByteArray
@@ -113,7 +128,7 @@ abstract class TerBetDatabase : RoomDatabase() {
                 DATABASE_NAME
             )
                 .openHelperFactory(factory)
-                .addMigrations(MIGRATION_2_3)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
                 .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()
         }
@@ -398,6 +413,7 @@ object TerBetDatabaseSeeder {
                     id = "target_daily_current",
                     title = "Daily Profit Target",
                     timeframe = "DAILY",
+                    strategyId = "strat_triggered_martingale",
                     targetAmount = MoneyMath.ngn(10000),
                     currentAmount = MoneyMath.ZERO,
                     globalStopLoss = MoneyMath.ngn(5000),
@@ -413,6 +429,7 @@ object TerBetDatabaseSeeder {
                     id = "target_weekly_current",
                     title = "Weekly Profit Target",
                     timeframe = "WEEKLY",
+                    strategyId = "strat_triggered_martingale",
                     targetAmount = MoneyMath.ngn(50000),
                     currentAmount = MoneyMath.ZERO,
                     globalStopLoss = MoneyMath.ngn(15000),
@@ -428,6 +445,7 @@ object TerBetDatabaseSeeder {
                     id = "target_monthly_current",
                     title = "Monthly Profit Target",
                     timeframe = "MONTHLY",
+                    strategyId = "strat_triggered_martingale",
                     targetAmount = MoneyMath.ngn(200000),
                     currentAmount = MoneyMath.ZERO,
                     globalStopLoss = MoneyMath.ngn(40000),
@@ -439,8 +457,28 @@ object TerBetDatabaseSeeder {
                 )
             )
 
-            // 4. Persistent Multi-Tab Workspace + Clean Zero-Baseline Runtime States
-            // iframeUrl starts null and is populated live only when GeckoView detects a real crash game iframe.
+            // 4. Initial OTA Selector Cache (Baseline v2.4)
+            // Note: Browser tabs & live bot sessions are strictly created from real user targets/launches, never hardcoded.
+            val baselinePayload = """{"version":"v2.4","providers":{"FOOTBALL_COM":{"balance":[".wallet-balance",".m-balance"],"multiplier":[".crash-multiplier",".payout-value"],"panel1Stake":["#panel1-stake","input.stake"]},"SPORTYBET":{"balance":[".m-balance",".wallet-balance"],"multiplier":[".payout-value",".crash-multiplier"],"panel1Stake":["input.stake","#panel1-stake"]},"BET9JA":{"balance":[".user-bal",".wallet-balance"],"multiplier":[".multiplier-readout",".crash-multiplier"],"panel1Stake":[".bet-input input","#panel1-stake"]}}}"""
+            val baselineHash = com.terbet.core.security.Sha256Util.hex(baselinePayload)
+            db.otaSelectorDao().activateSelectorCache(
+                OtaSelectorCacheEntity(
+                    configVersion = "v2.4",
+                    sha256Hash = baselineHash,
+                    payloadJson = baselinePayload,
+                    fetchedAt = now,
+                    isActive = 1
+                )
+            )
+        }
+    }
+
+    /**
+     * Test-only helper used by Robolectric crash-recovery and portfolio rotation unit tests.
+     */
+    suspend fun seedWorkspaceTabsForTest(db: TerBetDatabase) {
+        val now = System.currentTimeMillis()
+        db.withTransaction {
             db.workspaceDao().upsertTabs(
                 listOf(
                     BrowserTabEntity(
@@ -481,7 +519,6 @@ object TerBetDatabaseSeeder {
                     )
                 )
             )
-
             db.workspaceDao().upsertRuntimeState(
                 BotRuntimeStateEntity(
                     tabId = "tab_super_hero",
@@ -543,19 +580,6 @@ object TerBetDatabaseSeeder {
                     needsResumeConfirmation = 0,
                     lastKnownBalance = MoneyMath.ZERO,
                     updatedAt = now
-                )
-            )
-
-            // 5. Initial OTA Selector Cache (Baseline v2.4)
-            val baselinePayload = """{"version":"v2.4","providers":{"FOOTBALL_COM":{"balance":[".wallet-balance",".m-balance"],"multiplier":[".crash-multiplier",".payout-value"],"panel1Stake":["#panel1-stake","input.stake"]},"SPORTYBET":{"balance":[".m-balance",".wallet-balance"],"multiplier":[".payout-value",".crash-multiplier"],"panel1Stake":["input.stake","#panel1-stake"]},"BET9JA":{"balance":[".user-bal",".wallet-balance"],"multiplier":[".multiplier-readout",".crash-multiplier"],"panel1Stake":[".bet-input input","#panel1-stake"]}}}"""
-            val baselineHash = com.terbet.core.security.Sha256Util.hex(baselinePayload)
-            db.otaSelectorDao().activateSelectorCache(
-                OtaSelectorCacheEntity(
-                    configVersion = "v2.4",
-                    sha256Hash = baselineHash,
-                    payloadJson = baselinePayload,
-                    fetchedAt = now,
-                    isActive = 1
                 )
             )
         }

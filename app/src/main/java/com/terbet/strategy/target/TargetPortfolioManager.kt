@@ -57,6 +57,7 @@ class TargetPortfolioManager(
         globalStopLoss: BigDecimal,
         splits: List<SplitAllocationInput>,
         title: String = "",
+        strategyId: String? = null,
         archivePrevious: Boolean = true,
         nowMs: Long = System.currentTimeMillis()
     ): TargetEntity {
@@ -70,6 +71,7 @@ class TargetPortfolioManager(
             id = targetId,
             title = cleanTitle,
             timeframe = timeframe.name,
+            strategyId = strategyId?.takeIf { it.isNotBlank() },
             targetAmount = cleanGoal,
             currentAmount = MoneyMath.ZERO,
             globalStopLoss = cleanStopLoss,
@@ -137,6 +139,7 @@ class TargetPortfolioManager(
                     globalStopLoss = latest.globalStopLoss,
                     splits = nextInputs,
                     title = latest.title,
+                    strategyId = latest.strategyId,
                     archivePrevious = true,
                     nowMs = nowMs
                 )

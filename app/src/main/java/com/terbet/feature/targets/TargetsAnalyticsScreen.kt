@@ -30,9 +30,14 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.TrackChanges
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -73,6 +78,7 @@ import com.terbet.core.model.HeatmapOutcome
 import com.terbet.core.model.MoneyMath
 import com.terbet.core.model.PortfolioMetrics
 import com.terbet.core.model.SplitStatus
+import com.terbet.core.model.StrategyConfig
 import com.terbet.core.model.TargetSplit
 import com.terbet.core.model.TargetStatus
 import com.terbet.core.model.TargetTimeframe
@@ -86,19 +92,23 @@ import java.util.Calendar
 fun TargetsAnalyticsScreen(
     state: TerBetUiState,
     onExportCsv: () -> Unit,
-    onUpdateTargetGoal: (targetId: String, title: String, amount: BigDecimal) -> Unit,
+    onUpdateTargetGoal: (targetId: String, title: String, amount: BigDecimal, strategyId: String?) -> Unit,
     onDeleteTarget: (targetId: String) -> Unit,
     onCreateTargetWithSplits: (
         title: String,
         timeframe: TargetTimeframe,
         targetAmount: BigDecimal,
         globalStopLoss: BigDecimal,
+        strategyId: String?,
         splits: List<SplitAllocationInput>,
         onCreated: (String) -> Unit
     ) -> Unit,
-    onUpdateSplit: (String, BigDecimal, SplitStatus) -> Unit,
+    onUpdateSplit: (splitId: String, allocated: BigDecimal, status: SplitStatus, strategyId: String?) -> Unit,
     onDeleteSplit: (String) -> Unit,
-    onAddSplit: (targetId: String, providerId: String, gameName: String, allocatedAmount: BigDecimal, strategyId: String) -> Unit
+    onAddSplit: (targetId: String, providerId: String, gameName: String, allocatedAmount: BigDecimal, strategyId: String) -> Unit,
+    onLaunchTarget: (targetId: String) -> Unit,
+    onLaunchSplit: (splitId: String) -> Unit,
+    onOpenStrategy: (strategyId: String) -> Unit
 ) {
     val ext = TerBetThemeTokens.colors
     var selectedTimeframe by remember { mutableStateOf(TargetTimeframe.DAILY) }
@@ -363,6 +373,56 @@ fun TargetsAnalyticsScreen(
                     HorizontalDivider(color = ext.borderSubtle.copy(alpha = 0.7f))
                     Spacer(modifier = Modifier.height(10.dp))
 
+                    // Linked Strategy Pill -> jump to Strategy Studio to tune rules
+                    val linkedStrategy = state.strategies.firstOrNull { it.id == activeTarget.strategyId }
+                        ?: state.strategies.firstOrNull()
+                    if (linkedStrategy != null) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = ext.surfaceInput,
+                            border = BorderStroke(1.dp, ext.borderSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onOpenStrategy(linkedStrategy.id) }
+                                .testTag("targets_linked_strategy_row")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Tune,
+                                        contentDescription = null,
+                                        tint = ext.profitEmerald,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "Strategy: ${linkedStrategy.name} (${MoneyMath.formatMultiplier(linkedStrategy.targetOdds)})",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = ext.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Tune ›",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = ext.profitEmerald
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
@@ -380,6 +440,31 @@ fun TargetsAnalyticsScreen(
                             text = "Monthly: ${MoneyMath.formatCompactNaira(mCur)} / ${MoneyMath.formatCompactNaira(mGoal)}",
                             style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                             color = ext.textSecondary
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = { onLaunchTarget(activeTarget.id) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ext.profitEmerald,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp)
+                            .testTag("targets_launch_session_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Launch Target Session",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
                         )
                     }
                 }
@@ -451,6 +536,10 @@ fun TargetsAnalyticsScreen(
                                 else -> null
                             }
 
+                            val splitStrategyName = state.strategies.firstOrNull { it.id == split.strategyId }?.name
+                                ?: state.strategies.firstOrNull { it.id == activeTarget?.strategyId }?.name
+                                ?: "Default Strategy"
+
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -462,14 +551,22 @@ fun TargetsAnalyticsScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = "$siteName • $gameName",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = ext.textPrimary,
-                                        modifier = Modifier.weight(1f),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "$siteName • $gameName",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = ext.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "Rule: $splitStrategyName",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ext.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
                                         text = "${MoneyMath.formatNaira(split.currentAmount)} / ${MoneyMath.formatNaira(split.allocatedAmount)}",
@@ -481,7 +578,7 @@ fun TargetsAnalyticsScreen(
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     LinearProgressIndicator(
                                         progress = { split.progressFraction.coerceIn(0f, 1f) },
@@ -498,6 +595,19 @@ fun TargetsAnalyticsScreen(
                                         showDot = pillIcon == null,
                                         leadingIcon = pillIcon
                                     )
+                                    IconButton(
+                                        onClick = { onLaunchSplit(split.id) },
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .testTag("launch_split_${split.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.PlayArrow,
+                                            contentDescription = "Launch $gameName split session",
+                                            tint = ext.profitEmerald,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
                                     IconButton(
                                         onClick = { onDeleteSplit(split.id) },
                                         modifier = Modifier
@@ -779,7 +889,7 @@ fun TargetsAnalyticsScreen(
         )
     }
 
-    // Dialog: Create New Target Goal (no hardcoded default splits)
+    // Dialog: Create New Target Goal (with Strategy selector & zero default splits)
     if (showNewTargetDialog) {
         val defaultGoal = when (selectedTimeframe) {
             TargetTimeframe.DAILY -> "10000"
@@ -792,6 +902,9 @@ fun TargetsAnalyticsScreen(
         var goalInput by remember(selectedTimeframe) { mutableStateOf(defaultGoal) }
         var stopLossInput by remember(selectedTimeframe) {
             mutableStateOf(state.preferences.globalDailyStopLossNgn.stripTrailingZeros().toPlainString())
+        }
+        var selectedStrategyId by remember(state.strategies) {
+            mutableStateOf(state.strategies.firstOrNull()?.id)
         }
 
         AlertDialog(
@@ -823,6 +936,13 @@ fun TargetsAnalyticsScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("new_target_stoploss_input")
                     )
+                    StrategyDropdownPicker(
+                        strategies = state.strategies,
+                        selectedStrategyId = selectedStrategyId,
+                        onSelect = { selectedStrategyId = it },
+                        label = "Linked Strategy",
+                        testTag = "new_target_strategy_picker"
+                    )
                 }
             },
             confirmButton = {
@@ -837,6 +957,7 @@ fun TargetsAnalyticsScreen(
                             selectedTimeframe,
                             goal,
                             stopLoss,
+                            selectedStrategyId,
                             emptyList()
                         ) { createdId ->
                             selectedTargetId = createdId
@@ -861,6 +982,9 @@ fun TargetsAnalyticsScreen(
             var amountInput by remember(tid) {
                 mutableStateOf(currentGoal.targetAmount.stripTrailingZeros().toPlainString())
             }
+            var selectedStrategyId by remember(tid) {
+                mutableStateOf(currentGoal.strategyId ?: state.strategies.firstOrNull()?.id)
+            }
             val canDeleteTarget = state.targets.count { it.timeframe == currentGoal.timeframe } > 1
             AlertDialog(
                 onDismissRequest = { editingTargetId = null },
@@ -881,6 +1005,13 @@ fun TargetsAnalyticsScreen(
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth().testTag("edit_target_amount_input")
+                        )
+                        StrategyDropdownPicker(
+                            strategies = state.strategies,
+                            selectedStrategyId = selectedStrategyId,
+                            onSelect = { selectedStrategyId = it },
+                            label = "Linked Strategy",
+                            testTag = "edit_target_strategy_picker"
                         )
                         if (canDeleteTarget) {
                             TextButton(
@@ -909,7 +1040,8 @@ fun TargetsAnalyticsScreen(
                             onUpdateTargetGoal(
                                 tid,
                                 titleInput,
-                                MoneyMath.safeParseNgn(amountInput, currentGoal.targetAmount)
+                                MoneyMath.safeParseNgn(amountInput, currentGoal.targetAmount),
+                                selectedStrategyId
                             )
                             editingTargetId = null
                         },
@@ -928,6 +1060,9 @@ fun TargetsAnalyticsScreen(
             mutableStateOf(sp.allocatedAmount.stripTrailingZeros().toPlainString())
         }
         var status by remember(sp.id) { mutableStateOf(sp.status) }
+        var selectedStrategyId by remember(sp.id) {
+            mutableStateOf(sp.strategyId.ifBlank { state.strategies.firstOrNull()?.id })
+        }
         AlertDialog(
             onDismissRequest = { editingSplit = null },
             title = { Text("Edit Target Split") },
@@ -940,6 +1075,13 @@ fun TargetsAnalyticsScreen(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
+                    )
+                    StrategyDropdownPicker(
+                        strategies = state.strategies,
+                        selectedStrategyId = selectedStrategyId,
+                        onSelect = { selectedStrategyId = it },
+                        label = "Split Strategy",
+                        testTag = "edit_split_strategy_picker"
                     )
                     SegmentedSelector(
                         options = listOf(SplitStatus.RUNNING, SplitStatus.WAITING, SplitStatus.PAUSED),
@@ -968,7 +1110,12 @@ fun TargetsAnalyticsScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    onUpdateSplit(sp.id, MoneyMath.safeParseNgn(allocInput, sp.allocatedAmount), status)
+                    onUpdateSplit(
+                        sp.id,
+                        MoneyMath.safeParseNgn(allocInput, sp.allocatedAmount),
+                        status,
+                        selectedStrategyId
+                    )
                     editingSplit = null
                 }) { Text("Update") }
             },
@@ -980,10 +1127,15 @@ fun TargetsAnalyticsScreen(
 
     if (showAddSplitDialog) {
         val firstSite = state.sportsbooks.firstOrNull()?.providerId ?: "FOOTBALL_COM"
-        val firstStrat = state.strategies.firstOrNull()?.id ?: "strat_triggered_martingale"
+        val firstStrat = activeTarget?.strategyId
+            ?: state.strategies.firstOrNull()?.id
+            ?: "strat_triggered_martingale"
         var selectedProvider by remember { mutableStateOf(firstSite) }
         var gameInput by remember { mutableStateOf("") }
         var allocInput by remember { mutableStateOf("2500") }
+        var selectedStrategyId by remember(activeTarget?.id, state.strategies) {
+            mutableStateOf<String?>(firstStrat)
+        }
         AlertDialog(
             onDismissRequest = { showAddSplitDialog = false },
             title = { Text("Add Multi-Game Target Split") },
@@ -1016,6 +1168,13 @@ fun TargetsAnalyticsScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("add_split_amount_input")
                     )
+                    StrategyDropdownPicker(
+                        strategies = state.strategies,
+                        selectedStrategyId = selectedStrategyId,
+                        onSelect = { selectedStrategyId = it },
+                        label = "Split Strategy",
+                        testTag = "add_split_strategy_picker"
+                    )
                 }
             },
             confirmButton = {
@@ -1026,7 +1185,7 @@ fun TargetsAnalyticsScreen(
                             selectedProvider,
                             gameInput.trim().ifBlank { "Crash Game" },
                             MoneyMath.safeParseNgn(allocInput, MoneyMath.ngn(2500)),
-                            firstStrat
+                            selectedStrategyId ?: firstStrat
                         )
                         showAddSplitDialog = false
                     },
@@ -1037,6 +1196,77 @@ fun TargetsAnalyticsScreen(
                 TextButton(onClick = { showAddSplitDialog = false }) { Text("Cancel") }
             }
         )
+    }
+}
+
+@Composable
+private fun StrategyDropdownPicker(
+    strategies: List<StrategyConfig>,
+    selectedStrategyId: String?,
+    onSelect: (String) -> Unit,
+    label: String,
+    testTag: String
+) {
+    val ext = TerBetThemeTokens.colors
+    var expanded by remember { mutableStateOf(false) }
+    val selectedStrategy = strategies.firstOrNull { it.id == selectedStrategyId } ?: strategies.firstOrNull()
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = ext.textSecondary
+        )
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = ext.surfaceInput,
+                border = BorderStroke(1.dp, ext.borderSubtle),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = true }
+                    .testTag(testTag)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = selectedStrategy?.let {
+                            "${it.name} (${MoneyMath.formatMultiplier(it.targetOdds)})"
+                        } ?: "Select Strategy",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ext.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "▾",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ext.textSecondary
+                    )
+                }
+            }
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false }
+            ) {
+                strategies.forEach { strat ->
+                    DropdownMenuItem(
+                        text = { Text("${strat.name} (${MoneyMath.formatMultiplier(strat.targetOdds)})") },
+                        onClick = {
+                            expanded = false
+                            onSelect(strat.id)
+                        }
+                    )
+                }
+            }
+        }
     }
 }
 

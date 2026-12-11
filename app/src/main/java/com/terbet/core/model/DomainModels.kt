@@ -44,6 +44,7 @@ data class TargetGoal(
     val id: String,
     val title: String = "",
     val timeframe: TargetTimeframe,
+    val strategyId: String? = null,
     val targetAmount: BigDecimal,
     val currentAmount: BigDecimal,
     val globalStopLoss: BigDecimal,

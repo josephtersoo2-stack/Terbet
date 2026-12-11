@@ -186,6 +186,7 @@ private fun TerBetRootHost(
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
     var openAntiKillWizardOnSettings by remember { mutableStateOf(false) }
+    var focusedStrategyId by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(state.syncFeedbackMessage) {
         state.syncFeedbackMessage?.let { msg ->
@@ -257,6 +258,7 @@ private fun TerBetRootHost(
                             openAntiKillWizardOnSettings = true
                             navigateToTab("autopilot")
                         },
+                        onOpenTargets = { navigateToTab("targets") },
                         onResumeSession = { tabId ->
                             viewModel.resumeInterruptedSession(tabId)
                             navigateToTab("browser")
@@ -283,6 +285,11 @@ private fun TerBetRootHost(
                         onSelectTab = viewModel::selectTab,
                         onCloseTab = viewModel::closeTab,
                         onAddGameTab = viewModel::addGameTabForActiveProvider,
+                        onOpenSportsbook = viewModel::openSportsbookTab,
+                        onLaunchTarget = { targetId ->
+                            viewModel.launchTargetSession(targetId)
+                        },
+                        onOpenTargets = { navigateToTab("targets") },
                         onNavigateUrl = viewModel::navigateActiveTab,
                         onGoBack = viewModel::goBackActiveTab,
                         onGoForward = viewModel::goForwardActiveTab,
@@ -301,8 +308,12 @@ private fun TerBetRootHost(
                     StrategyStudioScreen(
                         state = state,
                         progressionCalculator = viewModel.container.progressionCalculator,
+                        initialStrategyId = focusedStrategyId,
+                        onConsumeInitialStrategyId = { focusedStrategyId = null },
                         onSaveAndSync = viewModel::saveStrategyAndSync,
                         onCreateNewStrategy = viewModel::createNewStrategy,
+                        onAssignToTarget = viewModel::assignStrategyToTarget,
+                        onOpenTargets = { navigateToTab("targets") },
                         onLaunchPaperTest = { config ->
                             viewModel.launchPaperTestInBrowser(config)
                             navigateToTab("browser")
@@ -321,7 +332,21 @@ private fun TerBetRootHost(
                         onCreateTargetWithSplits = viewModel::createTargetWithSplits,
                         onUpdateSplit = viewModel::updateSplitAllocation,
                         onDeleteSplit = viewModel::deleteTargetSplit,
-                        onAddSplit = viewModel::addTargetSplit
+                        onAddSplit = viewModel::addTargetSplit,
+                        onLaunchTarget = { targetId ->
+                            viewModel.launchTargetSession(targetId) {
+                                navigateToTab("browser")
+                            }
+                        },
+                        onLaunchSplit = { splitId ->
+                            viewModel.launchTargetSplitSession(splitId) {
+                                navigateToTab("browser")
+                            }
+                        },
+                        onOpenStrategy = { stratId ->
+                            focusedStrategyId = stratId
+                            navigateToTab("strategies")
+                        }
                     )
                 }
 

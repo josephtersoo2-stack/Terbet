@@ -425,46 +425,67 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         return null
     }
 
+    private fun resolveDefaultStrategyForProvider(providerId: String? = null): StrategyConfig? {
+        val currentState = uiState.value
+        val activeDaily = currentState.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }
+            ?: currentState.targets.firstOrNull()
+        val matchingSplit = if (providerId != null) {
+            activeDaily?.splits?.firstOrNull {
+                it.providerId.equals(providerId, ignoreCase = true) && it.status != SplitStatus.COMPLETED
+            }
+        } else {
+            null
+        }
+        val preferredStratId = matchingSplit?.strategyId ?: activeDaily?.strategyId
+        return preferredStratId?.let { id -> currentState.strategies.firstOrNull { it.id == id } }
+            ?: currentState.strategies.firstOrNull()
+    }
+
     fun openSportsbookTab(site: SportsbookSiteEntity) = viewModelScope.launch {
-        val existing = uiState.value.tabs.firstOrNull { it.providerId == site.providerId }
+        val currentState = uiState.value
+        val existing = currentState.tabs.firstOrNull { it.providerId == site.providerId }
         if (existing != null) {
             db.workspaceDao().setActiveTab(existing.tabId)
             return@launch
         }
         val now = System.currentTimeMillis()
         val newTabId = "tab_${UUID.randomUUID().toString().take(8)}"
-        val defaultGame = when (site.providerId) {
-            "FOOTBALL_COM" -> "SUPER_HERO" to "Super Hero"
-            "SPORTYBET" -> "AVIATOR" to "Aviator"
-            "BET9JA" -> "SPACEXY" to "SpaceXY"
-            else -> "CRASH" to site.displayName
+        val activeDaily = currentState.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }
+            ?: currentState.targets.firstOrNull()
+        val matchingSplit = activeDaily?.splits?.firstOrNull {
+            it.providerId.equals(site.providerId, ignoreCase = true) && it.status != SplitStatus.COMPLETED
+        }
+        val gamePair = if (matchingSplit != null) {
+            matchingSplit.gameId to formatGameDisplayTitle(matchingSplit.gameId)
+        } else {
+            "LOBBY" to "${site.displayName} Lobby"
         }
         db.workspaceDao().upsertTab(
             BrowserTabEntity(
                 tabId = newTabId,
                 providerId = site.providerId,
-                gameId = defaultGame.first,
-                title = defaultGame.second,
+                gameId = gamePair.first,
+                title = gamePair.second,
                 currentUrl = site.baseUrl,
                 iframeUrl = null,
-                sortOrder = uiState.value.tabs.size,
+                sortOrder = currentState.tabs.size,
                 isActiveTab = 1,
                 executionMode = "PAPER",
                 updatedAt = now
             )
         )
         db.workspaceDao().setActiveTab(newTabId)
-        val firstStrategy = uiState.value.strategies.firstOrNull()
-        if (firstStrategy != null) {
+        val chosenStrategy = resolveDefaultStrategyForProvider(site.providerId)
+        if (chosenStrategy != null) {
             db.workspaceDao().upsertRuntimeState(
                 BotRuntimeStateEntity(
                     tabId = newTabId,
                     providerId = site.providerId,
-                    gameId = defaultGame.first,
-                    strategyId = firstStrategy.id,
-                    targetSplitId = null,
+                    gameId = gamePair.first,
+                    strategyId = chosenStrategy.id,
+                    targetSplitId = matchingSplit?.id,
                     currentStep = 1,
-                    currentStake = firstStrategy.baseStake,
+                    currentStake = MoneyMath.clampStake(chosenStrategy.baseStake),
                     triggerStreakCount = 0,
                     cooldownRemaining = 0,
                     recentMultipliersJson = "[]",
@@ -495,6 +516,14 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val now = System.currentTimeMillis()
         val newTabId = "tab_${UUID.randomUUID().toString().take(8)}"
 
+        val activeDaily = currentState.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }
+            ?: currentState.targets.firstOrNull()
+        val matchingSplit = activeDaily?.splits?.firstOrNull {
+            it.providerId.equals(providerId, ignoreCase = true) && it.gameId.equals(cleanGameId, ignoreCase = true)
+        }
+        val chosenStrategy = matchingSplit?.strategyId?.let { id -> currentState.strategies.firstOrNull { it.id == id } }
+            ?: resolveDefaultStrategyForProvider(providerId)
+
         db.workspaceDao().upsertTab(
             BrowserTabEntity(
                 tabId = newTabId,
@@ -511,17 +540,16 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         )
         db.workspaceDao().setActiveTab(newTabId)
 
-        val firstStrategy = currentState.strategies.firstOrNull()
-        if (firstStrategy != null) {
+        if (chosenStrategy != null) {
             db.workspaceDao().upsertRuntimeState(
                 BotRuntimeStateEntity(
                     tabId = newTabId,
                     providerId = providerId,
                     gameId = cleanGameId,
-                    strategyId = firstStrategy.id,
-                    targetSplitId = null,
+                    strategyId = chosenStrategy.id,
+                    targetSplitId = matchingSplit?.id,
                     currentStep = 1,
-                    currentStake = firstStrategy.baseStake,
+                    currentStake = MoneyMath.clampStake(chosenStrategy.baseStake),
                     triggerStreakCount = 0,
                     cooldownRemaining = 0,
                     recentMultipliersJson = "[]",
@@ -543,17 +571,25 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
 
     fun closeTab(tabId: String) = viewModelScope.launch {
         val targetTab = uiState.value.tabs.firstOrNull { it.tabId == tabId } ?: return@launch
-        val sameProviderTabs = uiState.value.tabs.filter { it.providerId == targetTab.providerId }
-        if (sameProviderTabs.size <= 1) return@launch
+        val remaining = uiState.value.tabs.filter { it.tabId != tabId }
 
         container.tabManager.closeTab(tabId)
         engine.onTabClosed(tabId)
         db.workspaceDao().deleteTab(tabId)
 
-        val fallback = sameProviderTabs.firstOrNull { it.tabId != tabId }
+        val fallback = remaining.firstOrNull { it.providerId == targetTab.providerId }
+            ?: remaining.firstOrNull()
         if (fallback != null) {
             db.workspaceDao().setActiveTab(fallback.tabId)
         }
+    }
+
+    private fun formatGameDisplayTitle(gameId: String): String {
+        return gameId.replace("_", " ").lowercase()
+            .split(" ")
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { word -> word.replaceFirstChar { it.uppercase() } }
+            .ifBlank { "Crash Game" }
     }
 
     fun navigateActiveTab(rawUrl: String) {
@@ -707,36 +743,73 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val now = System.currentTimeMillis()
         db.strategyDao().upsert(sanitized.toEntity())
 
-        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
-            ?: uiState.value.tabs.firstOrNull()
-        if (activeTab != null) {
-            db.workspaceDao().upsertTab(activeTab.copy(executionMode = ExecutionMode.PAPER.name, updatedAt = now))
-            val runtime = db.workspaceDao().getRuntimeState(activeTab.tabId)
-            if (runtime != null) {
-                db.workspaceDao().checkpointRuntimeState(
-                    runtime.copy(
-                        strategyId = sanitized.id,
-                        currentStep = 1,
-                        currentStake = sanitized.baseStake,
-                        triggerStreakCount = 0,
-                        cooldownRemaining = 0,
-                        isRunning = 1,
-                        needsResumeConfirmation = 0,
-                        updatedAt = now
-                    )
-                )
-            }
-            BotEngineService.start(app)
-            engine.pushActiveOtaSelectorsToTab(activeTab.tabId)
-            engine.onExecutionModeChanged(
-                activeTab.tabId,
-                ExecutionMode.PAPER,
-                "PAPER Test Armed • ${sanitized.name} (${MoneyMath.formatNaira(sanitized.baseStake)} @ ${MoneyMath.formatMultiplier(sanitized.targetOdds)})"
-            )
-            _syncFeedback.value = "Live Paper Test armed for '${sanitized.name}' on ${activeTab.title}"
+        val currentState = uiState.value
+        val existingTab = currentState.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: currentState.tabs.firstOrNull()
+
+        val targetTab = if (existingTab != null) {
+            val updated = existingTab.copy(executionMode = ExecutionMode.PAPER.name, updatedAt = now)
+            db.workspaceDao().upsertTab(updated)
+            updated
         } else {
-            _syncFeedback.value = "Strategy saved — open a sportsbook tab to run Paper Test"
+            val defaultSite = currentState.sportsbooks.firstOrNull()
+            val newTabId = "tab_${UUID.randomUUID().toString().take(8)}"
+            val created = BrowserTabEntity(
+                tabId = newTabId,
+                providerId = defaultSite?.providerId ?: "FOOTBALL_COM",
+                gameId = "PAPER_TEST",
+                title = "${defaultSite?.displayName ?: "Sportsbook"} Paper",
+                currentUrl = defaultSite?.baseUrl ?: "https://www.football.com/ng/games",
+                iframeUrl = null,
+                sortOrder = 0,
+                isActiveTab = 1,
+                executionMode = ExecutionMode.PAPER.name,
+                updatedAt = now
+            )
+            db.workspaceDao().upsertTab(created)
+            db.workspaceDao().setActiveTab(newTabId)
+            created
         }
+
+        val existingRuntime = db.workspaceDao().getRuntimeState(targetTab.tabId)
+        val nextRuntime = existingRuntime?.copy(
+            strategyId = sanitized.id,
+            currentStep = 1,
+            currentStake = sanitized.baseStake,
+            triggerStreakCount = 0,
+            cooldownRemaining = 0,
+            isRunning = 1,
+            needsResumeConfirmation = 0,
+            updatedAt = now
+        ) ?: BotRuntimeStateEntity(
+            tabId = targetTab.tabId,
+            providerId = targetTab.providerId,
+            gameId = targetTab.gameId,
+            strategyId = sanitized.id,
+            targetSplitId = null,
+            currentStep = 1,
+            currentStake = sanitized.baseStake,
+            triggerStreakCount = 0,
+            cooldownRemaining = 0,
+            recentMultipliersJson = "[]",
+            sessionProfit = MoneyMath.ZERO,
+            sessionMaxDrawdown = MoneyMath.ZERO,
+            deepestStepReached = 0,
+            isRunning = 1,
+            needsResumeConfirmation = 0,
+            lastKnownBalance = MoneyMath.ZERO,
+            updatedAt = now
+        )
+        db.workspaceDao().checkpointRuntimeState(nextRuntime)
+
+        BotEngineService.start(app)
+        engine.pushActiveOtaSelectorsToTab(targetTab.tabId)
+        engine.onExecutionModeChanged(
+            targetTab.tabId,
+            ExecutionMode.PAPER,
+            "PAPER Test Armed • ${sanitized.name} (${MoneyMath.formatNaira(sanitized.baseStake)} @ ${MoneyMath.formatMultiplier(sanitized.targetOdds)})"
+        )
+        _syncFeedback.value = "Live Paper Test armed for '${sanitized.name}' on ${targetTab.title}"
     }
 
     fun createNewStrategy(name: String, type: StrategyType) = viewModelScope.launch {
@@ -789,14 +862,21 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         _paperSimulation.value = null
     }
 
-    // --- Targets & Splits ---
-    fun updateTargetGoal(targetId: String, newTitle: String, newAmount: BigDecimal) = viewModelScope.launch {
+    // --- Targets, Splits & Linked Session Launch ---
+    fun updateTargetGoal(
+        targetId: String,
+        newTitle: String,
+        newAmount: BigDecimal,
+        newStrategyId: String? = null
+    ) = viewModelScope.launch {
         val current = db.targetDao().getTargetById(targetId) ?: return@launch
         val cleanTitle = newTitle.trim().ifBlank { current.title }
         val cleanAmount = newAmount.max(MoneyMath.ngn(500))
+        val resolvedStrategyId = newStrategyId?.takeIf { it.isNotBlank() } ?: current.strategyId
         db.targetDao().updateTarget(
             current.copy(
                 title = cleanTitle,
+                strategyId = resolvedStrategyId,
                 targetAmount = cleanAmount,
                 syncedToCloud = 0,
                 updatedAt = System.currentTimeMillis()
@@ -806,6 +886,20 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         _syncFeedback.value = "Updated target '${cleanTitle.ifBlank { current.timeframe }}' (${MoneyMath.formatNaira(cleanAmount)})"
     }
 
+    fun assignStrategyToTarget(targetId: String, strategyId: String) = viewModelScope.launch {
+        val current = db.targetDao().getTargetById(targetId) ?: return@launch
+        val strat = uiState.value.strategies.firstOrNull { it.id == strategyId } ?: return@launch
+        db.targetDao().updateTarget(
+            current.copy(
+                strategyId = strat.id,
+                syncedToCloud = 0,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        CloudSyncWorker.enqueueImmediate(app)
+        _syncFeedback.value = "Linked '${strat.name}' to target '${current.title.ifBlank { current.timeframe }}'"
+    }
+
     fun deleteTarget(targetId: String) = viewModelScope.launch {
         val current = db.targetDao().getTargetById(targetId) ?: return@launch
         db.targetDao().deleteTarget(targetId)
@@ -813,16 +907,22 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         _syncFeedback.value = "Deleted target '${current.title.ifBlank { current.timeframe }}'"
     }
 
-    fun updateSplitAllocation(splitId: String, newAllocated: BigDecimal, newStatus: SplitStatus) = viewModelScope.launch {
+    fun updateSplitAllocation(
+        splitId: String,
+        newAllocated: BigDecimal,
+        newStatus: SplitStatus,
+        newStrategyId: String? = null
+    ) = viewModelScope.launch {
         val current = db.targetDao().getSplitById(splitId) ?: return@launch
         db.targetDao().updateSplit(
             current.copy(
                 allocatedAmount = newAllocated.max(MoneyMath.ngn(100)),
                 status = newStatus.name,
+                strategyId = newStrategyId?.takeIf { it.isNotBlank() } ?: current.strategyId,
                 updatedAt = System.currentTimeMillis()
             )
         )
-        _syncFeedback.value = "Updated split allocation"
+        _syncFeedback.value = "Updated target split"
     }
 
     fun deleteTargetSplit(splitId: String) = viewModelScope.launch {
@@ -863,6 +963,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         timeframe: TargetTimeframe,
         targetAmount: BigDecimal,
         globalStopLoss: BigDecimal,
+        strategyId: String?,
         splits: List<SplitAllocationInput>,
         onCreated: (String) -> Unit = {}
     ) = viewModelScope.launch(Dispatchers.IO) {
@@ -872,6 +973,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             globalStopLoss = globalStopLoss,
             splits = splits,
             title = title,
+            strategyId = strategyId,
             archivePrevious = false
         )
         if (timeframe == TargetTimeframe.DAILY) {
@@ -882,6 +984,175 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             onCreated(created.id)
         }
         _syncFeedback.value = "Created '${created.title}' (${MoneyMath.formatNaira(created.targetAmount)})"
+    }
+
+    /**
+     * Launches a linked live Browser session directly from a Multi-Game Target Split:
+     * opens/activates the exact Sportsbook + Game tab, binds the split ID and strategy,
+     * and prepares the bot HUD for immediate play.
+     */
+    fun launchTargetSplitSession(splitId: String, onReady: () -> Unit = {}) = viewModelScope.launch {
+        val split = db.targetDao().getSplitById(splitId) ?: return@launch
+        val parentTarget = db.targetDao().getTargetById(split.targetId)
+        val currentState = uiState.value
+        val site = currentState.sportsbooks.firstOrNull { it.providerId.equals(split.providerId, true) }
+            ?: currentState.sportsbooks.firstOrNull()
+        val strategy = currentState.strategies.firstOrNull { it.id == split.strategyId }
+            ?: parentTarget?.strategyId?.let { sid -> currentState.strategies.firstOrNull { it.id == sid } }
+            ?: currentState.strategies.firstOrNull()
+            ?: return@launch
+
+        val now = System.currentTimeMillis()
+        val existingTab = db.workspaceDao().findTabByProviderAndGame(split.providerId, split.gameId)
+        val tabId = if (existingTab != null) {
+            existingTab.tabId
+        } else {
+            val newTabId = "tab_${UUID.randomUUID().toString().take(8)}"
+            db.workspaceDao().upsertTab(
+                BrowserTabEntity(
+                    tabId = newTabId,
+                    providerId = split.providerId,
+                    gameId = split.gameId,
+                    title = formatGameDisplayTitle(split.gameId),
+                    currentUrl = site?.baseUrl ?: "https://www.football.com/ng/games",
+                    iframeUrl = null,
+                    sortOrder = currentState.tabs.size,
+                    isActiveTab = 1,
+                    executionMode = "PAPER",
+                    updatedAt = now
+                )
+            )
+            newTabId
+        }
+        db.workspaceDao().setActiveTab(tabId)
+
+        val existingRuntime = db.workspaceDao().getRuntimeState(tabId)
+        val nextRuntime = existingRuntime?.copy(
+            strategyId = strategy.id,
+            targetSplitId = split.id,
+            currentStep = if (existingRuntime.strategyId == strategy.id) existingRuntime.currentStep else 1,
+            currentStake = if (existingRuntime.strategyId == strategy.id && existingRuntime.currentStake > MoneyMath.ZERO) {
+                existingRuntime.currentStake
+            } else {
+                MoneyMath.clampStake(strategy.baseStake)
+            },
+            updatedAt = now
+        ) ?: BotRuntimeStateEntity(
+            tabId = tabId,
+            providerId = split.providerId,
+            gameId = split.gameId,
+            strategyId = strategy.id,
+            targetSplitId = split.id,
+            currentStep = 1,
+            currentStake = MoneyMath.clampStake(strategy.baseStake),
+            triggerStreakCount = 0,
+            cooldownRemaining = 0,
+            recentMultipliersJson = "[]",
+            sessionProfit = MoneyMath.ZERO,
+            sessionMaxDrawdown = MoneyMath.ZERO,
+            deepestStepReached = 0,
+            isRunning = 0,
+            needsResumeConfirmation = 0,
+            lastKnownBalance = MoneyMath.ZERO,
+            updatedAt = now
+        )
+        db.workspaceDao().upsertRuntimeState(nextRuntime)
+
+        val targetTitle = parentTarget?.title?.ifBlank { parentTarget.timeframe } ?: "Target"
+        val gameTitle = formatGameDisplayTitle(split.gameId)
+        engine.onStrategyAssigned(tabId, "Linked '$targetTitle' • $gameTitle (${strategy.name})")
+        _syncFeedback.value = "Ready: $gameTitle linked to '$targetTitle' with ${strategy.name}"
+        onReady()
+    }
+
+    /**
+     * Launches a Browser session directly from a Target Goal:
+     * prefers its next active/waiting split if configured, or opens a sportsbook tab
+     * bound to that Target's chosen strategy.
+     */
+    fun launchTargetSession(
+        targetId: String,
+        preferredProviderId: String? = null,
+        onReady: () -> Unit = {}
+    ) = viewModelScope.launch {
+        val target = db.targetDao().getTargetById(targetId) ?: return@launch
+        val splits = db.targetDao().getSplitsForTarget(targetId)
+        val nextSplit = splits.firstOrNull { it.status == SplitStatus.RUNNING.name }
+            ?: splits.firstOrNull { it.status == SplitStatus.WAITING.name }
+            ?: splits.firstOrNull { it.status != SplitStatus.COMPLETED.name }
+
+        if (nextSplit != null) {
+            launchTargetSplitSession(nextSplit.id, onReady)
+            return@launch
+        }
+
+        val currentState = uiState.value
+        val activeTab = currentState.tabs.firstOrNull { it.isActiveTab == 1 }
+        val chosenSite = preferredProviderId?.let { pid ->
+            currentState.sportsbooks.firstOrNull { it.providerId.equals(pid, true) }
+        } ?: activeTab?.let { tab ->
+            currentState.sportsbooks.firstOrNull { it.providerId == tab.providerId }
+        } ?: currentState.sportsbooks.firstOrNull()
+        val strategy = target.strategyId?.let { sid ->
+            currentState.strategies.firstOrNull { it.id == sid }
+        } ?: currentState.strategies.firstOrNull() ?: return@launch
+
+        val now = System.currentTimeMillis()
+        val providerId = chosenSite?.providerId ?: "FOOTBALL_COM"
+        val existingProviderTab = currentState.tabs.firstOrNull { it.providerId == providerId }
+        val tabId = if (existingProviderTab != null) {
+            existingProviderTab.tabId
+        } else {
+            val newTabId = "tab_${UUID.randomUUID().toString().take(8)}"
+            db.workspaceDao().upsertTab(
+                BrowserTabEntity(
+                    tabId = newTabId,
+                    providerId = providerId,
+                    gameId = "LOBBY",
+                    title = "${chosenSite?.displayName ?: "Sportsbook"} Session",
+                    currentUrl = chosenSite?.baseUrl ?: "https://www.football.com/ng/games",
+                    iframeUrl = null,
+                    sortOrder = currentState.tabs.size,
+                    isActiveTab = 1,
+                    executionMode = "PAPER",
+                    updatedAt = now
+                )
+            )
+            newTabId
+        }
+        db.workspaceDao().setActiveTab(tabId)
+
+        val existingRuntime = db.workspaceDao().getRuntimeState(tabId)
+        val nextRuntime = existingRuntime?.copy(
+            strategyId = strategy.id,
+            currentStep = 1,
+            currentStake = MoneyMath.clampStake(strategy.baseStake),
+            updatedAt = now
+        ) ?: BotRuntimeStateEntity(
+            tabId = tabId,
+            providerId = providerId,
+            gameId = existingProviderTab?.gameId ?: "LOBBY",
+            strategyId = strategy.id,
+            targetSplitId = null,
+            currentStep = 1,
+            currentStake = MoneyMath.clampStake(strategy.baseStake),
+            triggerStreakCount = 0,
+            cooldownRemaining = 0,
+            recentMultipliersJson = "[]",
+            sessionProfit = MoneyMath.ZERO,
+            sessionMaxDrawdown = MoneyMath.ZERO,
+            deepestStepReached = 0,
+            isRunning = 0,
+            needsResumeConfirmation = 0,
+            lastKnownBalance = MoneyMath.ZERO,
+            updatedAt = now
+        )
+        db.workspaceDao().upsertRuntimeState(nextRuntime)
+
+        val targetTitle = target.title.ifBlank { "${target.timeframe} Target" }
+        engine.onStrategyAssigned(tabId, "Linked '$targetTitle' • ${strategy.name}")
+        _syncFeedback.value = "Launched '$targetTitle' with ${strategy.name}"
+        onReady()
     }
 
     fun exportLedgerToUri(uri: Uri) = viewModelScope.launch(Dispatchers.IO) {
@@ -1242,6 +1513,7 @@ private fun TargetWithSplitsRelation.toDomain(): TargetGoal = TargetGoal(
     id = target.id,
     title = target.title,
     timeframe = runCatching { TargetTimeframe.valueOf(target.timeframe) }.getOrDefault(TargetTimeframe.DAILY),
+    strategyId = target.strategyId,
     targetAmount = target.targetAmount,
     currentAmount = target.currentAmount,
     globalStopLoss = target.globalStopLoss,

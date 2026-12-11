@@ -35,6 +35,7 @@ data class TargetEntity(
     @PrimaryKey val id: String,
     val title: String = "",
     val timeframe: String,
+    @ColumnInfo(name = "strategy_id") val strategyId: String? = null,
     @ColumnInfo(name = "target_amount") val targetAmount: BigDecimal,
     @ColumnInfo(name = "current_amount") val currentAmount: BigDecimal,
     @ColumnInfo(name = "global_stop_loss") val globalStopLoss: BigDecimal,

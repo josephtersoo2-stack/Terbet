@@ -94,14 +94,24 @@ private data class EditableLadderRow(
 fun StrategyStudioScreen(
     state: TerBetUiState,
     progressionCalculator: ProgressionCalculator,
+    initialStrategyId: String? = null,
+    onConsumeInitialStrategyId: () -> Unit = {},
     onSaveAndSync: (StrategyConfig) -> Unit,
     onCreateNewStrategy: (String, StrategyType) -> Unit,
+    onAssignToTarget: (targetId: String, strategyId: String) -> Unit = { _, _ -> },
+    onOpenTargets: () -> Unit = {},
     onLaunchPaperTest: (StrategyConfig) -> Unit,
     onRunBacktest: (StrategyConfig) -> Unit,
     onDismissSimulation: () -> Unit
 ) {
     val ext = TerBetThemeTokens.colors
-    var selectedStrategyId by remember { mutableStateOf(state.strategies.firstOrNull()?.id ?: "") }
+    var selectedStrategyId by remember { mutableStateOf(initialStrategyId ?: state.strategies.firstOrNull()?.id ?: "") }
+    LaunchedEffect(initialStrategyId) {
+        if (!initialStrategyId.isNullOrBlank()) {
+            selectedStrategyId = initialStrategyId
+            onConsumeInitialStrategyId()
+        }
+    }
     val activeStrategy = state.strategies.firstOrNull { it.id == selectedStrategyId }
         ?: state.strategies.firstOrNull()
 
@@ -266,6 +276,68 @@ fun StrategyStudioScreen(
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // 0. Active Target Link Strip (connects Strategy Studio <-> Targets workflow)
+            val dailyTarget = state.targets.firstOrNull { it.timeframe == com.terbet.core.model.TargetTimeframe.DAILY }
+                ?: state.targets.firstOrNull()
+            if (dailyTarget != null && activeStrategy != null) {
+                val isLinkedToDaily = dailyTarget.strategyId == activeStrategy.id
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isLinkedToDaily) ext.profitPillBg else ext.surfaceInput,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isLinkedToDaily) ext.profitEmerald.copy(alpha = 0.5f) else ext.borderSubtle
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("strategy_target_link_bar")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { onOpenTargets() }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.TrackChanges,
+                                contentDescription = null,
+                                tint = if (isLinkedToDaily) ext.profitEmerald else ext.textSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (isLinkedToDaily) {
+                                    "Linked to '${dailyTarget.title.ifBlank { dailyTarget.timeframe.label }}'"
+                                } else {
+                                    "Target: ${dailyTarget.title.ifBlank { dailyTarget.timeframe.label }}"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ext.textPrimary,
+                                maxLines = 1
+                            )
+                        }
+                        if (!isLinkedToDaily) {
+                            TextButton(
+                                onClick = { onAssignToTarget(dailyTarget.id, activeStrategy.id) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.testTag("strategy_link_to_target_button")
+                            ) {
+                                Text("Use for Target", style = MaterialTheme.typography.labelLarge, color = ext.profitEmerald)
+                            }
+                        } else {
+                            StatusPill(text = "Active", tone = PillTone.EMERALD)
+                        }
+                    }
+                }
+            }
+
             // 1. Header + Backtest + New
             Row(
                 modifier = Modifier.fillMaxWidth(),

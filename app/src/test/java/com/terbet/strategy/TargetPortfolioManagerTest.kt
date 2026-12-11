@@ -11,6 +11,7 @@ import com.terbet.core.model.TargetTimeframe
 import com.terbet.strategy.target.PortfolioEvaluation
 import com.terbet.strategy.target.SplitAllocationInput
 import com.terbet.strategy.target.TargetPortfolioManager
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -46,6 +47,7 @@ class TargetPortfolioManagerTest {
     @Test
     fun dailySplitHitAutoLocksAndRotatesToNextWaitingGameTab() = runTest {
         TerBetDatabaseSeeder.seedIfEmpty(db)
+        TerBetDatabaseSeeder.seedWorkspaceTabsForTest(db)
         prefs.setAutoRotateOnTargetHit(true)
 
         val now = System.currentTimeMillis()
@@ -89,6 +91,7 @@ class TargetPortfolioManagerTest {
     @Test
     fun globalDailyStopLossTripsCircuitBreakerAndHaltsAllRunningBots() = runTest {
         TerBetDatabaseSeeder.seedIfEmpty(db)
+        TerBetDatabaseSeeder.seedWorkspaceTabsForTest(db)
         val now = System.currentTimeMillis()
 
         val daily = manager.createTargetWithSplits(
@@ -120,6 +123,7 @@ class TargetPortfolioManagerTest {
     @Test
     fun parentDailyTargetCompletionLocksAllBots() = runTest {
         TerBetDatabaseSeeder.seedIfEmpty(db)
+        TerBetDatabaseSeeder.seedWorkspaceTabsForTest(db)
         val now = System.currentTimeMillis()
         val daily = manager.createTargetWithSplits(
             timeframe = TargetTimeframe.DAILY,
@@ -176,11 +180,13 @@ class TargetPortfolioManagerTest {
     fun seederCreatesNoDefaultSplitsAndSupportsMultiTargetTitleAndSplitDelete() = runTest {
         TerBetDatabaseSeeder.seedIfEmpty(db)
 
-        // Fresh install should NOT have default multi-game target splits
+        // Fresh install should NOT have default multi-game target splits or hardcoded live sessions
         val initialSplits = db.targetDao().getSplitsForTarget("target_daily_current")
         assertTrue(initialSplits.isEmpty())
+        assertTrue(db.workspaceDao().observeTabs().first().isEmpty())
+        assertTrue(db.workspaceDao().getRunningStates().isEmpty())
 
-        // User-created target with custom title coexists with existing daily target
+        // User-created target with custom title and linked strategy coexists with existing daily target
         val customTarget = manager.createTargetWithSplits(
             timeframe = TargetTimeframe.DAILY,
             targetAmount = MoneyMath.ngn(25000),
@@ -189,9 +195,12 @@ class TargetPortfolioManagerTest {
                 SplitAllocationInput("FOOTBALL_COM", "SUPER_HERO", MoneyMath.ngn(12000), "strat_triggered_martingale")
             ),
             title = "Evening Sprint",
+            strategyId = "strat_recovery_ladder",
             archivePrevious = false
         )
-        assertEquals("Evening Sprint", db.targetDao().getTargetById(customTarget.id)?.title)
+        val persisted = db.targetDao().getTargetById(customTarget.id)
+        assertEquals("Evening Sprint", persisted?.title)
+        assertEquals("strat_recovery_ladder", persisted?.strategyId)
         assertEquals(2, db.targetDao().getActiveTargets().count { it.timeframe == "DAILY" })
 
         // Deleting a split removes it cleanly

@@ -37,6 +37,8 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.StopCircle
+import androidx.compose.material.icons.filled.TrackChanges
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -74,12 +76,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.terbet.app.TerBetUiState
 import com.terbet.core.browser.TabManager
+import com.terbet.core.database.SportsbookSiteEntity
 import com.terbet.core.designsystem.PillTone
 import com.terbet.core.designsystem.StatusPill
 import com.terbet.core.designsystem.TerBetCard
 import com.terbet.core.designsystem.TerBetThemeTokens
 import com.terbet.core.model.ExecutionMode
 import com.terbet.core.model.MoneyMath
+import com.terbet.core.model.TargetTimeframe
 import com.terbet.core.model.browser.LiveTabTelemetry
 import com.terbet.core.model.browser.TabNavigationSnapshot
 import org.mozilla.geckoview.GeckoView
@@ -95,6 +99,9 @@ fun BrowserScreen(
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
     onAddGameTab: (String) -> Unit,
+    onOpenSportsbook: (SportsbookSiteEntity) -> Unit,
+    onLaunchTarget: (String) -> Unit,
+    onOpenTargets: () -> Unit,
     onNavigateUrl: (String) -> Unit,
     onGoBack: () -> Unit,
     onGoForward: () -> Unit,
@@ -145,7 +152,14 @@ fun BrowserScreen(
     } ?: ExecutionMode.PAPER
     val iframeAttached = telemetry.iframeConnected || !activeTab?.iframeUrl.isNullOrBlank()
     val isBotRunning = engineSnapshot?.isRunning ?: (activeRuntime?.isRunning == 1)
+    val anyBotRunning = state.runtimeStates.any { it.isRunning == 1 } || isBotRunning
     val isDesyncPaused = (engineSnapshot?.isPausedForDesync == true) || (activeRuntime?.needsResumeConfirmation == 1)
+    val linkedSplit = activeRuntime?.targetSplitId?.let { splitId ->
+        state.targets.flatMap { it.splits }.firstOrNull { it.id == splitId }
+    }
+    val linkedTarget = linkedSplit?.let { sp ->
+        state.targets.firstOrNull { it.id == sp.targetId }
+    } ?: state.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY } ?: state.targets.firstOrNull()
     val recentMultipliers = remember(telemetry.recentMultipliers, activeRuntime?.recentMultipliersJson) {
         if (telemetry.recentMultipliers.isNotEmpty()) {
             telemetry.recentMultipliers
@@ -236,16 +250,14 @@ fun BrowserScreen(
                             color = if (isSelected) ext.textPrimary else ext.textSecondary,
                             maxLines = 1
                         )
-                        if (providerTabs.size > 1) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = "Close tab ${tab.title}",
-                                tint = ext.textSecondary,
-                                modifier = Modifier
-                                    .size(16.dp)
-                                    .clickable { onCloseTab(tab.tabId) }
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Close tab ${tab.title}",
+                            tint = ext.textSecondary,
+                            modifier = Modifier
+                                .size(16.dp)
+                                .clickable { onCloseTab(tab.tabId) }
+                        )
                     }
                 }
             }
@@ -368,13 +380,126 @@ fun BrowserScreen(
             Spacer(modifier = Modifier.height(2.5.dp))
         }
 
-        // 3. Full-Viewport Live Mozilla GeckoView + Collapsible Floating Bot HUD
+        // 3. Full-Viewport Live Mozilla GeckoView + Collapsible Floating Bot HUD (or Clean Linked Launcher when no tab open)
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            if (activeTab != null) {
+            if (activeTab == null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 20.dp, vertical = 24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    TerBetCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("browser_empty_launcher_card"),
+                        contentPadding = PaddingValues(18.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.TrackChanges,
+                                contentDescription = null,
+                                tint = ext.profitEmerald,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Text(
+                                text = "Start a Linked Session",
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                color = ext.textPrimary
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Launch from your active Target (carrying its linked strategy & game splits) or open a sportsbook tab directly.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = ext.textSecondary
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        if (linkedTarget != null) {
+                            val targetTitle = linkedTarget.title.ifBlank { "${linkedTarget.timeframe.label} Target" }
+                            Button(
+                                onClick = { onLaunchTarget(linkedTarget.id) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = ext.profitEmerald,
+                                    contentColor = Color.White
+                                ),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("browser_launch_target_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Launch \"$targetTitle\"",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                        }
+                        OutlinedButton(
+                            onClick = onOpenTargets,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, ext.borderSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(44.dp)
+                                .testTag("browser_manage_targets_button")
+                        ) {
+                            Text(
+                                text = "Configure Targets & Splits",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ext.textPrimary
+                            )
+                        }
+                        if (state.sportsbooks.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Text(
+                                text = "OR OPEN SPORTSBOOK DIRECTLY",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.textSecondary
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                state.sportsbooks.forEach { site ->
+                                    OutlinedButton(
+                                        onClick = { onOpenSportsbook(site) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, ext.borderSubtle),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        modifier = Modifier.testTag("browser_quick_site_${site.providerId}")
+                                    ) {
+                                        Text(
+                                            text = site.displayName,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = ext.textPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
                 AndroidView(
                     factory = { context ->
                         GeckoView(context).also { view ->
@@ -395,121 +520,144 @@ fun BrowserScreen(
                         .fillMaxSize()
                         .testTag("geckoview_host")
                 )
-            }
 
-            // 4. Collapsible Floating Bot HUD Overlay (unobtrusive when collapsed so user can log in & play freely)
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
-            ) {
-                TerBetCard(
-                    modifier = Modifier.testTag("browser_bot_hud"),
-                    backgroundColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
-                    borderColor = if (isBotRunning) ext.profitEmerald.copy(alpha = 0.7f) else ext.borderSubtle,
-                    contentPadding = PaddingValues(12.dp)
+                // 4. Collapsible Floating Bot HUD Overlay (unobtrusive when collapsed so user can log in & play freely)
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
                 ) {
-                    // Always-visible Compact HUD Header Bar
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    TerBetCard(
+                        modifier = Modifier.testTag("browser_bot_hud"),
+                        backgroundColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                        borderColor = if (isBotRunning) ext.profitEmerald.copy(alpha = 0.7f) else ext.borderSubtle,
+                        contentPadding = PaddingValues(12.dp)
                     ) {
+                        // Always-visible Compact HUD Header Bar
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable { hudExpanded = !hudExpanded }
-                                .testTag("hud_expand_toggle")
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.SmartToy,
-                                contentDescription = null,
-                                tint = if (isBotRunning) ext.profitEmerald else ext.textSecondary,
-                                modifier = Modifier.size(19.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable { hudExpanded = !hudExpanded }
+                                    .testTag("hud_expand_toggle")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.SmartToy,
+                                    contentDescription = null,
+                                    tint = if (isBotRunning) ext.profitEmerald else ext.textSecondary,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = telemetry.liveMultiplier?.let { MoneyMath.formatMultiplier(it) } ?: telemetry.phase,
+                                            style = MaterialTheme.typography.titleMedium.copy(
+                                                fontWeight = FontWeight.Bold,
+                                                fontFeatureSettings = "tnum"
+                                            ),
+                                            color = if (telemetry.phase == "CRASHED") ext.dangerCrimson else ext.profitEmerald,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = "• ${engineSnapshot?.strategyName ?: activeStrategy?.name ?: "Strategy"}",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = ext.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        StatusPill(
+                                            text = if (isBotRunning) "RUNNING" else "STOPPED",
+                                            tone = if (isBotRunning) PillTone.EMERALD else PillTone.NEUTRAL,
+                                            showDot = isBotRunning,
+                                            modifier = Modifier.testTag("hud_status_pill")
+                                        )
+                                    }
+                                    val walletPrefix = if (currentMode == ExecutionMode.PAPER) "Paper" else "Wallet"
+                                    val pnlSuffix = if (sessionProfit.compareTo(MoneyMath.ZERO) != 0) {
+                                        " • P&L ${MoneyMath.formatNaira(sessionProfit, includePlusSign = true)}"
+                                    } else {
+                                        ""
+                                    }
                                     Text(
-                                        text = telemetry.liveMultiplier?.let { MoneyMath.formatMultiplier(it) } ?: telemetry.phase,
-                                        style = MaterialTheme.typography.titleMedium.copy(
-                                            fontWeight = FontWeight.Bold,
-                                            fontFeatureSettings = "tnum"
-                                        ),
-                                        color = if (telemetry.phase == "CRASHED") ext.dangerCrimson else ext.profitEmerald,
-                                        maxLines = 1
-                                    )
-                                    Text(
-                                        text = "• ${engineSnapshot?.strategyName ?: activeStrategy?.name ?: "Strategy"}",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = ext.textPrimary,
+                                        text = liveBalance?.let { "$walletPrefix: ${MoneyMath.formatNaira(it)}$pnlSuffix • ${currentMode.label}" }
+                                            ?: "$walletPrefix: — • ${currentMode.label} • Tap to ${if (hudExpanded) "collapse" else "expand"}",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                        color = if (isDesyncPaused) ext.dangerCrimson else ext.textSecondary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                val walletPrefix = if (currentMode == ExecutionMode.PAPER) "Paper" else "Wallet"
-                                val pnlSuffix = if (sessionProfit.compareTo(MoneyMath.ZERO) != 0) {
-                                    " • P&L ${MoneyMath.formatNaira(sessionProfit, includePlusSign = true)}"
-                                } else {
-                                    ""
-                                }
-                                Text(
-                                    text = liveBalance?.let { "$walletPrefix: ${MoneyMath.formatNaira(it)}$pnlSuffix • ${currentMode.label}" }
-                                        ?: "$walletPrefix: — • ${currentMode.label} • Tap to ${if (hudExpanded) "collapse" else "expand"}",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                    color = if (isDesyncPaused) ext.dangerCrimson else ext.textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Icon(
-                                imageVector = if (hudExpanded) Icons.Filled.ExpandMore else Icons.Filled.ExpandLess,
-                                contentDescription = if (hudExpanded) "Collapse Bot HUD" else "Expand Bot HUD",
-                                tint = ext.textSecondary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-
-                        if (!hudExpanded) {
-                            Spacer(modifier = Modifier.width(6.dp))
-                            OutlinedButton(
-                                onClick = onToggleBot,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, if (isBotRunning) ext.profitEmerald else ext.borderSubtle),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                modifier = Modifier.height(38.dp).testTag("hud_compact_run_button")
-                            ) {
                                 Icon(
-                                    imageVector = if (isBotRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                    contentDescription = if (isBotRunning) "Pause bot" else "Arm bot",
-                                    modifier = Modifier.size(16.dp)
+                                    imageVector = if (hudExpanded) Icons.Filled.ExpandMore else Icons.Filled.ExpandLess,
+                                    contentDescription = if (hudExpanded) "Collapse Bot HUD" else "Expand Bot HUD",
+                                    tint = ext.textSecondary,
+                                    modifier = Modifier.size(20.dp)
                                 )
-                                Spacer(modifier = Modifier.width(3.dp))
-                                Text(if (isBotRunning) "Pause" else "Arm", style = MaterialTheme.typography.labelMedium)
                             }
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Button(
-                                onClick = onEmergencyStop,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = ext.dangerCrimson,
-                                    contentColor = Color.White
-                                ),
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                modifier = Modifier.height(38.dp).testTag("hud_compact_stop_button")
-                            ) {
-                                Text("STOP", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
+
+                            if (!hudExpanded) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                OutlinedButton(
+                                    onClick = onToggleBot,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, if (isBotRunning) ext.profitEmerald else ext.borderSubtle),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(38.dp).testTag("hud_compact_run_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (isBotRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                        contentDescription = if (isBotRunning) "Pause bot" else "Arm bot",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(if (isBotRunning) "Pause" else "Arm", style = MaterialTheme.typography.labelMedium)
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                if (anyBotRunning) {
+                                    Button(
+                                        onClick = onEmergencyStop,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = ext.dangerCrimson,
+                                            contentColor = Color.White
+                                        ),
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(38.dp).testTag("hud_compact_stop_button")
+                                    ) {
+                                        Text("STOP", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = {},
+                                        enabled = false,
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, ext.borderSubtle),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(38.dp).testTag("hud_compact_stopped_badge")
+                                    ) {
+                                        Text(
+                                            text = "Stopped",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = ext.textSecondary
+                                        )
+                                    }
+                                }
                             }
                         }
-                    }
 
-                    // Expanded Full Telemetry & Automation Controls
-                    AnimatedVisibility(visible = hudExpanded) {
+                        // Expanded Full Telemetry & Automation Controls
+                        AnimatedVisibility(visible = hudExpanded) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -553,6 +701,67 @@ fun BrowserScreen(
                                         ) {
                                             Text("Verify & Resume", color = ext.profitEmerald, style = MaterialTheme.typography.labelMedium)
                                         }
+                                    }
+                                }
+                            }
+
+                            // Linked Target & Split context strip
+                            if (linkedTarget != null) {
+                                val targetLabel = linkedTarget.title.ifBlank { "${linkedTarget.timeframe.label} Target" }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = ext.surfaceInput,
+                                    border = BorderStroke(1.dp, ext.borderSubtle),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onOpenTargets() }
+                                        .testTag("hud_target_link_strip")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.TrackChanges,
+                                                contentDescription = null,
+                                                tint = ext.profitEmerald,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "$targetLabel • ${MoneyMath.formatCompactNaira(linkedTarget.currentAmount)} / ${MoneyMath.formatCompactNaira(linkedTarget.targetAmount)}",
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                                    color = ext.textPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (linkedSplit != null) {
+                                                    val splitGameLabel = linkedSplit.gameId.replace("_", " ").lowercase()
+                                                        .split(" ").joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
+                                                    Text(
+                                                        text = "Split: $splitGameLabel (${MoneyMath.formatCompactNaira(linkedSplit.currentAmount)} / ${MoneyMath.formatCompactNaira(linkedSplit.allocatedAmount)})",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                                        color = ext.textSecondary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Targets ›",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = ext.profitEmerald
+                                        )
                                     }
                                 }
                             }
@@ -827,36 +1036,71 @@ fun BrowserScreen(
                                     )
                                 }
 
-                                Button(
-                                    onClick = onEmergencyStop,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = ext.dangerCrimson,
-                                        contentColor = Color.White
-                                    ),
-                                    shape = RoundedCornerShape(12.dp),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
-                                    modifier = Modifier
-                                        .weight(1.05f)
-                                        .height(48.dp)
-                                        .testTag("hud_emergency_stop_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Warning,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(3.dp))
-                                    Text(
-                                        text = "STOP",
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                if (anyBotRunning) {
+                                    Button(
+                                        onClick = onEmergencyStop,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = ext.dangerCrimson,
+                                            contentColor = Color.White
+                                        ),
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                                        modifier = Modifier
+                                            .weight(1.05f)
+                                            .height(48.dp)
+                                            .testTag("hud_emergency_stop_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Warning,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = "STOP",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = {},
+                                        enabled = false,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = ext.surfaceInput,
+                                            contentColor = ext.textSecondary,
+                                            disabledContainerColor = ext.surfaceInput,
+                                            disabledContentColor = ext.textSecondary
+                                        ),
+                                        border = BorderStroke(1.dp, ext.borderSubtle),
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                                        modifier = Modifier
+                                            .weight(1.05f)
+                                            .height(48.dp)
+                                            .testTag("hud_stopped_state_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.StopCircle,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = "Stopped",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
+                }
                 }
             }
         }

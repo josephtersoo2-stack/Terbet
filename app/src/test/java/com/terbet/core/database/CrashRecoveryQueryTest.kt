@@ -15,7 +15,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(application = Application::class)
+@Config(sdk = [34], application = Application::class)
 class CrashRecoveryQueryTest {
 
     private lateinit var db: TerBetDatabase
@@ -34,6 +34,7 @@ class CrashRecoveryQueryTest {
     @Test
     fun seedsDefaultSportsbooksAndResolvesCrashRecoveryPendingBets() = runTest {
         TerBetDatabaseSeeder.seedIfEmpty(db)
+        TerBetDatabaseSeeder.seedWorkspaceTabsForTest(db)
         assertEquals(3, db.sportsbookDao().count())
 
         val now = System.currentTimeMillis()

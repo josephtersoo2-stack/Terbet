@@ -77,6 +77,7 @@ fun DashboardScreen(
     onToggleTheme: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenAntiKillWizard: () -> Unit,
+    onOpenTargets: () -> Unit = {},
     onResumeSession: (String) -> Unit,
     onOpenSportsbook: (SportsbookSiteEntity) -> Unit,
     onAddCustomSite: (String, String) -> String?,
@@ -300,7 +301,13 @@ fun DashboardScreen(
             val pct = dailyTarget?.progressPercent ?: 0f
             val remaining = dailyTarget?.remainingAmount ?: target
 
-            TerBetCard(modifier = Modifier.testTag("dashboard_today_target_card")) {
+            val linkedTargetStrat = dailyTarget?.strategyId?.let { sid ->
+                state.strategies.firstOrNull { it.id == sid }
+            }
+            TerBetCard(
+                onClick = onOpenTargets,
+                modifier = Modifier.testTag("dashboard_today_target_card")
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -353,11 +360,27 @@ fun DashboardScreen(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                Text(
-                    text = "${MoneyMath.formatNaira(remaining)} remaining today",
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
-                    color = ext.textSecondary
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${MoneyMath.formatNaira(remaining)} remaining today",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                        color = ext.textSecondary,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (linkedTargetStrat != null) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        StatusPill(
+                            text = linkedTargetStrat.name,
+                            tone = PillTone.NEUTRAL
+                        )
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(14.dp))
 
@@ -478,7 +501,19 @@ fun DashboardScreen(
             }
         }
 
-        // 6. Live Sessions
+        // 6. Live Sessions (Strictly real user-configured / active sessions)
+        val liveSessions = state.runtimeStates.filter { rt ->
+            val hasTab = state.tabs.any { it.tabId == rt.tabId }
+            val tel = state.tabTelemetry[rt.tabId]
+            hasTab && (
+                rt.isRunning == 1 ||
+                    rt.needsResumeConfirmation == 1 ||
+                    rt.targetSplitId != null ||
+                    rt.sessionProfit.compareTo(MoneyMath.ZERO) != 0 ||
+                    rt.deepestStepReached > 0 ||
+                    tel?.iframeConnected == true
+                )
+        }
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -491,61 +526,110 @@ fun DashboardScreen(
                     color = ext.textSecondary
                 )
                 StatusPill(
-                    text = if (activeBotCount > 0) "LIVE" else "READY",
-                    tone = if (activeBotCount > 0) PillTone.EMERALD else PillTone.NEUTRAL,
+                    text = when {
+                        activeBotCount > 0 -> "LIVE"
+                        liveSessions.isNotEmpty() -> "LINKED"
+                        else -> "NONE"
+                    },
+                    tone = when {
+                        activeBotCount > 0 -> PillTone.EMERALD
+                        liveSessions.isNotEmpty() -> PillTone.AMBER
+                        else -> PillTone.NEUTRAL
+                    },
                     showDot = true
                 )
             }
         }
 
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                state.runtimeStates.forEach { rt ->
-                    val tab = state.tabs.firstOrNull { it.tabId == rt.tabId }
-                    val strat = state.strategies.firstOrNull { it.id == rt.strategyId }
-                    val elapsedSec = ((nowTickMs - rt.updatedAt) / 1000L).coerceAtLeast(0L)
-                    val ageLabel = when {
-                        elapsedSec < 60L -> "${elapsedSec}s ago"
-                        elapsedSec < 3600L -> "${elapsedSec / 60L}m ago"
-                        else -> "${elapsedSec / 3600L}h ago"
-                    }
-                    val tel = state.tabTelemetry[rt.tabId]
-                    val statusTag = when {
-                        rt.isRunning == 1 -> "Running"
-                        tel?.iframeConnected == true -> "Iframe Ready"
-                        else -> "Standby"
-                    }
-                    TerBetCard(
-                        onClick = { onOpenBrowserTab(rt.tabId) },
-                        modifier = Modifier.testTag("live_session_${rt.tabId}")
+            if (liveSessions.isEmpty()) {
+                TerBetCard(modifier = Modifier.testTag("dashboard_empty_live_sessions")) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "${tab?.title ?: rt.gameId} • ${strat?.name ?: "Strategy"}",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = ext.textPrimary,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            NairaText(
-                                amount = rt.sessionProfit,
-                                includePlusSign = true,
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = if (rt.sessionProfit >= MoneyMath.ZERO) ext.profitEmerald else ext.dangerCrimson
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "$statusTag • Updated $ageLabel • Step ${rt.currentStep}/${strat?.maxSteps ?: 6} • Target ${MoneyMath.formatMultiplier(strat?.targetOdds ?: MoneyMath.ngn("1.50"))}",
-                            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                            text = "No live sessions yet",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = ext.textPrimary
+                        )
+                        Text(
+                            text = "Start by setting your profit target and strategy in Targets, or open a sportsbook above to begin a real session.",
+                            style = MaterialTheme.typography.bodyMedium,
                             color = ext.textSecondary
                         )
+                        Button(
+                            onClick = onOpenTargets,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ext.profitEmerald,
+                                contentColor = Color.White
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.testTag("dashboard_start_from_targets_button")
+                        ) {
+                            Text("Set Target & Launch Session", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    liveSessions.forEach { rt ->
+                        val tab = state.tabs.firstOrNull { it.tabId == rt.tabId }
+                        val strat = state.strategies.firstOrNull { it.id == rt.strategyId }
+                        val linkedGoalAndSplit = rt.targetSplitId?.let { splitId ->
+                            state.targets.firstNotNullOfOrNull { goal ->
+                                goal.splits.firstOrNull { it.id == splitId }?.let { sp -> goal to sp }
+                            }
+                        }
+                        val elapsedSec = ((nowTickMs - rt.updatedAt) / 1000L).coerceAtLeast(0L)
+                        val ageLabel = when {
+                            elapsedSec < 60L -> "${elapsedSec}s ago"
+                            elapsedSec < 3600L -> "${elapsedSec / 60L}m ago"
+                            else -> "${elapsedSec / 3600L}h ago"
+                        }
+                        val tel = state.tabTelemetry[rt.tabId]
+                        val statusTag = when {
+                            rt.isRunning == 1 -> "Running"
+                            rt.needsResumeConfirmation == 1 -> "Needs Recovery"
+                            tel?.iframeConnected == true -> "Iframe Ready"
+                            linkedGoalAndSplit != null -> "Target Linked"
+                            else -> "Paused"
+                        }
+                        TerBetCard(
+                            onClick = { onOpenBrowserTab(rt.tabId) },
+                            modifier = Modifier.testTag("live_session_${rt.tabId}")
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${tab?.title ?: rt.gameId} • ${strat?.name ?: "Strategy"}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = ext.textPrimary,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                NairaText(
+                                    amount = rt.sessionProfit,
+                                    includePlusSign = true,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (rt.sessionProfit >= MoneyMath.ZERO) ext.profitEmerald else ext.dangerCrimson
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            val targetPrefix = linkedGoalAndSplit?.let { (goal, _) ->
+                                "${goal.title.ifBlank { goal.timeframe.label }} • "
+                            }.orEmpty()
+                            Text(
+                                text = "$targetPrefix$statusTag • Updated $ageLabel • Step ${rt.currentStep}/${strat?.maxSteps ?: 6} • Target ${MoneyMath.formatMultiplier(strat?.targetOdds ?: MoneyMath.ngn("1.50"))}",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                                color = ext.textSecondary
+                            )
+                        }
                     }
                 }
             }
