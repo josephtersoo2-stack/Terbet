@@ -105,23 +105,37 @@ class StrategyEngineManager(
             }
         }
 
-        // Start Phase 5 Tab Heartbeat Watchdog (>15s armed stall -> pause + wait network + reload + reconcile)
+        // Start Tab Heartbeat Watchdog (only recovers genuine stalls on an already-attached live game iframe)
         heartbeatWatchdog.start(
             scope = externalScope,
             onTabStalled = { tabId, stalledForMs ->
+                val tel = _liveTelemetry.value[tabId]
+                val nav = tabManager.navigationStates.value[tabId]
+                val hasActiveGameStream = tel != null && tel.iframeConnected && tel.lastTelemetryAtMs > 0L
+                if (!hasActiveGameStream || nav?.isLoading == true) {
+                    return@start
+                }
                 val now = System.currentTimeMillis()
                 watchdogPausedTabs[tabId] = true
                 dispatchedThisRound.remove(tabId)
                 val sec = (stalledForMs / 1000L).coerceAtLeast(15L)
-                val msg = "WATCHDOG • Telemetry stalled for ${sec}s — pausing entries & checking network"
+                val msg = "WATCHDOG • Game stream stalled for ${sec}s — pausing entries & checking network"
                 logEvent(tabId, now, msg, isError = true)
                 refreshSnapshotFromDb(tabId, statusOverride = msg)
             },
             onReloadTab = { tabId ->
+                val tel = _liveTelemetry.value[tabId]
+                val nav = tabManager.navigationStates.value[tabId]
+                val runtime = database.workspaceDao().getRuntimeState(tabId)
+                val hasActiveGameStream = tel != null && tel.iframeConnected && tel.lastTelemetryAtMs > 0L
+                if (!hasActiveGameStream || nav?.isLoading == true || runtime?.isRunning != 1) {
+                    watchdogPausedTabs.remove(tabId)
+                    return@start
+                }
                 val now = System.currentTimeMillis()
                 reconciledTabs.remove(tabId)
                 dispatchedThisRound.remove(tabId)
-                val msg = "WATCHDOG • Reloading session & re-running Crash Recovery Reconciler"
+                val msg = "WATCHDOG • Reloading frozen game session & running Crash Recovery Reconciler"
                 logEvent(tabId, now, msg, isError = false)
                 refreshSnapshotFromDb(tabId, statusOverride = msg)
                 tabManager.reload(tabId)
@@ -133,6 +147,8 @@ class StrategyEngineManager(
         val now = System.currentTimeMillis()
         when (event) {
             is GameEvent.IframeDetected -> {
+                heartbeatWatchdog.recordTelemetryHeartbeat(event.tabId)
+                watchdogPausedTabs.remove(event.tabId)
                 database.workspaceDao().updateTabIframe(event.tabId, event.iframeUrl, now)
                 val msg = "IFRAME OK • Attached to ${event.iframeUrl.take(64)}"
                 updateTelemetry(event.tabId) { prev ->
@@ -186,6 +202,7 @@ class StrategyEngineManager(
             }
 
             is GameEvent.DomSelfTestResult -> {
+                heartbeatWatchdog.recordTelemetryHeartbeat(event.tabId)
                 pendingDomSelfTests.remove(event.tabId)?.complete(event)
                 if (event.passed) {
                     logEvent(event.tabId, now, "DOM Self-Test PASSED • All critical controls verified", isError = false)
@@ -193,6 +210,11 @@ class StrategyEngineManager(
                     val missing = event.missingKeys.joinToString(", ")
                     logEvent(event.tabId, now, "DOM Self-Test FAILED • Missing: $missing", isError = true)
                 }
+            }
+
+            is GameEvent.Heartbeat -> {
+                heartbeatWatchdog.recordTelemetryHeartbeat(event.tabId)
+                watchdogPausedTabs.remove(event.tabId)
             }
         }
     }
@@ -921,6 +943,8 @@ class StrategyEngineManager(
         val now = System.currentTimeMillis()
         dispatchedThisRound.remove(tabId)
         reconciledTabs.remove(tabId)
+        watchdogPausedTabs.remove(tabId)
+        heartbeatWatchdog.recordTelemetryHeartbeat(tabId)
         updateTelemetry(tabId) { prev ->
             prev.copy(
                 iframeConnected = false,

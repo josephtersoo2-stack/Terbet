@@ -101,7 +101,8 @@ data class TerBetUiState(
     val engineSnapshots: Map<String, TabRuntimeSnapshot> = emptyMap(),
     val tabNavigation: Map<String, TabNavigationSnapshot> = emptyMap(),
     val biometricAvailability: BiometricAvailability = BiometricAvailability.Unavailable,
-    val updateDownloadProgress: Int? = null
+    val updateDownloadProgress: Int? = null,
+    val selectedTargetByTab: Map<String, String> = emptyMap()
 )
 
 class TerBetViewModel(application: Application) : AndroidViewModel(application) {
@@ -113,6 +114,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private val _paperSimulation = MutableStateFlow<PaperSimulationSummary?>(null)
     private val _health = MutableStateFlow(container.systemHealthManager.checkHealth())
     private val _updateDownloadProgress = MutableStateFlow<Int?>(null)
+    private val _selectedTargetByTab = MutableStateFlow<Map<String, String>>(emptyMap())
 
     private val db = container.database
     private val engine = container.strategyEngineManager
@@ -161,8 +163,9 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         coreDataFlow,
         secondaryDataFlow,
         overlayFlow,
-        browserBridgeFlow
-    ) { core, sec, overlay, bridge ->
+        browserBridgeFlow,
+        _selectedTargetByTab
+    ) { core, sec, overlay, bridge, selectedTargets ->
         val domainStrategies = core.strategies.map { it.toDomain() }
         val domainTargets = core.targets.map { it.toDomain() }
         val metrics = computeMetrics(sec.ledger, core.runtime)
@@ -194,7 +197,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             engineSnapshots = bridge.engineSnapshots,
             tabNavigation = bridge.tabNavigation,
             biometricAvailability = container.biometricAuthManager.checkAvailability(),
-            updateDownloadProgress = bridge.updateDownloadProgress
+            updateDownloadProgress = bridge.updateDownloadProgress,
+            selectedTargetByTab = selectedTargets
         )
     }.stateIn(
         scope = viewModelScope,
@@ -575,6 +579,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
 
         container.tabManager.closeTab(tabId)
         engine.onTabClosed(tabId)
+        _selectedTargetByTab.value = _selectedTargetByTab.value - tabId
         db.workspaceDao().deleteTab(tabId)
 
         val fallback = remaining.firstOrNull { it.providerId == targetTab.providerId }
@@ -660,6 +665,61 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             )
         )
         val msg = "Assigned '${strategy.name}' to ${activeTab.title}"
+        engine.onStrategyAssigned(activeTab.tabId, msg)
+        _syncFeedback.value = msg
+    }
+
+    /**
+     * Binds a selected Target (and optional Split) directly to the active Browser tab
+     * without leaving the browser, automatically syncing its linked Strategy rule.
+     */
+    fun assignTargetToActiveTab(targetId: String, splitId: String? = null) = viewModelScope.launch {
+        val currentState = uiState.value
+        val activeTab = currentState.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: currentState.tabs.firstOrNull() ?: return@launch
+        val target = db.targetDao().getTargetById(targetId) ?: return@launch
+        val runtime = db.workspaceDao().getRuntimeState(activeTab.tabId) ?: return@launch
+
+        val splits = db.targetDao().getSplitsForTarget(targetId)
+        val resolvedSplit = splitId?.let { sid -> splits.firstOrNull { it.id == sid } }
+            ?: splits.firstOrNull {
+                it.providerId.equals(activeTab.providerId, true) &&
+                    it.gameId.equals(activeTab.gameId, true) &&
+                    it.status != SplitStatus.COMPLETED.name
+            }
+            ?: splits.firstOrNull {
+                it.providerId.equals(activeTab.providerId, true) &&
+                    it.status != SplitStatus.COMPLETED.name
+            }
+
+        val resolvedStrategyId = resolvedSplit?.strategyId?.takeIf { it.isNotBlank() }
+            ?: target.strategyId?.takeIf { it.isNotBlank() }
+            ?: runtime.strategyId
+        val strategy = currentState.strategies.firstOrNull { it.id == resolvedStrategyId }
+            ?: currentState.strategies.firstOrNull { it.id == runtime.strategyId }
+        val strategyChanged = strategy != null && strategy.id != runtime.strategyId
+
+        _selectedTargetByTab.value = _selectedTargetByTab.value + (activeTab.tabId to target.id)
+
+        db.workspaceDao().upsertRuntimeState(
+            runtime.copy(
+                strategyId = strategy?.id ?: runtime.strategyId,
+                targetSplitId = resolvedSplit?.id,
+                currentStep = if (strategyChanged) 1 else runtime.currentStep,
+                currentStake = if (strategyChanged && strategy != null) {
+                    MoneyMath.clampStake(strategy.baseStake)
+                } else {
+                    runtime.currentStake
+                },
+                triggerStreakCount = if (strategyChanged) 0 else runtime.triggerStreakCount,
+                cooldownRemaining = if (strategyChanged) 0 else runtime.cooldownRemaining,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+
+        val targetTitle = target.title.ifBlank { "${target.timeframe} Target" }
+        val strategySuffix = strategy?.let { " • ${it.name}" }.orEmpty()
+        val msg = "Target set: $targetTitle$strategySuffix"
         engine.onStrategyAssigned(activeTab.tabId, msg)
         _syncFeedback.value = msg
     }
@@ -1057,6 +1117,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             updatedAt = now
         )
         db.workspaceDao().upsertRuntimeState(nextRuntime)
+        _selectedTargetByTab.value = _selectedTargetByTab.value + (tabId to split.targetId)
 
         val targetTitle = parentTarget?.title?.ifBlank { parentTarget.timeframe } ?: "Target"
         val gameTitle = formatGameDisplayTitle(split.gameId)
@@ -1148,6 +1209,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             updatedAt = now
         )
         db.workspaceDao().upsertRuntimeState(nextRuntime)
+        _selectedTargetByTab.value = _selectedTargetByTab.value + (tabId to target.id)
 
         val targetTitle = target.title.ifBlank { "${target.timeframe} Target" }
         engine.onStrategyAssigned(tabId, "Linked '$targetTitle' • ${strategy.name}")

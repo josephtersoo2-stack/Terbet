@@ -25,34 +25,41 @@ import kotlin.coroutines.resume
 class TabHeartbeatWatchdog(
     private val stallThresholdMs: Long = DEFAULT_STALL_THRESHOLD_MS,
     private val checkIntervalMs: Long = DEFAULT_CHECK_INTERVAL_MS,
+    private val maxConsecutiveReloads: Int = DEFAULT_MAX_CONSECUTIVE_RELOADS,
     private val nowProvider: () -> Long = { System.currentTimeMillis() },
     private val isNetworkOnline: () -> Boolean = { true },
-    private val awaitNetworkAvailable: suspend () -> Unit = {}
+    private val awaitNetworkAvailable: suspend () -> Unit = {},
+    private val canReloadTab: (tabId: String) -> Boolean = { true }
 ) {
     private val armedTabsLastHeartbeat = ConcurrentHashMap<String, Long>()
     private val recoveringTabs = ConcurrentHashMap<String, Boolean>()
+    private val consecutiveReloadsByTab = ConcurrentHashMap<String, Int>()
     private var monitorJob: Job? = null
 
     fun registerArmedTab(tabId: String) {
         armedTabsLastHeartbeat[tabId] = nowProvider()
         recoveringTabs.remove(tabId)
+        consecutiveReloadsByTab.remove(tabId)
     }
 
     fun recordTelemetryHeartbeat(tabId: String) {
         if (armedTabsLastHeartbeat.containsKey(tabId)) {
             armedTabsLastHeartbeat[tabId] = nowProvider()
             recoveringTabs.remove(tabId)
+            consecutiveReloadsByTab.remove(tabId)
         }
     }
 
     fun unregisterTab(tabId: String) {
         armedTabsLastHeartbeat.remove(tabId)
         recoveringTabs.remove(tabId)
+        consecutiveReloadsByTab.remove(tabId)
     }
 
     fun clearAll() {
         armedTabsLastHeartbeat.clear()
         recoveringTabs.clear()
+        consecutiveReloadsByTab.clear()
     }
 
     fun isTabTracked(tabId: String): Boolean = armedTabsLastHeartbeat.containsKey(tabId)
@@ -92,15 +99,21 @@ class TabHeartbeatWatchdog(
 
         for ((tabId, lastSeen) in armedTabsLastHeartbeat.entries) {
             val elapsed = now - lastSeen
-            if (elapsed > stallThresholdMs && recoveringTabs.putIfAbsent(tabId, true) == null) {
+            val priorReloads = consecutiveReloadsByTab[tabId] ?: 0
+            if (elapsed > stallThresholdMs &&
+                priorReloads < maxConsecutiveReloads &&
+                canReloadTab(tabId) &&
+                recoveringTabs.putIfAbsent(tabId, true) == null
+            ) {
                 stalledTabIds.add(tabId)
+                consecutiveReloadsByTab[tabId] = priorReloads + 1
                 onTabStalled(tabId, elapsed)
                 recoveryScope.launch {
                     try {
                         if (!isNetworkOnline()) {
                             awaitNetworkAvailable()
                         }
-                        if (armedTabsLastHeartbeat.containsKey(tabId)) {
+                        if (armedTabsLastHeartbeat.containsKey(tabId) && canReloadTab(tabId)) {
                             armedTabsLastHeartbeat[tabId] = nowProvider()
                             onReloadTab(tabId)
                         }
@@ -114,8 +127,9 @@ class TabHeartbeatWatchdog(
     }
 
     companion object {
-        const val DEFAULT_STALL_THRESHOLD_MS = 15_000L
+        const val DEFAULT_STALL_THRESHOLD_MS = 45_000L
         const val DEFAULT_CHECK_INTERVAL_MS = 3_000L
+        const val DEFAULT_MAX_CONSECUTIVE_RELOADS = 1
 
         fun createForAndroid(context: Context): TabHeartbeatWatchdog {
             val appContext = context.applicationContext

@@ -7,6 +7,7 @@
   let nativePort = null;
   let detectedGame = false;
   let lastEmitTs = 0;
+  let lastHeartbeatTs = 0;
   let lastStateHash = "";
   let otaSelectors = null;
   let reconnectTimer = null;
@@ -639,10 +640,21 @@
       characterData: true
     });
 
-    // Periodic lightweight telemetry heartbeat (every 750ms) so TabHeartbeatWatchdog stays green
+    // Periodic lightweight telemetry check & keep-alive heartbeat so TabHeartbeatWatchdog stays green
     setInterval(() => {
       if (!detectedGame) checkGameFrameAndNotify();
       readTelemetryAndEmit(false);
+      const now = Date.now();
+      if (nativePort && now - lastHeartbeatTs >= 5000) {
+        lastHeartbeatTs = now;
+        sendNative({
+          type: "HEARTBEAT",
+          tabId: "session",
+          isIframe: isIframe,
+          detectedGame: detectedGame,
+          timestamp: now
+        });
+      }
     }, 750);
   }
 

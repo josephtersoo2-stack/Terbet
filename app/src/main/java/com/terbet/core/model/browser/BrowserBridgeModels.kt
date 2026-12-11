@@ -81,6 +81,15 @@ sealed class GameEvent {
         val missingKeys: List<String> = emptyList(),
         val timestamp: Long = System.currentTimeMillis()
     ) : GameEvent()
+
+    @Serializable
+    @SerialName("HEARTBEAT")
+    data class Heartbeat(
+        override val tabId: String = "session",
+        val isIframe: Boolean = false,
+        val detectedGame: Boolean = false,
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
 }
 
 @Serializable
@@ -114,6 +123,7 @@ object BrowserBridgeCodec {
             is GameEvent.OneTapModalConfirmed -> decoded.copy(tabId = overrideTabId)
             is GameEvent.AutomationError -> decoded.copy(tabId = overrideTabId)
             is GameEvent.DomSelfTestResult -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.Heartbeat -> decoded.copy(tabId = overrideTabId)
         }
     }
 

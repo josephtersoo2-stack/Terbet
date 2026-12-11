@@ -57,5 +57,16 @@ class TabHeartbeatWatchdogTest {
         assertEquals(listOf("tab_hero"), stalledPass)
         assertEquals(listOf("tab_hero"), stalledTabs)
         assertEquals(listOf("tab_hero"), reloadedTabs)
+
+        // Further silence without recovery must NOT trigger an infinite auto-refresh loop
+        fakeClockMs += 60_000L
+        val secondPass = watchdog.evaluateOnce(
+            recoveryScope = this,
+            onTabStalled = { id, _ -> stalledTabs.add(id) },
+            onReloadTab = { id -> reloadedTabs.add(id) }
+        )
+        advanceUntilIdle()
+        assertTrue(secondPass.isEmpty())
+        assertEquals(1, reloadedTabs.size)
     }
 }

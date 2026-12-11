@@ -290,6 +290,7 @@ private fun TerBetRootHost(
                             viewModel.launchTargetSession(targetId)
                         },
                         onOpenTargets = { navigateToTab("targets") },
+                        onAssignTarget = viewModel::assignTargetToActiveTab,
                         onNavigateUrl = viewModel::navigateActiveTab,
                         onGoBack = viewModel::goBackActiveTab,
                         onGoForward = viewModel::goForwardActiveTab,

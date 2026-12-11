@@ -15,10 +15,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -29,6 +31,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -102,6 +105,7 @@ fun BrowserScreen(
     onOpenSportsbook: (SportsbookSiteEntity) -> Unit,
     onLaunchTarget: (String) -> Unit,
     onOpenTargets: () -> Unit,
+    onAssignTarget: (targetId: String, splitId: String?) -> Unit,
     onNavigateUrl: (String) -> Unit,
     onGoBack: () -> Unit,
     onGoForward: () -> Unit,
@@ -141,6 +145,7 @@ fun BrowserScreen(
     var urlInput by remember(activeTab?.tabId) { mutableStateOf(displayUrl) }
     var hudExpanded by remember { mutableStateOf(false) }
     var strategyMenuExpanded by remember { mutableStateOf(false) }
+    var showTargetPickerDialog by remember { mutableStateOf(false) }
     var showAddGameTabDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(displayUrl) {
@@ -154,12 +159,14 @@ fun BrowserScreen(
     val isBotRunning = engineSnapshot?.isRunning ?: (activeRuntime?.isRunning == 1)
     val anyBotRunning = state.runtimeStates.any { it.isRunning == 1 } || isBotRunning
     val isDesyncPaused = (engineSnapshot?.isPausedForDesync == true) || (activeRuntime?.needsResumeConfirmation == 1)
+    val explicitTargetId = activeTab?.let { state.selectedTargetByTab[it.tabId] }
     val linkedSplit = activeRuntime?.targetSplitId?.let { splitId ->
         state.targets.flatMap { it.splits }.firstOrNull { it.id == splitId }
     }
-    val linkedTarget = linkedSplit?.let { sp ->
-        state.targets.firstOrNull { it.id == sp.targetId }
-    } ?: state.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY } ?: state.targets.firstOrNull()
+    val linkedTarget = explicitTargetId?.let { tid -> state.targets.firstOrNull { it.id == tid } }
+        ?: linkedSplit?.let { sp -> state.targets.firstOrNull { it.id == sp.targetId } }
+        ?: state.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }
+        ?: state.targets.firstOrNull()
     val recentMultipliers = remember(telemetry.recentMultipliers, activeRuntime?.recentMultipliersJson) {
         if (telemetry.recentMultipliers.isNotEmpty()) {
             telemetry.recentMultipliers
@@ -705,16 +712,17 @@ fun BrowserScreen(
                                 }
                             }
 
-                            // Linked Target & Split context strip
-                            if (linkedTarget != null) {
-                                val targetLabel = linkedTarget.title.ifBlank { "${linkedTarget.timeframe.label} Target" }
+                            // Linked Target & Split selector strip (tapping pops up target selector dialog)
+                            if (state.targets.isNotEmpty()) {
+                                val targetLabel = linkedTarget?.title?.ifBlank { "${linkedTarget.timeframe.label} Target" }
+                                    ?: "Select Target"
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = ext.surfaceInput,
                                     border = BorderStroke(1.dp, ext.borderSubtle),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { onOpenTargets() }
+                                        .clickable { showTargetPickerDialog = true }
                                         .testTag("hud_target_link_strip")
                                 ) {
                                     Row(
@@ -737,7 +745,11 @@ fun BrowserScreen(
                                             )
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
-                                                    text = "$targetLabel • ${MoneyMath.formatCompactNaira(linkedTarget.currentAmount)} / ${MoneyMath.formatCompactNaira(linkedTarget.targetAmount)}",
+                                                    text = if (linkedTarget != null) {
+                                                        "$targetLabel • ${MoneyMath.formatCompactNaira(linkedTarget.currentAmount)} / ${MoneyMath.formatCompactNaira(linkedTarget.targetAmount)}"
+                                                    } else {
+                                                        "Select Target"
+                                                    },
                                                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                                                     color = ext.textPrimary,
                                                     maxLines = 1,
@@ -758,7 +770,7 @@ fun BrowserScreen(
                                         }
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
-                                            text = "Targets ›",
+                                            text = "Select ▾",
                                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                             color = ext.profitEmerald
                                         )
@@ -1169,6 +1181,160 @@ fun BrowserScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showAddGameTabDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showTargetPickerDialog) {
+        AlertDialog(
+            onDismissRequest = { showTargetPickerDialog = false },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.TrackChanges,
+                        contentDescription = null,
+                        tint = ext.profitEmerald,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text("Select Target")
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (state.targets.isEmpty()) {
+                        Text(
+                            text = "No targets created yet. Open Targets to create one.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = ext.textSecondary
+                        )
+                    } else {
+                        state.targets.forEach { goal ->
+                            val isSelected = goal.id == linkedTarget?.id
+                            val goalTitle = goal.title.ifBlank { "${goal.timeframe.label} Profit Target" }
+                            val goalStrategyName = state.strategies.firstOrNull { it.id == goal.strategyId }?.name
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isSelected) ext.profitPillBg else ext.surfaceInput,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) ext.profitEmerald else ext.borderSubtle
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onAssignTarget(goal.id, null)
+                                        showTargetPickerDialog = false
+                                    }
+                                    .testTag("hud_pick_target_${goal.id}")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(
+                                                text = goalTitle,
+                                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = if (isSelected) ext.profitEmerald else ext.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            StatusPill(
+                                                text = goal.timeframe.label,
+                                                tone = if (isSelected) PillTone.EMERALD else PillTone.NEUTRAL
+                                            )
+                                        }
+                                        if (isSelected) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Check,
+                                                contentDescription = "Selected target",
+                                                tint = ext.profitEmerald,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "${MoneyMath.formatNaira(goal.currentAmount)} / ${MoneyMath.formatNaira(goal.targetAmount)}" +
+                                            (goalStrategyName?.let { " • $it" }.orEmpty()),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                        color = ext.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (goal.splits.isNotEmpty()) {
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            goal.splits.forEach { sp ->
+                                                val splitSelected = sp.id == linkedSplit?.id
+                                                val splitGame = sp.gameId.replace("_", " ").lowercase()
+                                                    .split(" ").joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
+                                                Surface(
+                                                    shape = RoundedCornerShape(50),
+                                                    color = if (splitSelected) ext.profitEmerald else MaterialTheme.colorScheme.surface,
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (splitSelected) ext.profitEmerald else ext.borderSubtle
+                                                    ),
+                                                    modifier = Modifier
+                                                        .clickable {
+                                                            onAssignTarget(goal.id, sp.id)
+                                                            showTargetPickerDialog = false
+                                                        }
+                                                        .testTag("hud_pick_split_${sp.id}")
+                                                ) {
+                                                    Text(
+                                                        text = "$splitGame (${MoneyMath.formatCompactNaira(sp.allocatedAmount)})",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                                        color = if (splitSelected) Color.White else ext.textPrimary,
+                                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showTargetPickerDialog = false
+                        onOpenTargets()
+                    },
+                    modifier = Modifier.testTag("hud_picker_manage_targets_button")
+                ) {
+                    Text("Manage Targets", color = ext.profitEmerald)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTargetPickerDialog = false }) { Text("Close") }
             }
         )
     }
