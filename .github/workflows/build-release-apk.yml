@@ -8,6 +8,8 @@ on:
 jobs:
   build-release-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,6 +20,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           cache: 'gradle'
+
+      - name: Restore Cached Upload Keystore (when Secrets not configured)
+        id: cache-keystore
+        uses: actions/cache@v4
+        with:
+          path: my-upload-key.jks
+          key: terbet-fallback-upload-keystore-v1
 
       - name: Prepare Release Keystore
         env:
@@ -30,15 +39,17 @@ jobs:
             echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
           else
-            # Generate a self-signed upload keystore so sideloadable release APKs build out of the box
             AUTO_PASS="terbet_release_keystore_pass"
-            keytool -genkeypair -v \
-              -keystore my-upload-key.jks \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -alias upload \
-              -storepass "$AUTO_PASS" \
-              -keypass "$AUTO_PASS" \
-              -dname "CN=TerBet, OU=Mobile, O=TerBet, L=Lagos, ST=Lagos, C=NG"
+            if [ ! -f my-upload-key.jks ]; then
+              # Generate once and reuse via Actions cache so future APKs share the same signing cert
+              keytool -genkeypair -v \
+                -keystore my-upload-key.jks \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -alias upload \
+                -storepass "$AUTO_PASS" \
+                -keypass "$AUTO_PASS" \
+                -dname "CN=TerBet, OU=Mobile, O=TerBet, L=Lagos, ST=Lagos, C=NG"
+            fi
             echo "STORE_PASSWORD=$AUTO_PASS" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$AUTO_PASS" >> "$GITHUB_ENV"
           fi
@@ -55,7 +66,28 @@ jobs:
           mkdir -p release-artifact
           cp app/build/outputs/apk/release/app-release.apk release-artifact/TerBet-v1.0.0-release.apk
           sha256sum release-artifact/TerBet-v1.0.0-release.apk > release-artifact/TerBet-v1.0.0-release.apk.sha256
+          ls -lh release-artifact/
           cat release-artifact/TerBet-v1.0.0-release.apk.sha256
+
+      - name: Publish Direct APK to GitHub Releases (No ZIP required)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest \
+              release-artifact/TerBet-v1.0.0-release.apk \
+              release-artifact/TerBet-v1.0.0-release.apk.sha256 \
+              --clobber
+            gh release edit latest \
+              --notes "Direct Android APK download (no ZIP extraction needed). Built from commit ${GITHUB_SHA::7}."
+          else
+            gh release create latest \
+              release-artifact/TerBet-v1.0.0-release.apk \
+              release-artifact/TerBet-v1.0.0-release.apk.sha256 \
+              --title "TerBet Latest APK" \
+              --notes "Direct Android APK download (no ZIP extraction needed). Built from commit ${GITHUB_SHA::7}." \
+              --target "${GITHUB_SHA}"
+          fi
 
       - name: Upload Downloadable Release APK Artifact
         uses: actions/upload-artifact@v4
