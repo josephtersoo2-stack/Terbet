@@ -1,0 +1,338 @@
+package com.terbet.core.datastore
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.BuildConfig
+import com.terbet.core.model.MoneyMath
+import com.terbet.core.model.OrchestratorMode
+import com.terbet.core.model.ThemeMode
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import java.math.BigDecimal
+import java.util.UUID
+
+private val Context.terBetDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "terbet_preferences"
+)
+
+data class AppPreferences(
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val biometricEnabled: Boolean = false,
+    val pinEnabled: Boolean = false,
+    val pinLength: Int = 4,
+    val autoLockTimeoutMs: Long = 60_000L,
+    val hideInRecents: Boolean = false,
+    val showLiveProfitOnLockScreen: Boolean = false, // TerBet Privacy Default: OFF
+    val keepScreenAwake: Boolean = true,
+    val oledDimEnabled: Boolean = true,
+    val autoResumeOnCleanRecovery: Boolean = true,
+    val autoRotateOnTargetHit: Boolean = true,
+    val coldStreakVolatilityPause: Boolean = true,
+    val balanceDesyncGuard: Boolean = true,
+    val naturalBreakEnabled: Boolean = true,
+    val naturalBreakEveryRounds: Int = 30,
+    val orchestratorMode: OrchestratorMode = OrchestratorMode.RULE_BASED,
+    val globalDailyStopLossNgn: BigDecimal = MoneyMath.ngn(5000),
+    val cloudBaseUrl: String = BuildConfig.DEFAULT_CLOUD_BASE_URL,
+    val provisioningKey: String = "",
+    val deviceUuid: String = "",
+    val lastSyncEpochMs: Long = 0L,
+    val lastVersionCheckEpochMs: Long = 0L,
+    val latestAvailableVersionName: String? = null,
+    val latestApkDownloadUrl: String? = null,
+    val latestApkSha256: String? = null,
+    val latestApkMandatory: Boolean = false,
+    val latestApkChangelog: String? = null
+)
+
+data class EncryptedSecretBlob(
+    val ciphertextBase64: String,
+    val ivBase64: String
+)
+
+data class PinCredentialRecord(
+    val saltBase64: String,
+    val hashBase64: String,
+    val pinLength: Int
+)
+
+data class BruteForceState(
+    val failedAttempts: Int = 0,
+    val lockoutUntilEpochMs: Long = 0L,
+    val lockoutUntilElapsedMs: Long = 0L
+)
+
+class AppPreferencesRepository(private val context: Context) {
+
+    private object Keys {
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val BIOMETRIC_ENABLED = booleanPreferencesKey("biometric_enabled")
+        val PIN_ENABLED = booleanPreferencesKey("pin_enabled")
+        val PIN_LENGTH = intPreferencesKey("pin_length")
+        val AUTO_LOCK_TIMEOUT_MS = longPreferencesKey("auto_lock_timeout_ms")
+        val HIDE_IN_RECENTS = booleanPreferencesKey("hide_in_recents")
+        val SHOW_PROFIT_LOCK_SCREEN = booleanPreferencesKey("show_live_profit_on_lock_screen")
+        val KEEP_SCREEN_AWAKE = booleanPreferencesKey("keep_screen_awake")
+        val OLED_DIM_ENABLED = booleanPreferencesKey("oled_dim_enabled")
+        val AUTO_RESUME_CLEAN = booleanPreferencesKey("auto_resume_on_clean_recovery")
+        val AUTO_ROTATE_TARGET = booleanPreferencesKey("auto_rotate_on_target_hit")
+        val VOLATILITY_PAUSE = booleanPreferencesKey("cold_streak_volatility_pause")
+        val BALANCE_DESYNC_GUARD = booleanPreferencesKey("balance_desync_guard")
+        val NATURAL_BREAK_ENABLED = booleanPreferencesKey("natural_break_enabled")
+        val NATURAL_BREAK_EVERY_ROUNDS = intPreferencesKey("natural_break_every_rounds")
+        val ORCHESTRATOR_MODE = stringPreferencesKey("orchestrator_mode")
+        val GLOBAL_DAILY_STOP_LOSS = stringPreferencesKey("global_daily_stop_loss_ngn")
+        val CLOUD_BASE_URL = stringPreferencesKey("cloud_base_url")
+        val PROVISIONING_KEY = stringPreferencesKey("provisioning_key")
+        val DEVICE_UUID = stringPreferencesKey("device_uuid")
+        val LAST_SYNC_EPOCH_MS = longPreferencesKey("last_sync_epoch_ms")
+        val LAST_VERSION_CHECK_MS = longPreferencesKey("last_version_check_epoch_ms")
+        val LATEST_VERSION_NAME = stringPreferencesKey("latest_available_version_name")
+        val LATEST_APK_URL = stringPreferencesKey("latest_apk_download_url")
+        val LATEST_APK_SHA256 = stringPreferencesKey("latest_apk_sha256")
+        val LATEST_APK_MANDATORY = booleanPreferencesKey("latest_apk_mandatory")
+        val LATEST_APK_CHANGELOG = stringPreferencesKey("latest_apk_changelog")
+
+        // Keystore-wrapped secrets & PBKDF2 PIN storage
+        val DB_PASS_CT = stringPreferencesKey("db_passphrase_ct")
+        val DB_PASS_IV = stringPreferencesKey("db_passphrase_iv")
+        val API_TOKEN_CT = stringPreferencesKey("api_token_ct")
+        val API_TOKEN_IV = stringPreferencesKey("api_token_iv")
+        val PIN_SALT = stringPreferencesKey("pin_salt_b64")
+        val PIN_HASH = stringPreferencesKey("pin_hash_b64")
+        val FAILED_PIN_ATTEMPTS = intPreferencesKey("failed_pin_attempts")
+        val LOCKOUT_EPOCH_MS = longPreferencesKey("lockout_until_epoch_ms")
+        val LOCKOUT_ELAPSED_MS = longPreferencesKey("lockout_until_elapsed_ms")
+    }
+
+    val preferencesFlow: Flow<AppPreferences> = context.terBetDataStore.data.map { prefs ->
+        AppPreferences(
+            themeMode = prefs[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
+                ?: ThemeMode.DARK,
+            biometricEnabled = prefs[Keys.BIOMETRIC_ENABLED] ?: false,
+            pinEnabled = prefs[Keys.PIN_ENABLED] ?: false,
+            pinLength = prefs[Keys.PIN_LENGTH] ?: 4,
+            autoLockTimeoutMs = prefs[Keys.AUTO_LOCK_TIMEOUT_MS] ?: 60_000L,
+            hideInRecents = prefs[Keys.HIDE_IN_RECENTS] ?: false,
+            showLiveProfitOnLockScreen = prefs[Keys.SHOW_PROFIT_LOCK_SCREEN] ?: false,
+            keepScreenAwake = prefs[Keys.KEEP_SCREEN_AWAKE] ?: true,
+            oledDimEnabled = prefs[Keys.OLED_DIM_ENABLED] ?: true,
+            autoResumeOnCleanRecovery = prefs[Keys.AUTO_RESUME_CLEAN] ?: true,
+            autoRotateOnTargetHit = prefs[Keys.AUTO_ROTATE_TARGET] ?: true,
+            coldStreakVolatilityPause = prefs[Keys.VOLATILITY_PAUSE] ?: true,
+            balanceDesyncGuard = prefs[Keys.BALANCE_DESYNC_GUARD] ?: true,
+            naturalBreakEnabled = prefs[Keys.NATURAL_BREAK_ENABLED] ?: true,
+            naturalBreakEveryRounds = prefs[Keys.NATURAL_BREAK_EVERY_ROUNDS] ?: 30,
+            orchestratorMode = prefs[Keys.ORCHESTRATOR_MODE]
+                ?.let { runCatching { OrchestratorMode.valueOf(it) }.getOrNull() }
+                ?: OrchestratorMode.RULE_BASED,
+            globalDailyStopLossNgn = prefs[Keys.GLOBAL_DAILY_STOP_LOSS]
+                ?.let { MoneyMath.safeParseNgn(it, MoneyMath.ngn(5000)) }
+                ?: MoneyMath.ngn(5000),
+            cloudBaseUrl = prefs[Keys.CLOUD_BASE_URL] ?: BuildConfig.DEFAULT_CLOUD_BASE_URL,
+            provisioningKey = prefs[Keys.PROVISIONING_KEY] ?: "",
+            deviceUuid = prefs[Keys.DEVICE_UUID] ?: "",
+            lastSyncEpochMs = prefs[Keys.LAST_SYNC_EPOCH_MS] ?: 0L,
+            lastVersionCheckEpochMs = prefs[Keys.LAST_VERSION_CHECK_MS] ?: 0L,
+            latestAvailableVersionName = prefs[Keys.LATEST_VERSION_NAME],
+            latestApkDownloadUrl = prefs[Keys.LATEST_APK_URL],
+            latestApkSha256 = prefs[Keys.LATEST_APK_SHA256],
+            latestApkMandatory = prefs[Keys.LATEST_APK_MANDATORY] ?: false,
+            latestApkChangelog = prefs[Keys.LATEST_APK_CHANGELOG]
+        )
+    }
+
+    suspend fun getSnapshot(): AppPreferences = preferencesFlow.first()
+
+    suspend fun getOrCreateDeviceUuid(): String {
+        val current = context.terBetDataStore.data.first()[Keys.DEVICE_UUID]
+        if (!current.isNullOrBlank()) return current
+        val generated = UUID.randomUUID().toString()
+        context.terBetDataStore.edit { it[Keys.DEVICE_UUID] = generated }
+        return generated
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.terBetDataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    suspend fun setBiometricEnabled(enabled: Boolean) {
+        context.terBetDataStore.edit { it[Keys.BIOMETRIC_ENABLED] = enabled }
+    }
+
+    suspend fun setAutoLockTimeoutMs(timeoutMs: Long) {
+        context.terBetDataStore.edit { it[Keys.AUTO_LOCK_TIMEOUT_MS] = timeoutMs }
+    }
+
+    suspend fun setHideInRecents(hide: Boolean) {
+        context.terBetDataStore.edit { it[Keys.HIDE_IN_RECENTS] = hide }
+    }
+
+    suspend fun setShowLiveProfitOnLockScreen(show: Boolean) {
+        context.terBetDataStore.edit { it[Keys.SHOW_PROFIT_LOCK_SCREEN] = show }
+    }
+
+    suspend fun setKeepScreenAwake(awake: Boolean) {
+        context.terBetDataStore.edit { it[Keys.KEEP_SCREEN_AWAKE] = awake }
+    }
+
+    suspend fun setOledDimEnabled(enabled: Boolean) {
+        context.terBetDataStore.edit { it[Keys.OLED_DIM_ENABLED] = enabled }
+    }
+
+    suspend fun setAutoResumeOnCleanRecovery(enabled: Boolean) {
+        context.terBetDataStore.edit { it[Keys.AUTO_RESUME_CLEAN] = enabled }
+    }
+
+    suspend fun setAutoRotateOnTargetHit(enabled: Boolean) {
+        context.terBetDataStore.edit { it[Keys.AUTO_ROTATE_TARGET] = enabled }
+    }
+
+    suspend fun setColdStreakVolatilityPause(enabled: Boolean) {
+        context.terBetDataStore.edit { it[Keys.VOLATILITY_PAUSE] = enabled }
+    }
+
+    suspend fun setBalanceDesyncGuard(enabled: Boolean) {
+        context.terBetDataStore.edit { it[Keys.BALANCE_DESYNC_GUARD] = enabled }
+    }
+
+    suspend fun setNaturalBreakEnabled(enabled: Boolean) {
+        context.terBetDataStore.edit { it[Keys.NATURAL_BREAK_ENABLED] = enabled }
+    }
+
+    suspend fun setOrchestratorMode(mode: OrchestratorMode) {
+        context.terBetDataStore.edit { it[Keys.ORCHESTRATOR_MODE] = mode.name }
+    }
+
+    suspend fun setGlobalDailyStopLoss(amount: BigDecimal) {
+        context.terBetDataStore.edit {
+            it[Keys.GLOBAL_DAILY_STOP_LOSS] = amount.setScale(2, MoneyMath.ROUNDING).toPlainString()
+        }
+    }
+
+    suspend fun setCloudConfig(baseUrl: String, provisioningKey: String) {
+        context.terBetDataStore.edit {
+            it[Keys.CLOUD_BASE_URL] = baseUrl.trim()
+            it[Keys.PROVISIONING_KEY] = provisioningKey.trim()
+        }
+    }
+
+    suspend fun recordSyncCompleted(epochMs: Long) {
+        context.terBetDataStore.edit { it[Keys.LAST_SYNC_EPOCH_MS] = epochMs }
+    }
+
+    suspend fun recordVersionCheck(
+        epochMs: Long,
+        latestVersion: String?,
+        downloadUrl: String? = null,
+        sha256: String? = null,
+        isMandatory: Boolean = false,
+        changelog: String? = null
+    ) {
+        context.terBetDataStore.edit {
+            it[Keys.LAST_VERSION_CHECK_MS] = epochMs
+            if (latestVersion != null) {
+                it[Keys.LATEST_VERSION_NAME] = latestVersion
+                if (!downloadUrl.isNullOrBlank()) it[Keys.LATEST_APK_URL] = downloadUrl else it.remove(Keys.LATEST_APK_URL)
+                if (!sha256.isNullOrBlank()) it[Keys.LATEST_APK_SHA256] = sha256 else it.remove(Keys.LATEST_APK_SHA256)
+                it[Keys.LATEST_APK_MANDATORY] = isMandatory
+                if (!changelog.isNullOrBlank()) it[Keys.LATEST_APK_CHANGELOG] = changelog else it.remove(Keys.LATEST_APK_CHANGELOG)
+            } else {
+                it.remove(Keys.LATEST_VERSION_NAME)
+                it.remove(Keys.LATEST_APK_URL)
+                it.remove(Keys.LATEST_APK_SHA256)
+                it[Keys.LATEST_APK_MANDATORY] = false
+                it.remove(Keys.LATEST_APK_CHANGELOG)
+            }
+        }
+    }
+
+    // Encrypted DB passphrase blob
+    suspend fun getEncryptedDbPassphrase(): EncryptedSecretBlob? {
+        val prefs = context.terBetDataStore.data.first()
+        val ct = prefs[Keys.DB_PASS_CT] ?: return null
+        val iv = prefs[Keys.DB_PASS_IV] ?: return null
+        return EncryptedSecretBlob(ct, iv)
+    }
+
+    suspend fun saveEncryptedDbPassphrase(blob: EncryptedSecretBlob) {
+        context.terBetDataStore.edit {
+            it[Keys.DB_PASS_CT] = blob.ciphertextBase64
+            it[Keys.DB_PASS_IV] = blob.ivBase64
+        }
+    }
+
+    // Encrypted API Bearer Token blob
+    suspend fun getEncryptedApiToken(): EncryptedSecretBlob? {
+        val prefs = context.terBetDataStore.data.first()
+        val ct = prefs[Keys.API_TOKEN_CT] ?: return null
+        val iv = prefs[Keys.API_TOKEN_IV] ?: return null
+        return EncryptedSecretBlob(ct, iv)
+    }
+
+    suspend fun saveEncryptedApiToken(blob: EncryptedSecretBlob) {
+        context.terBetDataStore.edit {
+            it[Keys.API_TOKEN_CT] = blob.ciphertextBase64
+            it[Keys.API_TOKEN_IV] = blob.ivBase64
+        }
+    }
+
+    suspend fun clearApiToken() {
+        context.terBetDataStore.edit {
+            it.remove(Keys.API_TOKEN_CT)
+            it.remove(Keys.API_TOKEN_IV)
+        }
+    }
+
+    // PIN Credential & Brute-Force Guard
+    suspend fun getPinCredential(): PinCredentialRecord? {
+        val prefs = context.terBetDataStore.data.first()
+        val salt = prefs[Keys.PIN_SALT] ?: return null
+        val hash = prefs[Keys.PIN_HASH] ?: return null
+        val len = prefs[Keys.PIN_LENGTH] ?: 4
+        return PinCredentialRecord(salt, hash, len)
+    }
+
+    suspend fun savePinCredential(record: PinCredentialRecord) {
+        context.terBetDataStore.edit {
+            it[Keys.PIN_SALT] = record.saltBase64
+            it[Keys.PIN_HASH] = record.hashBase64
+            it[Keys.PIN_LENGTH] = record.pinLength
+            it[Keys.PIN_ENABLED] = true
+        }
+    }
+
+    suspend fun clearPinCredential() {
+        context.terBetDataStore.edit {
+            it.remove(Keys.PIN_SALT)
+            it.remove(Keys.PIN_HASH)
+            it[Keys.PIN_ENABLED] = false
+            it[Keys.BIOMETRIC_ENABLED] = false
+        }
+    }
+
+    suspend fun getBruteForceState(): BruteForceState {
+        val prefs = context.terBetDataStore.data.first()
+        return BruteForceState(
+            failedAttempts = prefs[Keys.FAILED_PIN_ATTEMPTS] ?: 0,
+            lockoutUntilEpochMs = prefs[Keys.LOCKOUT_EPOCH_MS] ?: 0L,
+            lockoutUntilElapsedMs = prefs[Keys.LOCKOUT_ELAPSED_MS] ?: 0L
+        )
+    }
+
+    suspend fun saveBruteForceState(state: BruteForceState) {
+        context.terBetDataStore.edit {
+            it[Keys.FAILED_PIN_ATTEMPTS] = state.failedAttempts
+            it[Keys.LOCKOUT_EPOCH_MS] = state.lockoutUntilEpochMs
+            it[Keys.LOCKOUT_ELAPSED_MS] = state.lockoutUntilElapsedMs
+        }
+    }
+}

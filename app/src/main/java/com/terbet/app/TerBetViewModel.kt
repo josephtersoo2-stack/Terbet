@@ -1,0 +1,1241 @@
+package com.terbet.app
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.terbet.core.background.BotEngineService
+import com.terbet.core.background.BotServiceStateHolder
+import com.terbet.core.background.CloudSyncWorker
+import com.terbet.core.database.BetLedgerEntity
+import com.terbet.core.database.BotRuntimeStateEntity
+import com.terbet.core.database.BrowserTabEntity
+import com.terbet.core.database.InFlightBetJournalEntity
+import com.terbet.core.database.SportsbookSiteEntity
+import com.terbet.core.database.StrategyEntity
+import com.terbet.core.database.TargetSplitEntity
+import com.terbet.core.database.TargetWithSplitsRelation
+import com.terbet.core.datastore.AppPreferences
+import com.terbet.core.model.ExecutionMode
+import com.terbet.core.model.HeatmapDay
+import com.terbet.core.model.HeatmapOutcome
+import com.terbet.core.model.MoneyMath
+import com.terbet.core.model.OrchestratorMode
+import com.terbet.core.model.PanelAssignment
+import com.terbet.core.model.PortfolioMetrics
+import com.terbet.core.model.ServiceRuntimeSnapshot
+import com.terbet.core.model.SplitStatus
+import com.terbet.core.model.StrategyConfig
+import com.terbet.core.model.StrategyType
+import com.terbet.core.model.SystemHealthSnapshot
+import com.terbet.core.model.TargetGoal
+import com.terbet.core.model.TargetSplit
+import com.terbet.core.model.TargetStatus
+import com.terbet.core.model.TargetTimeframe
+import com.terbet.core.model.ThemeMode
+import com.terbet.core.model.browser.LiveTabTelemetry
+import com.terbet.core.model.browser.TabNavigationSnapshot
+import android.content.Intent
+import android.net.Uri
+import com.terbet.core.network.ApkDownloadOutcome
+import com.terbet.core.network.CloudRestoreOutcome
+import com.terbet.core.network.CloudSyncOutcome
+import com.terbet.core.security.BiometricAvailability
+import com.terbet.core.security.LockState
+import com.terbet.core.security.PinVerifyResult
+import com.terbet.feature.targets.export.LedgerExporter
+import com.terbet.strategy.PaperModeSimulator
+import com.terbet.strategy.PaperSimulationSummary
+import com.terbet.strategy.autopilot.AutopilotSnapshot
+import com.terbet.strategy.autopilot.GameMarketSummary
+import com.terbet.strategy.autopilot.HardRiskValidator
+import com.terbet.strategy.engine.DomSelfTestGateResult
+import com.terbet.strategy.model.ExtraStrategyConfig
+import com.terbet.strategy.model.TabRuntimeSnapshot
+import com.terbet.strategy.target.SplitAllocationInput
+import com.terbet.strategy.target.TargetTimeframeHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.math.BigDecimal
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+import java.util.UUID
+
+data class TerBetUiState(
+    val preferences: AppPreferences = AppPreferences(),
+    val lockState: LockState = LockState.UNLOCKED,
+    val serviceSnapshot: ServiceRuntimeSnapshot = ServiceRuntimeSnapshot(),
+    val health: SystemHealthSnapshot = SystemHealthSnapshot(),
+    val strategies: List<StrategyConfig> = emptyList(),
+    val targets: List<TargetGoal> = emptyList(),
+    val tabs: List<BrowserTabEntity> = emptyList(),
+    val runtimeStates: List<BotRuntimeStateEntity> = emptyList(),
+    val sportsbooks: List<SportsbookSiteEntity> = emptyList(),
+    val ledger: List<BetLedgerEntity> = emptyList(),
+    val unsyncedCount: Int = 0,
+    val otaSelectorVersion: String = "v2.4",
+    val metrics: PortfolioMetrics = PortfolioMetrics(
+        totalBets = 0,
+        wins = 0,
+        winRatePercent = 0,
+        maxDrawdown = MoneyMath.ZERO,
+        avgCashout = MoneyMath.ZERO,
+        turnover = MoneyMath.ZERO,
+        netPnl = MoneyMath.ZERO,
+        netRoiPercent = MoneyMath.ZERO,
+        deepestStep = 0
+    ),
+    val currentMonthLabel: String = "",
+    val monthlyHeatmap: List<HeatmapDay> = emptyList(),
+    val oledDimActive: Boolean = false,
+    val syncFeedbackMessage: String? = null,
+    val paperSimulation: PaperSimulationSummary? = null,
+    val extensionConnected: Boolean = false,
+    val tabTelemetry: Map<String, LiveTabTelemetry> = emptyMap(),
+    val engineSnapshots: Map<String, TabRuntimeSnapshot> = emptyMap(),
+    val tabNavigation: Map<String, TabNavigationSnapshot> = emptyMap(),
+    val biometricAvailability: BiometricAvailability = BiometricAvailability.Unavailable,
+    val updateDownloadProgress: Int? = null
+)
+
+class TerBetViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as TerBetApplication
+    val container: TerBetAppContainer = app.container
+
+    private val _oledDimActive = MutableStateFlow(false)
+    private val _syncFeedback = MutableStateFlow<String?>(null)
+    private val _paperSimulation = MutableStateFlow<PaperSimulationSummary?>(null)
+    private val _health = MutableStateFlow(container.systemHealthManager.checkHealth())
+    private val _updateDownloadProgress = MutableStateFlow<Int?>(null)
+
+    private val db = container.database
+    private val engine = container.strategyEngineManager
+
+    private val coreDataFlow = combine(
+        db.strategyDao().observeAllStrategies(),
+        db.targetDao().observeCurrentTargetsWithSplits(),
+        db.workspaceDao().observeTabs(),
+        db.workspaceDao().observeRuntimeStates(),
+        db.sportsbookDao().observeEnabledSites()
+    ) { strategies, targets, tabs, runtime, sites ->
+        CoreDbBundle(strategies, targets, tabs, runtime, sites)
+    }
+
+    private val secondaryDataFlow = combine(
+        db.ledgerDao().observeAllLedger(),
+        db.ledgerDao().observeUnsyncedCount(),
+        db.otaSelectorDao().observeActiveSelectors(),
+        container.preferencesRepository.preferencesFlow,
+        container.appLockCoordinator.lockState
+    ) { ledger, unsynced, ota, prefs, lock ->
+        SecondaryBundle(ledger, unsynced, ota?.configVersion ?: "v2.4", prefs, lock)
+    }
+
+    private val overlayFlow = combine(
+        BotServiceStateHolder.snapshot,
+        _health,
+        _oledDimActive,
+        _syncFeedback,
+        _paperSimulation
+    ) { service, health, oled, feedback, sim ->
+        OverlayBundle(service, health, oled, feedback, sim)
+    }
+
+    private val browserBridgeFlow = combine(
+        container.geckoBridgeManager.extensionConnected,
+        engine.liveTelemetry,
+        engine.snapshots,
+        container.tabManager.navigationStates,
+        _updateDownloadProgress
+    ) { extConnected, telemetry, snapshots, nav, updatePct ->
+        BrowserBridgeBundle(extConnected, telemetry, snapshots, nav, updatePct)
+    }
+
+    val uiState: StateFlow<TerBetUiState> = combine(
+        coreDataFlow,
+        secondaryDataFlow,
+        overlayFlow,
+        browserBridgeFlow
+    ) { core, sec, overlay, bridge ->
+        val domainStrategies = core.strategies.map { it.toDomain() }
+        val domainTargets = core.targets.map { it.toDomain() }
+        val metrics = computeMetrics(sec.ledger, core.runtime)
+        val dailyTargetGoal = domainTargets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }?.targetAmount
+            ?: MoneyMath.ngn(10000)
+        val (monthLabel, heatmap) = buildMonthlyHeatmap(sec.ledger, dailyTargetGoal)
+
+        TerBetUiState(
+            preferences = sec.prefs,
+            lockState = sec.lockState,
+            serviceSnapshot = overlay.service,
+            health = overlay.health,
+            strategies = domainStrategies,
+            targets = domainTargets,
+            tabs = core.tabs,
+            runtimeStates = core.runtime,
+            sportsbooks = core.sites,
+            ledger = sec.ledger,
+            unsyncedCount = sec.unsyncedCount,
+            otaSelectorVersion = sec.otaVersion,
+            metrics = metrics,
+            currentMonthLabel = monthLabel,
+            monthlyHeatmap = heatmap,
+            oledDimActive = overlay.oledDimActive,
+            syncFeedbackMessage = overlay.syncFeedback,
+            paperSimulation = overlay.paperSimulation,
+            extensionConnected = bridge.extensionConnected,
+            tabTelemetry = bridge.tabTelemetry,
+            engineSnapshots = bridge.engineSnapshots,
+            tabNavigation = bridge.tabNavigation,
+            biometricAvailability = container.biometricAuthManager.checkAvailability(),
+            updateDownloadProgress = bridge.updateDownloadProgress
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = TerBetUiState(
+            preferences = AppPreferences(themeMode = container.initialThemeMode),
+            health = container.systemHealthManager.checkHealth(),
+            currentMonthLabel = SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(Calendar.getInstance().time),
+            biometricAvailability = container.biometricAuthManager.checkAvailability()
+        )
+    )
+
+    init {
+        // Persist real GeckoView URL changes into Room browser_tabs
+        container.tabManager.setOnLocationChanged { tabId, newUrl ->
+            viewModelScope.launch(Dispatchers.IO) {
+                db.workspaceDao().updateTabUrl(tabId, newUrl, System.currentTimeMillis())
+            }
+        }
+
+        // Sync live Daily profit progress to Foreground Service notification holder cleanly
+        viewModelScope.launch(Dispatchers.IO) {
+            db.targetDao().observeActiveTargetForTimeframe(TargetTimeframe.DAILY.name).collect { rel ->
+                val target = rel?.target ?: return@collect
+                BotServiceStateHolder.updateTodayProgress(target.currentAmount, target.targetAmount)
+            }
+        }
+    }
+
+
+
+    fun refreshSystemHealth() {
+        _health.value = container.systemHealthManager.checkHealth()
+    }
+
+    fun clearFeedback() {
+        _syncFeedback.value = null
+    }
+
+    // --- Theme & Preferences ---
+    fun cycleThemeQuick() {
+        val current = uiState.value.preferences.themeMode
+        val next = if (current == ThemeMode.LIGHT) ThemeMode.DARK else ThemeMode.LIGHT
+        setThemeMode(next)
+    }
+
+    fun setThemeMode(mode: ThemeMode) = viewModelScope.launch {
+        container.preferencesRepository.setThemeMode(mode)
+    }
+
+    fun setKeepScreenAwake(enabled: Boolean) = viewModelScope.launch {
+        container.preferencesRepository.setKeepScreenAwake(enabled)
+    }
+
+    fun setOledDimEnabled(enabled: Boolean) = viewModelScope.launch {
+        container.preferencesRepository.setOledDimEnabled(enabled)
+    }
+
+    fun setAutoRotateOnTargetHit(enabled: Boolean) = viewModelScope.launch {
+        container.preferencesRepository.setAutoRotateOnTargetHit(enabled)
+    }
+
+    fun setColdStreakVolatilityPause(enabled: Boolean) = viewModelScope.launch {
+        container.preferencesRepository.setColdStreakVolatilityPause(enabled)
+    }
+
+    fun setBalanceDesyncGuard(enabled: Boolean) = viewModelScope.launch {
+        container.preferencesRepository.setBalanceDesyncGuard(enabled)
+    }
+
+    fun setAutoResumeOnCleanRecovery(enabled: Boolean) = viewModelScope.launch {
+        container.preferencesRepository.setAutoResumeOnCleanRecovery(enabled)
+    }
+
+    fun setNaturalBreakEnabled(enabled: Boolean) = viewModelScope.launch {
+        container.preferencesRepository.setNaturalBreakEnabled(enabled)
+    }
+
+    fun setHideInRecents(enabled: Boolean) = viewModelScope.launch {
+        container.preferencesRepository.setHideInRecents(enabled)
+    }
+
+    fun setShowLiveProfitOnLockScreen(enabled: Boolean) = viewModelScope.launch {
+        container.preferencesRepository.setShowLiveProfitOnLockScreen(enabled)
+    }
+
+    fun setOrchestratorMode(mode: OrchestratorMode) = viewModelScope.launch {
+        container.preferencesRepository.setOrchestratorMode(mode)
+    }
+
+    fun setGlobalDailyStopLoss(amount: BigDecimal) = viewModelScope.launch {
+        val clamped = amount.max(MoneyMath.ngn(100))
+        container.preferencesRepository.setGlobalDailyStopLoss(clamped)
+        db.targetDao().updateActiveDailyGlobalStopLoss(clamped, System.currentTimeMillis())
+    }
+
+    fun setAutoLockTimeoutMs(timeoutMs: Long) = viewModelScope.launch {
+        container.preferencesRepository.setAutoLockTimeoutMs(timeoutMs)
+    }
+
+    fun setOledDimOverlayActive(active: Boolean) {
+        _oledDimActive.value = active
+    }
+
+    // --- Security (PIN & Biometrics) ---
+    suspend fun configurePin(pin: String): Result<Unit> {
+        return container.pinSecurityManager.setPin(pin)
+    }
+
+    fun disablePinSecurity() = viewModelScope.launch {
+        container.pinSecurityManager.clearPin()
+        container.appLockCoordinator.unlock()
+        _syncFeedback.value = "PIN & Biometric lock disabled"
+    }
+
+    fun setBiometricEnabled(enabled: Boolean) = viewModelScope.launch {
+        if (enabled && !uiState.value.preferences.pinEnabled) {
+            _syncFeedback.value = "Set a 4 or 6-digit PIN first to enable Fingerprint Unlock"
+            return@launch
+        }
+        if (enabled) {
+            container.cryptoManager.regenerateBiometricKey()
+        }
+        container.preferencesRepository.setBiometricEnabled(enabled)
+    }
+
+    suspend fun verifyPin(pin: String): PinVerifyResult {
+        val res = container.pinSecurityManager.verifyPin(pin)
+        if (res is PinVerifyResult.Success) {
+            container.appLockCoordinator.unlock()
+        }
+        return res
+    }
+
+    suspend fun getRemainingLockoutMs(): Long =
+        container.pinSecurityManager.getRemainingLockoutMs()
+
+    fun unlockFromBiometric() = viewModelScope.launch {
+        container.pinSecurityManager.resetBruteForceCounter()
+        container.appLockCoordinator.unlock()
+    }
+
+    fun lockNow() {
+        if (uiState.value.preferences.pinEnabled) {
+            container.appLockCoordinator.lockNow()
+        } else {
+            _syncFeedback.value = "Configure a PIN in Security & Privacy before locking"
+        }
+    }
+
+    // --- Foreground Service & Emergency Controls ---
+    fun startEngineService() {
+        BotEngineService.start(app)
+        refreshSystemHealth()
+        _syncFeedback.value = "TerBet Engine Foreground Service active"
+    }
+
+    fun pauseAllBots() {
+        val now = System.currentTimeMillis()
+        viewModelScope.launch(Dispatchers.IO) {
+            db.workspaceDao().pauseAllBots(now)
+        }
+        BotEngineService.sendPauseAll(app)
+        engine.onAllBotsPaused(uiState.value.tabs.map { it.tabId })
+    }
+
+    fun triggerEmergencyStop() {
+        val now = System.currentTimeMillis()
+        // 1. Dispatch immediate CASH_OUT across every connected GeckoView frame first
+        val dispatched = container.tabManager.broadcastEmergencyCashout()
+
+        // 2. Halt DB states & pending bets atomically
+        viewModelScope.launch(Dispatchers.IO) {
+            db.workspaceDao().pauseAllBots(now)
+            db.workspaceDao().cancelAllPendingBets(now)
+        }
+        _oledDimActive.value = false
+        BotEngineService.sendEmergencyStop(app)
+
+        val msg = if (dispatched > 0) {
+            "EMERGENCY STOP • Dispatched $dispatched cash-out signal(s) & halted engine"
+        } else {
+            "EMERGENCY STOP • All sessions halted & wake lock released"
+        }
+        engine.onEmergencyStop(uiState.value.tabs.map { it.tabId }, msg)
+        _syncFeedback.value = msg
+    }
+
+    fun resumeInterruptedSession(tabId: String) = viewModelScope.launch {
+        val now = System.currentTimeMillis()
+        db.workspaceDao().clearResumeConfirmation(tabId, now)
+        db.workspaceDao().setActiveTab(tabId)
+        val runtime = db.workspaceDao().getRuntimeState(tabId)
+        if (runtime != null) {
+            db.workspaceDao().checkpointRuntimeState(
+                runtime.copy(isRunning = 1, needsResumeConfirmation = 0, updatedAt = now)
+            )
+        }
+        BotEngineService.start(app)
+        engine.onBotArmed(tabId, "Desync/checkpoint verified — Bot resumed")
+        _syncFeedback.value = "Checkpoint verified and session resumed"
+    }
+
+    // --- Sportsbooks & Multi-Tab GeckoView Browser ---
+    fun addCustomSportsbook(displayName: String, url: String): String? {
+        val cleanName = displayName.trim()
+        val cleanUrl = url.trim()
+        if (cleanName.length < 2) return "Enter a valid sportsbook name"
+        if (!cleanUrl.startsWith("https://", ignoreCase = true) || cleanUrl.length < 12) {
+            return "URL must start with https://"
+        }
+        viewModelScope.launch {
+            val id = "CUSTOM_${UUID.randomUUID().toString().take(8).uppercase()}"
+            val order = uiState.value.sportsbooks.size
+            db.sportsbookDao().upsert(
+                SportsbookSiteEntity(
+                    providerId = id,
+                    displayName = cleanName,
+                    baseUrl = cleanUrl,
+                    logoKey = cleanName.first().uppercase(),
+                    isCustom = 1,
+                    sortOrder = order,
+                    isEnabled = 1
+                )
+            )
+            _syncFeedback.value = "Added $cleanName to Sportsbook Launcher"
+        }
+        return null
+    }
+
+    fun openSportsbookTab(site: SportsbookSiteEntity) = viewModelScope.launch {
+        val existing = uiState.value.tabs.firstOrNull { it.providerId == site.providerId }
+        if (existing != null) {
+            db.workspaceDao().setActiveTab(existing.tabId)
+            return@launch
+        }
+        val now = System.currentTimeMillis()
+        val newTabId = "tab_${UUID.randomUUID().toString().take(8)}"
+        val defaultGame = when (site.providerId) {
+            "FOOTBALL_COM" -> "SUPER_HERO" to "Super Hero"
+            "SPORTYBET" -> "AVIATOR" to "Aviator"
+            "BET9JA" -> "SPACEXY" to "SpaceXY"
+            else -> "CRASH" to site.displayName
+        }
+        db.workspaceDao().upsertTab(
+            BrowserTabEntity(
+                tabId = newTabId,
+                providerId = site.providerId,
+                gameId = defaultGame.first,
+                title = defaultGame.second,
+                currentUrl = site.baseUrl,
+                iframeUrl = null,
+                sortOrder = uiState.value.tabs.size,
+                isActiveTab = 1,
+                executionMode = "PAPER",
+                updatedAt = now
+            )
+        )
+        db.workspaceDao().setActiveTab(newTabId)
+        val firstStrategy = uiState.value.strategies.firstOrNull()
+        if (firstStrategy != null) {
+            db.workspaceDao().upsertRuntimeState(
+                BotRuntimeStateEntity(
+                    tabId = newTabId,
+                    providerId = site.providerId,
+                    gameId = defaultGame.first,
+                    strategyId = firstStrategy.id,
+                    targetSplitId = null,
+                    currentStep = 1,
+                    currentStake = firstStrategy.baseStake,
+                    triggerStreakCount = 0,
+                    cooldownRemaining = 0,
+                    recentMultipliersJson = "[]",
+                    sessionProfit = MoneyMath.ZERO,
+                    sessionMaxDrawdown = MoneyMath.ZERO,
+                    deepestStepReached = 0,
+                    isRunning = 0,
+                    needsResumeConfirmation = 0,
+                    lastKnownBalance = MoneyMath.ZERO,
+                    updatedAt = now
+                )
+            )
+        }
+    }
+
+    fun addGameTabForActiveProvider(gameTitle: String) = viewModelScope.launch {
+        val currentState = uiState.value
+        val activeTab = currentState.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: currentState.tabs.firstOrNull()
+        val providerId = activeTab?.providerId
+            ?: currentState.sportsbooks.firstOrNull()?.providerId
+            ?: "FOOTBALL_COM"
+        val site = currentState.sportsbooks.firstOrNull { it.providerId == providerId }
+        val baseUrl = site?.baseUrl ?: activeTab?.currentUrl ?: "https://www.football.com/ng/games"
+
+        val cleanTitle = gameTitle.trim().ifBlank { "Game ${currentState.tabs.count { it.providerId == providerId } + 1}" }
+        val cleanGameId = cleanTitle.uppercase().replace(Regex("[^A-Z0-9]+"), "_").ifBlank { "CRASH" }
+        val now = System.currentTimeMillis()
+        val newTabId = "tab_${UUID.randomUUID().toString().take(8)}"
+
+        db.workspaceDao().upsertTab(
+            BrowserTabEntity(
+                tabId = newTabId,
+                providerId = providerId,
+                gameId = cleanGameId,
+                title = cleanTitle,
+                currentUrl = baseUrl,
+                iframeUrl = null,
+                sortOrder = currentState.tabs.size,
+                isActiveTab = 1,
+                executionMode = "PAPER",
+                updatedAt = now
+            )
+        )
+        db.workspaceDao().setActiveTab(newTabId)
+
+        val firstStrategy = currentState.strategies.firstOrNull()
+        if (firstStrategy != null) {
+            db.workspaceDao().upsertRuntimeState(
+                BotRuntimeStateEntity(
+                    tabId = newTabId,
+                    providerId = providerId,
+                    gameId = cleanGameId,
+                    strategyId = firstStrategy.id,
+                    targetSplitId = null,
+                    currentStep = 1,
+                    currentStake = firstStrategy.baseStake,
+                    triggerStreakCount = 0,
+                    cooldownRemaining = 0,
+                    recentMultipliersJson = "[]",
+                    sessionProfit = MoneyMath.ZERO,
+                    sessionMaxDrawdown = MoneyMath.ZERO,
+                    deepestStepReached = 0,
+                    isRunning = 0,
+                    needsResumeConfirmation = 0,
+                    lastKnownBalance = MoneyMath.ZERO,
+                    updatedAt = now
+                )
+            )
+        }
+    }
+
+    fun selectTab(tabId: String) = viewModelScope.launch {
+        db.workspaceDao().setActiveTab(tabId)
+    }
+
+    fun closeTab(tabId: String) = viewModelScope.launch {
+        val targetTab = uiState.value.tabs.firstOrNull { it.tabId == tabId } ?: return@launch
+        val sameProviderTabs = uiState.value.tabs.filter { it.providerId == targetTab.providerId }
+        if (sameProviderTabs.size <= 1) return@launch
+
+        container.tabManager.closeTab(tabId)
+        engine.onTabClosed(tabId)
+        db.workspaceDao().deleteTab(tabId)
+
+        val fallback = sameProviderTabs.firstOrNull { it.tabId != tabId }
+        if (fallback != null) {
+            db.workspaceDao().setActiveTab(fallback.tabId)
+        }
+    }
+
+    fun navigateActiveTab(rawUrl: String) {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull() ?: return
+        val loaded = container.tabManager.loadUrl(activeTab.tabId, rawUrl)
+        if (loaded == null) {
+            _syncFeedback.value = "Enter a valid HTTPS sportsbook URL"
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                db.workspaceDao().updateTabUrl(activeTab.tabId, loaded, System.currentTimeMillis())
+                db.workspaceDao().updateTabIframe(activeTab.tabId, null, System.currentTimeMillis())
+            }
+            engine.onNavigationStarted(activeTab.tabId, loaded)
+        }
+    }
+
+    fun reloadActiveTab() {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull() ?: return
+        container.tabManager.reload(activeTab.tabId)
+    }
+
+    fun goBackActiveTab() {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull() ?: return
+        container.tabManager.goBack(activeTab.tabId)
+    }
+
+    fun goForwardActiveTab() {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull() ?: return
+        container.tabManager.goForward(activeTab.tabId)
+    }
+
+    fun setTabExecutionMode(tabId: String, mode: ExecutionMode) = viewModelScope.launch {
+        val tab = uiState.value.tabs.firstOrNull { it.tabId == tabId } ?: return@launch
+        db.workspaceDao().upsertTab(tab.copy(executionMode = mode.name, updatedAt = System.currentTimeMillis()))
+        val msg = if (mode == ExecutionMode.REAL) {
+            "REAL mode armed for ${tab.title} — DOM clicks enabled when Bot is Running"
+        } else {
+            "PAPER mode active for ${tab.title} — live ₦50,000 dry-run with zero DOM clicks"
+        }
+        engine.onExecutionModeChanged(tabId, mode, msg)
+        _syncFeedback.value = msg
+    }
+
+    fun resetActivePaperWallet() {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull() ?: return
+        engine.resetPaperBalance(activeTab.tabId)
+        _syncFeedback.value = "Reset ${activeTab.title} paper wallet to ₦50,000"
+    }
+
+    fun assignStrategyToActiveTab(strategyId: String) = viewModelScope.launch {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull() ?: return@launch
+        val strategy = uiState.value.strategies.firstOrNull { it.id == strategyId } ?: return@launch
+        val runtime = db.workspaceDao().getRuntimeState(activeTab.tabId) ?: return@launch
+        db.workspaceDao().upsertRuntimeState(
+            runtime.copy(
+                strategyId = strategy.id,
+                currentStep = 1,
+                currentStake = MoneyMath.clampStake(strategy.baseStake),
+                triggerStreakCount = 0,
+                cooldownRemaining = 0,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        val msg = "Assigned '${strategy.name}' to ${activeTab.title}"
+        engine.onStrategyAssigned(activeTab.tabId, msg)
+        _syncFeedback.value = msg
+    }
+
+    fun toggleActiveTabBot() = viewModelScope.launch {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull() ?: return@launch
+        val runtime = db.workspaceDao().getRuntimeState(activeTab.tabId) ?: return@launch
+        val strategy = uiState.value.strategies.firstOrNull { it.id == runtime.strategyId }
+            ?: uiState.value.strategies.firstOrNull() ?: return@launch
+        val now = System.currentTimeMillis()
+
+        if (runtime.isRunning == 1) {
+            db.workspaceDao().checkpointRuntimeState(
+                runtime.copy(isRunning = 0, updatedAt = now)
+            )
+            engine.onBotPaused(activeTab.tabId, "Paused ${activeTab.title} bot")
+        } else {
+            // Phase 5 Pre-Arm DOM Self-Test Gate: Mandatory in REAL mode before arming
+            if (activeTab.executionMode == ExecutionMode.REAL.name) {
+                when (val selfTest = engine.verifyDomBeforeRealArm(activeTab.tabId)) {
+                    is DomSelfTestGateResult.Passed -> Unit
+                    is DomSelfTestGateResult.NoGameFrameAttached -> {
+                        _syncFeedback.value = "Cannot arm REAL mode — open a live crash game frame first"
+                        return@launch
+                    }
+                    is DomSelfTestGateResult.Failed -> {
+                        val missing = selfTest.missingKeys.joinToString(", ")
+                        _syncFeedback.value = "DOM Self-Test failed — missing: $missing (DOM_BREAK reported)"
+                        return@launch
+                    }
+                }
+            }
+
+            BotEngineService.start(app)
+            db.workspaceDao().checkpointRuntimeState(
+                runtime.copy(
+                    isRunning = 1,
+                    needsResumeConfirmation = 0,
+                    currentStake = if (runtime.currentStake <= MoneyMath.ZERO) MoneyMath.clampStake(strategy.baseStake) else runtime.currentStake,
+                    updatedAt = now
+                )
+            )
+            engine.pushActiveOtaSelectorsToTab(activeTab.tabId)
+            val modeLabel = activeTab.executionMode
+            val extra = container.progressionCalculator.parseExtra(strategy.extraConfigJson)
+            val dirSymbol = if (extra.triggerDirection.equals("ABOVE", true)) "≥" else "<"
+            val msg = "Armed ($modeLabel) • Watching ${activeTab.title} for ${strategy.consecutiveRounds}x $dirSymbol${MoneyMath.formatMultiplier(strategy.waitBelowOdds)}"
+            engine.onBotArmed(activeTab.tabId, msg)
+        }
+    }
+
+    // --- Strategy Studio ---
+    private fun sanitizeStrategy(config: StrategyConfig): StrategyConfig = config.copy(
+        targetOdds = config.targetOdds.max(MoneyMath.MIN_ODDS),
+        waitBelowOdds = config.waitBelowOdds.max(MoneyMath.MIN_ODDS),
+        baseStake = MoneyMath.clampStake(config.baseStake),
+        lossMultiplier = config.lossMultiplier.max(MoneyMath.ONE),
+        maxSteps = config.maxSteps.coerceIn(1, 20),
+        consecutiveRounds = config.consecutiveRounds.coerceIn(0, 20),
+        lossCooldownRounds = config.lossCooldownRounds.coerceIn(0, 10),
+        takeProfit = config.takeProfit.max(MoneyMath.ngn(50)),
+        stopLoss = config.stopLoss.max(MoneyMath.ngn(50)),
+        syncedToCloud = false,
+        updatedAt = System.currentTimeMillis()
+    )
+
+    fun saveStrategyAndSync(config: StrategyConfig) = viewModelScope.launch {
+        val sanitized = sanitizeStrategy(config)
+        db.strategyDao().upsert(sanitized.toEntity())
+        CloudSyncWorker.enqueueImmediate(app)
+        _syncFeedback.value = "Strategy '${sanitized.name}' saved & queued for cloud sync"
+    }
+
+    /**
+     * Phase 3 Live Paper Test: saves the edited strategy, forces the active Browser tab
+     * into zero-DOM-click PAPER mode, assigns the strategy cleanly at Step 1, and arms the bot.
+     */
+    fun launchPaperTestInBrowser(config: StrategyConfig) = viewModelScope.launch {
+        val sanitized = sanitizeStrategy(config)
+        val now = System.currentTimeMillis()
+        db.strategyDao().upsert(sanitized.toEntity())
+
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull()
+        if (activeTab != null) {
+            db.workspaceDao().upsertTab(activeTab.copy(executionMode = ExecutionMode.PAPER.name, updatedAt = now))
+            val runtime = db.workspaceDao().getRuntimeState(activeTab.tabId)
+            if (runtime != null) {
+                db.workspaceDao().checkpointRuntimeState(
+                    runtime.copy(
+                        strategyId = sanitized.id,
+                        currentStep = 1,
+                        currentStake = sanitized.baseStake,
+                        triggerStreakCount = 0,
+                        cooldownRemaining = 0,
+                        isRunning = 1,
+                        needsResumeConfirmation = 0,
+                        updatedAt = now
+                    )
+                )
+            }
+            BotEngineService.start(app)
+            engine.pushActiveOtaSelectorsToTab(activeTab.tabId)
+            engine.onExecutionModeChanged(
+                activeTab.tabId,
+                ExecutionMode.PAPER,
+                "PAPER Test Armed • ${sanitized.name} (${MoneyMath.formatNaira(sanitized.baseStake)} @ ${MoneyMath.formatMultiplier(sanitized.targetOdds)})"
+            )
+            _syncFeedback.value = "Live Paper Test armed for '${sanitized.name}' on ${activeTab.title}"
+        } else {
+            _syncFeedback.value = "Strategy saved — open a sportsbook tab to run Paper Test"
+        }
+    }
+
+    fun createNewStrategy(name: String, type: StrategyType) = viewModelScope.launch {
+        val now = System.currentTimeMillis()
+        val calc = container.progressionCalculator
+        val defaultBase = MoneyMath.ngn(100)
+        val defaultOdds = MoneyMath.ngn("1.50")
+        val customLadderJson = if (type == StrategyType.RECOVERY_LADDER) {
+            calc.encodeLadder(calc.defaultRecoveryLadder(defaultBase, defaultOdds))
+        } else {
+            null
+        }
+        val extraConfigJson = when (type) {
+            StrategyType.DUAL_HEDGE -> calc.encodeExtra(ExtraStrategyConfig(panel2Stake = 100.0, panel2TargetOdds = 3.0))
+            StrategyType.PAROLI -> calc.encodeExtra(ExtraStrategyConfig(paroliWinMultiplier = 2.0, paroliTargetStreak = 3))
+            StrategyType.D_ALEMBERT -> calc.encodeExtra(ExtraStrategyConfig(dAlembertLossUnit = 50.0, dAlembertWinUnit = 50.0, dAlembertMaxCeiling = 2000.0))
+            StrategyType.VOLATILITY_PAUSE -> calc.encodeExtra(ExtraStrategyConfig(volatilityLookbackRounds = 20, volatilityMinHitRatePercent = 45, enableVolatilityFilter = true))
+            else -> null
+        }
+        val entity = StrategyEntity(
+            id = "strat_${UUID.randomUUID().toString().take(10)}",
+            name = name.trim().ifBlank { "${type.label} Custom" },
+            type = type.name,
+            targetOdds = defaultOdds,
+            waitBelowOdds = defaultOdds,
+            consecutiveRounds = 3,
+            lossCooldownRounds = 1,
+            skipInstantCrash = 1,
+            baseStake = defaultBase,
+            lossMultiplier = if (type == StrategyType.FLAT) MoneyMath.ONE else MoneyMath.ngn("2.20"),
+            maxSteps = if (type == StrategyType.FLAT) 1 else 6,
+            panelAssignment = if (type == StrategyType.DUAL_HEDGE) PanelAssignment.DUAL.name else PanelAssignment.PANEL_1.name,
+            takeProfit = MoneyMath.ngn(4000),
+            stopLoss = MoneyMath.ngn(3000),
+            customLadderJson = customLadderJson,
+            extraConfigJson = extraConfigJson,
+            isTemplate = 0,
+            syncedToCloud = 0,
+            updatedAt = now
+        )
+        db.strategyDao().upsert(entity)
+        _syncFeedback.value = "Created strategy '${entity.name}'"
+    }
+
+    fun runPaperTest(config: StrategyConfig) {
+        _paperSimulation.value = PaperModeSimulator.runSimulation(sanitizeStrategy(config))
+    }
+
+    fun dismissPaperSimulation() {
+        _paperSimulation.value = null
+    }
+
+    // --- Targets & Splits ---
+    fun updateTargetGoalAmount(targetId: String, newAmount: BigDecimal) = viewModelScope.launch {
+        val current = db.targetDao().getTargetById(targetId) ?: return@launch
+        db.targetDao().updateTarget(
+            current.copy(
+                targetAmount = newAmount.max(MoneyMath.ngn(500)),
+                syncedToCloud = 0,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        CloudSyncWorker.enqueueImmediate(app)
+        _syncFeedback.value = "Updated target goal to ${MoneyMath.formatNaira(newAmount)}"
+    }
+
+    fun updateSplitAllocation(splitId: String, newAllocated: BigDecimal, newStatus: SplitStatus) = viewModelScope.launch {
+        val current = db.targetDao().getSplitById(splitId) ?: return@launch
+        db.targetDao().updateSplit(
+            current.copy(
+                allocatedAmount = newAllocated.max(MoneyMath.ngn(100)),
+                status = newStatus.name,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        _syncFeedback.value = "Updated split allocation"
+    }
+
+    fun addTargetSplit(
+        providerId: String,
+        gameName: String,
+        allocatedAmount: BigDecimal,
+        strategyId: String
+    ) = viewModelScope.launch {
+        val dailyTargetId = uiState.value.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }?.id
+            ?: "target_daily_current"
+        val cleanGameId = gameName.trim().uppercase().replace(Regex("[^A-Z0-9]+"), "_").ifBlank { "CRASH" }
+        db.targetDao().upsertSplit(
+            TargetSplitEntity(
+                id = "split_${UUID.randomUUID().toString().take(8)}",
+                targetId = dailyTargetId,
+                providerId = providerId,
+                gameId = cleanGameId,
+                allocatedAmount = allocatedAmount.max(MoneyMath.ngn(100)),
+                currentAmount = MoneyMath.ZERO,
+                strategyId = strategyId,
+                status = SplitStatus.WAITING.name,
+                autoLockOnHit = 1,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        _syncFeedback.value = "Added multi-game target split"
+    }
+
+    fun createTargetWithSplits(
+        timeframe: TargetTimeframe,
+        targetAmount: BigDecimal,
+        globalStopLoss: BigDecimal,
+        splits: List<SplitAllocationInput>
+    ) = viewModelScope.launch(Dispatchers.IO) {
+        container.targetPortfolioManager.createTargetWithSplits(
+            timeframe = timeframe,
+            targetAmount = targetAmount,
+            globalStopLoss = globalStopLoss,
+            splits = splits
+        )
+        if (timeframe == TargetTimeframe.DAILY) {
+            container.preferencesRepository.setGlobalDailyStopLoss(globalStopLoss.max(MoneyMath.ngn(100)))
+        }
+        CloudSyncWorker.enqueueImmediate(app)
+        _syncFeedback.value = "Created ${timeframe.label} target (${MoneyMath.formatNaira(targetAmount)}) with ${splits.size} split(s)"
+    }
+
+    fun exportLedgerToUri(uri: Uri) = viewModelScope.launch(Dispatchers.IO) {
+        val rows = db.ledgerDao().getAllLedgerSnapshot()
+        val result = LedgerExporter.exportToCsv(app, uri, rows)
+        _syncFeedback.value = result.fold(
+            onSuccess = { count -> "Exported $count ledger row(s) to CSV (WAT)" },
+            onFailure = { err -> "CSV export failed: ${err.message ?: "Unable to write file"}" }
+        )
+    }
+
+    fun buildLedgerCsv(): String {
+        return LedgerExporter.buildCsvString(uiState.value.ledger)
+    }
+
+    // --- Cloud Sync Configuration & Restore ---
+    fun saveCloudSettings(baseUrl: String, provisioningKey: String) = viewModelScope.launch {
+        container.preferencesRepository.setCloudConfig(baseUrl, provisioningKey)
+        _syncFeedback.value = "Saved /terbet-api/v1/ server configuration"
+    }
+
+    fun triggerManualCloudSync() = viewModelScope.launch {
+        _syncFeedback.value = "Syncing with TerBet Control Plane..."
+        when (val result = container.cloudRepository.runFullSyncCycle()) {
+            is CloudSyncOutcome.Success -> {
+                val otaNote = result.updatedSelectorVersion?.let { " • OTA $it verified" }.orEmpty()
+                if (result.updatedSelectorVersion != null) {
+                    uiState.value.tabs.forEach { tab -> engine.pushActiveOtaSelectorsToTab(tab.tabId) }
+                }
+                _syncFeedback.value = "Synced ${result.syncedStrategies} strategies, ${result.syncedTargets} targets, ${result.syncedLedgerRows} ledger rows$otaNote"
+            }
+            is CloudSyncOutcome.Skipped -> _syncFeedback.value = result.reason
+            is CloudSyncOutcome.Failed -> _syncFeedback.value = "Sync failed: ${result.reason}"
+        }
+    }
+
+    fun triggerCloudRestore() = viewModelScope.launch {
+        _syncFeedback.value = "Restoring strategies & targets from TerBet Cloud..."
+        when (val result = container.cloudRepository.restoreFromCloud()) {
+            is CloudRestoreOutcome.Success -> {
+                _syncFeedback.value = "Restored ${result.restoredStrategies} strategies & ${result.restoredTargets} targets (${result.cloudLedgerCount} cloud ledger rows archived)"
+            }
+            is CloudRestoreOutcome.Skipped -> _syncFeedback.value = result.reason
+            is CloudRestoreOutcome.Failed -> _syncFeedback.value = "Cloud restore failed: ${result.reason}"
+        }
+    }
+
+    // --- Phase 5 Autopilot Orchestrator & Self-Hosted APK Updater ---
+
+    fun runAutopilotEvaluationNow() = viewModelScope.launch(Dispatchers.IO) {
+        val state = uiState.value
+        val activeTab = state.tabs.firstOrNull { it.isActiveTab == 1 } ?: state.tabs.firstOrNull()
+        if (activeTab == null) {
+            _syncFeedback.value = "Open at least one sportsbook tab to run Autopilot check"
+            return@launch
+        }
+
+        val dailyTarget = state.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }
+        val activeRuntime = db.workspaceDao().getRuntimeState(activeTab.tabId)
+        val activePending = db.workspaceDao().getPendingBetsForTab(activeTab.tabId)
+
+        val openSummaries = state.tabs.map { tab ->
+            val rt = db.workspaceDao().getRuntimeState(tab.tabId)
+            val pending = db.workspaceDao().getPendingBetsForTab(tab.tabId)
+            val matchingSplit = dailyTarget?.splits?.firstOrNull {
+                it.providerId.equals(tab.providerId, true) && it.gameId.equals(tab.gameId, true)
+            }
+            val tel = state.tabTelemetry[tab.tabId]
+            val recent = tel?.recentMultipliers.orEmpty()
+            val strat = state.strategies.firstOrNull { it.id == rt?.strategyId }
+            val threshold = strat?.targetOdds ?: MoneyMath.ngn("1.50")
+            val hitRate = if (recent.isNotEmpty()) {
+                ((recent.count { it >= threshold }.toDouble() / recent.size.toDouble()) * 100.0).toInt()
+            } else {
+                50
+            }
+            GameMarketSummary(
+                tabId = tab.tabId,
+                providerId = tab.providerId,
+                gameId = tab.gameId,
+                splitStatus = matchingSplit?.status?.name ?: "ACTIVE",
+                isRunning = rt?.isRunning == 1,
+                currentStep = rt?.currentStep ?: 1,
+                hasPendingBet = pending.isNotEmpty(),
+                recentHitRatePercent = hitRate,
+                recentSampleCount = recent.size,
+                sessionProfitNgn = (rt?.sessionProfit ?: MoneyMath.ZERO).toPlainString()
+            )
+        }
+
+        val snapshot = AutopilotSnapshot(
+            activeTabId = activeTab.tabId,
+            activeCurrentStep = activeRuntime?.currentStep ?: 1,
+            activeHasPendingBet = activePending.isNotEmpty(),
+            dailyTargetAmountNgn = (dailyTarget?.targetAmount ?: MoneyMath.ngn(10000)).toPlainString(),
+            dailyCurrentProfitNgn = (dailyTarget?.currentAmount ?: MoneyMath.ZERO).toPlainString(),
+            globalDailyStopLossNgn = state.preferences.globalDailyStopLossNgn.toPlainString(),
+            openGames = openSummaries
+        )
+
+        val provider = if (state.preferences.orchestratorMode == OrchestratorMode.LLM_AGENT) {
+            container.llmOrchestrator
+        } else {
+            container.ruleBasedOrchestrator
+        }
+
+        val validated = provider.evaluate(snapshot)
+        val action = validated.action
+        val now = System.currentTimeMillis()
+
+        when (action.command) {
+            HardRiskValidator.CMD_SWITCH_TAB -> {
+                val targetId = action.targetTabId
+                if (!targetId.isNullOrBlank() && targetId != activeTab.tabId) {
+                    if (activeRuntime != null && activeRuntime.isRunning == 1) {
+                        db.workspaceDao().checkpointRuntimeState(activeRuntime.copy(isRunning = 0, updatedAt = now))
+                        engine.onBotPaused(activeTab.tabId, "Autopilot rotated away: ${action.reason}")
+                    }
+                    db.workspaceDao().setActiveTab(targetId)
+                }
+            }
+            HardRiskValidator.CMD_PAUSE_GAME -> {
+                val targetId = action.targetTabId ?: activeTab.tabId
+                val rt = db.workspaceDao().getRuntimeState(targetId)
+                if (rt != null && rt.isRunning == 1) {
+                    db.workspaceDao().checkpointRuntimeState(rt.copy(isRunning = 0, updatedAt = now))
+                    engine.onBotPaused(targetId, "Autopilot paused: ${action.reason}")
+                }
+            }
+            else -> Unit
+        }
+
+        val sandboxSuffix = validated.sandboxNote?.let { " [$it]" }.orEmpty()
+        _syncFeedback.value = "Autopilot (${action.command}): ${action.reason}$sandboxSuffix"
+    }
+
+    fun checkAppUpdateNow() = viewModelScope.launch {
+        _syncFeedback.value = "Checking TerBet server for APK updates..."
+        container.cloudRepository.checkAppVersionNow().fold(
+            onSuccess = { resp ->
+                _syncFeedback.value = if (resp.hasUpdate) {
+                    "Update available: TerBet v${resp.versionName}"
+                } else {
+                    "TerBet is up to date (v${resp.versionName})"
+                }
+            },
+            onFailure = { err ->
+                _syncFeedback.value = err.message ?: "Update check failed"
+            }
+        )
+    }
+
+    fun downloadAndInstallApkUpdate(onLaunchInstaller: (Intent) -> Unit) = viewModelScope.launch {
+        val prefs = uiState.value.preferences
+        val url = prefs.latestApkDownloadUrl
+        val sha = prefs.latestApkSha256
+        if (url.isNullOrBlank() || sha.isNullOrBlank()) {
+            _syncFeedback.value = "No verified APK download metadata available"
+            return@launch
+        }
+        _updateDownloadProgress.value = 0
+        val outcome = container.appUpdateManager.downloadAndVerifyApk(
+            downloadUrl = url,
+            expectedSha256 = sha,
+            onProgress = { pct -> _updateDownloadProgress.value = pct }
+        )
+        _updateDownloadProgress.value = null
+        when (outcome) {
+            is ApkDownloadOutcome.Verified -> {
+                _syncFeedback.value = "APK SHA-256 verified — opening Android installer"
+                onLaunchInstaller(container.appUpdateManager.buildInstallIntent(outcome.apkFile))
+            }
+            is ApkDownloadOutcome.Failed -> {
+                _syncFeedback.value = "Update blocked: ${outcome.reason}"
+            }
+        }
+    }
+
+    // --- Real-Time Portfolio Metrics & Live Calendar Heatmap ---
+    private fun computeMetrics(
+        ledger: List<BetLedgerEntity>,
+        runtimes: List<BotRuntimeStateEntity>
+    ): PortfolioMetrics {
+        if (ledger.isEmpty()) {
+            return PortfolioMetrics(
+                totalBets = 0,
+                wins = 0,
+                winRatePercent = 0,
+                maxDrawdown = MoneyMath.ZERO,
+                avgCashout = MoneyMath.ZERO,
+                turnover = MoneyMath.ZERO,
+                netPnl = MoneyMath.ZERO,
+                netRoiPercent = MoneyMath.ZERO,
+                deepestStep = 0
+            )
+        }
+        var wins = 0
+        var turnover = MoneyMath.ZERO
+        var netPnl = MoneyMath.ZERO
+        var runningPnl = MoneyMath.ZERO
+        var peakPnl = MoneyMath.ZERO
+        var maxDrawdown = MoneyMath.ZERO
+        var winningOddsSum = MoneyMath.ZERO
+        var deepestStep = runtimes.maxOfOrNull { it.deepestStepReached } ?: 0
+
+        for (entry in ledger.asReversed()) {
+            turnover = turnover.add(entry.stake)
+            netPnl = netPnl.add(entry.pnl)
+            runningPnl = runningPnl.add(entry.pnl)
+            if (runningPnl > peakPnl) peakPnl = runningPnl
+            val dd = runningPnl.subtract(peakPnl)
+            if (dd < maxDrawdown) maxDrawdown = dd
+            deepestStep = maxOf(deepestStep, entry.martingaleStep)
+            if (entry.result == "WIN") {
+                wins += 1
+                winningOddsSum = winningOddsSum.add(entry.targetOdds)
+            }
+        }
+        val winRate = ((wins.toDouble() / ledger.size.toDouble()) * 100.0).toInt()
+        val avgCashout = if (wins > 0) {
+            winningOddsSum.divide(BigDecimal(wins), 2, MoneyMath.ROUNDING)
+        } else {
+            MoneyMath.ZERO
+        }
+        val roi = MoneyMath.computeRoiPercent(netPnl, turnover)
+        val runtimeDd = runtimes.minOfOrNull { it.sessionMaxDrawdown } ?: MoneyMath.ZERO
+
+        return PortfolioMetrics(
+            totalBets = ledger.size,
+            wins = wins,
+            winRatePercent = winRate,
+            maxDrawdown = minOf(maxDrawdown, runtimeDd),
+            avgCashout = avgCashout,
+            turnover = turnover,
+            netPnl = netPnl,
+            netRoiPercent = roi,
+            deepestStep = deepestStep
+        )
+    }
+
+    private fun buildMonthlyHeatmap(
+        ledger: List<BetLedgerEntity>,
+        dailyTargetGoal: BigDecimal
+    ): Pair<String, List<HeatmapDay>> {
+        val watTz = TargetTimeframeHelper.WAT_TIME_ZONE
+        val nowCal = Calendar.getInstance(watTz)
+        val currentYear = nowCal.get(Calendar.YEAR)
+        val currentMonth = nowCal.get(Calendar.MONTH)
+        val todayDom = nowCal.get(Calendar.DAY_OF_MONTH)
+        val daysInMonth = nowCal.getActualMaximum(Calendar.DAY_OF_MONTH)
+        val monthLabel = SimpleDateFormat("MMMM yyyy", Locale.getDefault()).apply {
+            timeZone = watTz
+        }.format(nowCal.time)
+
+        // Isolate REAL target hit/miss history from PAPER simulations
+        val realLedger = ledger.filter { it.executionMode == ExecutionMode.REAL.name }
+        val pnlByDay = HashMap<Int, BigDecimal>()
+        val entryCal = Calendar.getInstance(watTz)
+        for (entry in realLedger) {
+            entryCal.timeInMillis = entry.timestamp
+            if (entryCal.get(Calendar.YEAR) == currentYear && entryCal.get(Calendar.MONTH) == currentMonth) {
+                val dom = entryCal.get(Calendar.DAY_OF_MONTH)
+                pnlByDay[dom] = (pnlByDay[dom] ?: MoneyMath.ZERO).add(entry.pnl)
+            }
+        }
+
+        val days = (1..daysInMonth).map { day ->
+            val outcome = when {
+                day > todayDom -> HeatmapOutcome.UPCOMING
+                !pnlByDay.containsKey(day) -> HeatmapOutcome.NO_DATA
+                pnlByDay[day]!! >= dailyTargetGoal -> HeatmapOutcome.HIT
+                pnlByDay[day]!! > MoneyMath.ZERO && day == todayDom -> HeatmapOutcome.HIT
+                else -> HeatmapOutcome.MISS
+            }
+            HeatmapDay(dayOfMonth = day, outcome = outcome)
+        }
+        return monthLabel to days
+    }
+
+    private data class CoreDbBundle(
+        val strategies: List<StrategyEntity>,
+        val targets: List<TargetWithSplitsRelation>,
+        val tabs: List<BrowserTabEntity>,
+        val runtime: List<BotRuntimeStateEntity>,
+        val sites: List<SportsbookSiteEntity>
+    )
+
+    private data class SecondaryBundle(
+        val ledger: List<BetLedgerEntity>,
+        val unsyncedCount: Int,
+        val otaVersion: String,
+        val prefs: AppPreferences,
+        val lockState: LockState
+    )
+
+    private data class OverlayBundle(
+        val service: ServiceRuntimeSnapshot,
+        val health: SystemHealthSnapshot,
+        val oledDimActive: Boolean,
+        val syncFeedback: String?,
+        val paperSimulation: PaperSimulationSummary?
+    )
+
+    private data class BrowserBridgeBundle(
+        val extensionConnected: Boolean,
+        val tabTelemetry: Map<String, LiveTabTelemetry>,
+        val engineSnapshots: Map<String, TabRuntimeSnapshot>,
+        val tabNavigation: Map<String, TabNavigationSnapshot>,
+        val updateDownloadProgress: Int?
+    )
+}
+
+private fun StrategyEntity.toDomain(): StrategyConfig = StrategyConfig(
+    id = id,
+    name = name,
+    type = runCatching { StrategyType.valueOf(type) }.getOrDefault(StrategyType.MARTINGALE),
+    targetOdds = targetOdds,
+    waitBelowOdds = waitBelowOdds,
+    consecutiveRounds = consecutiveRounds,
+    lossCooldownRounds = lossCooldownRounds,
+    skipInstantCrash = skipInstantCrash == 1,
+    baseStake = baseStake,
+    lossMultiplier = lossMultiplier,
+    maxSteps = maxSteps,
+    panelAssignment = runCatching { PanelAssignment.valueOf(panelAssignment) }.getOrDefault(PanelAssignment.PANEL_1),
+    takeProfit = takeProfit,
+    stopLoss = stopLoss,
+    customLadderJson = customLadderJson,
+    extraConfigJson = extraConfigJson,
+    isTemplate = isTemplate == 1,
+    syncedToCloud = syncedToCloud == 1,
+    updatedAt = updatedAt
+)
+
+private fun StrategyConfig.toEntity(): StrategyEntity = StrategyEntity(
+    id = id,
+    name = name,
+    type = type.name,
+    targetOdds = targetOdds,
+    waitBelowOdds = waitBelowOdds,
+    consecutiveRounds = consecutiveRounds,
+    lossCooldownRounds = lossCooldownRounds,
+    skipInstantCrash = if (skipInstantCrash) 1 else 0,
+    baseStake = baseStake,
+    lossMultiplier = lossMultiplier,
+    maxSteps = maxSteps,
+    panelAssignment = panelAssignment.name,
+    takeProfit = takeProfit,
+    stopLoss = stopLoss,
+    customLadderJson = customLadderJson,
+    extraConfigJson = extraConfigJson,
+    isTemplate = if (isTemplate) 1 else 0,
+    syncedToCloud = if (syncedToCloud) 1 else 0,
+    updatedAt = updatedAt
+)
+
+private fun TargetWithSplitsRelation.toDomain(): TargetGoal = TargetGoal(
+    id = target.id,
+    timeframe = runCatching { TargetTimeframe.valueOf(target.timeframe) }.getOrDefault(TargetTimeframe.DAILY),
+    targetAmount = target.targetAmount,
+    currentAmount = target.currentAmount,
+    globalStopLoss = target.globalStopLoss,
+    startTime = target.startTime,
+    endTime = target.endTime,
+    status = runCatching { TargetStatus.valueOf(target.status) }.getOrDefault(TargetStatus.ACTIVE),
+    syncedToCloud = target.syncedToCloud == 1,
+    updatedAt = target.updatedAt,
+    splits = splits.map { sp ->
+        TargetSplit(
+            id = sp.id,
+            targetId = sp.targetId,
+            providerId = sp.providerId,
+            gameId = sp.gameId,
+            allocatedAmount = sp.allocatedAmount,
+            currentAmount = sp.currentAmount,
+            strategyId = sp.strategyId,
+            status = runCatching { SplitStatus.valueOf(sp.status) }.getOrDefault(SplitStatus.WAITING),
+            autoLockOnHit = sp.autoLockOnHit == 1,
+            updatedAt = sp.updatedAt
+        )
+    }
+)

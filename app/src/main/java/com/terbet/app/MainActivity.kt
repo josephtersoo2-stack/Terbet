@@ -1,0 +1,386 @@
+package com.terbet.app
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.TrackChanges
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.core.content.ContextCompat
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import com.example.R
+import com.terbet.core.designsystem.BottomNavDestination
+import com.terbet.core.designsystem.TerBetBottomNavBar
+import com.terbet.core.designsystem.TerBetTheme
+import com.terbet.core.model.MoneyMath
+import com.terbet.core.model.TargetTimeframe
+import com.terbet.core.security.BiometricAuthOutcome
+import com.terbet.core.security.LockState
+import com.terbet.feature.autopilot.AutopilotSettingsScreen
+import com.terbet.feature.browser.BrowserScreen
+import com.terbet.feature.dashboard.DashboardScreen
+import com.terbet.feature.security.AppLockScreen
+import com.terbet.feature.security.OledShieldOverlay
+import com.terbet.feature.strategy.StrategyStudioScreen
+import com.terbet.feature.targets.TargetsAnalyticsScreen
+import com.terbet.feature.targets.export.LedgerExporter
+import kotlinx.serialization.Serializable
+
+@Serializable data object RouteDashboard
+@Serializable data object RouteBrowser
+@Serializable data object RouteStrategies
+@Serializable data object RouteTargets
+@Serializable data object RouteAutopilot
+
+class MainActivity : FragmentActivity() {
+
+    private val viewModel: TerBetViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        setContent {
+            val state by viewModel.uiState.collectAsStateWithLifecycle()
+
+            // Dynamically apply FLAG_SECURE (opt-in Privacy Shield), FLAG_KEEP_SCREEN_ON, and OLED 1% brightness
+            LaunchedEffect(state.preferences.hideInRecents) {
+                if (state.preferences.hideInRecents) {
+                    window.setFlags(
+                        WindowManager.LayoutParams.FLAG_SECURE,
+                        WindowManager.LayoutParams.FLAG_SECURE
+                    )
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+
+            LaunchedEffect(state.preferences.keepScreenAwake, state.oledDimActive) {
+                if (state.preferences.keepScreenAwake || state.oledDimActive) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+
+            LaunchedEffect(state.oledDimActive) {
+                val lp = window.attributes
+                lp.screenBrightness = if (state.oledDimActive) {
+                    0.01f
+                } else {
+                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                }
+                window.attributes = lp
+            }
+
+            // Runtime POST_NOTIFICATIONS request on Android 13+
+            val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission()
+            ) { _ ->
+                viewModel.refreshSystemHealth()
+            }
+
+            LaunchedEffect(Unit) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val granted = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+            }
+
+            // Zero-permission Storage Access Framework (SAF) CSV export launcher
+            val safCsvExportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("text/csv")
+            ) { uri ->
+                if (uri != null) {
+                    viewModel.exportLedgerToUri(uri)
+                }
+            }
+
+            TerBetTheme(themeMode = state.preferences.themeMode) {
+                TerBetRootHost(
+                    state = state,
+                    viewModel = viewModel,
+                    onTriggerBiometric = {
+                        viewModel.container.biometricAuthManager.authenticate(this@MainActivity) { outcome ->
+                            when (outcome) {
+                                BiometricAuthOutcome.Succeeded -> viewModel.unlockFromBiometric()
+                                BiometricAuthOutcome.KeyInvalidatedRequirePin -> {
+                                    // Require PIN first, then regenerate biometric key on next enable
+                                    viewModel.container.biometricAuthManager.regenerateKeyAfterPinUnlock()
+                                }
+                                is BiometricAuthOutcome.FailedOrCancelled -> Unit
+                            }
+                        }
+                    },
+                    onRequestBatteryWhitelist = {
+                        runCatching { startActivity(viewModel.container.systemHealthManager.buildBatteryWhitelistIntent()) }
+                    },
+                    onOpenOemAutoStart = {
+                        runCatching { startActivity(viewModel.container.systemHealthManager.buildOemAutoStartIntent()) }
+                    },
+                    onExportCsvSaf = {
+                        safCsvExportLauncher.launch(LedgerExporter.suggestedFilename("csv"))
+                    },
+                    onLaunchApkInstaller = { installIntent ->
+                        runCatching { startActivity(installIntent) }
+                    }
+                )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshSystemHealth()
+    }
+}
+
+@Composable
+private fun TerBetRootHost(
+    state: TerBetUiState,
+    viewModel: TerBetViewModel,
+    onTriggerBiometric: () -> Unit,
+    onRequestBatteryWhitelist: () -> Unit,
+    onOpenOemAutoStart: () -> Unit,
+    onExportCsvSaf: () -> Unit,
+    onLaunchApkInstaller: (Intent) -> Unit
+) {
+    val navController = rememberNavController()
+    val snackbarHostState = remember { SnackbarHostState() }
+    var openAntiKillWizardOnSettings by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.syncFeedbackMessage) {
+        state.syncFeedbackMessage?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearFeedback()
+        }
+    }
+
+    val navItems = listOf(
+        BottomNavDestination("home", stringResource(R.string.nav_home), Icons.Filled.Home, "nav_home"),
+        BottomNavDestination("browser", stringResource(R.string.nav_browser), Icons.Filled.Explore, "nav_browser"),
+        BottomNavDestination("strategies", stringResource(R.string.nav_strategies), Icons.Filled.Tune, "nav_strategies"),
+        BottomNavDestination("targets", stringResource(R.string.nav_targets), Icons.Filled.TrackChanges, "nav_targets"),
+        BottomNavDestination("autopilot", stringResource(R.string.nav_autopilot), Icons.Filled.SmartToy, "nav_autopilot")
+    )
+
+    val currentBackStack by navController.currentBackStackEntryAsState()
+    val currentRouteName = currentBackStack?.destination?.route.orEmpty()
+    val selectedTabId = when {
+        currentRouteName.contains("RouteBrowser") -> "browser"
+        currentRouteName.contains("RouteStrategies") -> "strategies"
+        currentRouteName.contains("RouteTargets") -> "targets"
+        currentRouteName.contains("RouteAutopilot") -> "autopilot"
+        else -> "home"
+    }
+
+    fun navigateToTab(tabId: String) {
+        val route: Any = when (tabId) {
+            "browser" -> RouteBrowser
+            "strategies" -> RouteStrategies
+            "targets" -> RouteTargets
+            "autopilot" -> RouteAutopilot
+            else -> RouteDashboard
+        }
+        navController.navigate(route) {
+            popUpTo(RouteDashboard) { saveState = true }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            bottomBar = {
+                if (state.lockState != LockState.LOCKED && !state.oledDimActive) {
+                    TerBetBottomNavBar(
+                        items = navItems,
+                        selectedId = selectedTabId,
+                        onSelect = ::navigateToTab
+                    )
+                }
+            }
+        ) { innerPadding ->
+            NavHost(
+                navController = navController,
+                startDestination = RouteDashboard,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(bottom = innerPadding.calculateBottomPadding())
+            ) {
+                composable<RouteDashboard> {
+                    DashboardScreen(
+                        state = state,
+                        onToggleTheme = viewModel::cycleThemeQuick,
+                        onOpenSettings = { navigateToTab("autopilot") },
+                        onOpenAntiKillWizard = {
+                            openAntiKillWizardOnSettings = true
+                            navigateToTab("autopilot")
+                        },
+                        onResumeSession = { tabId ->
+                            viewModel.resumeInterruptedSession(tabId)
+                            navigateToTab("browser")
+                        },
+                        onOpenSportsbook = { site ->
+                            viewModel.openSportsbookTab(site)
+                            navigateToTab("browser")
+                        },
+                        onAddCustomSite = viewModel::addCustomSportsbook,
+                        onOpenBrowserTab = { tabId ->
+                            viewModel.selectTab(tabId)
+                            navigateToTab("browser")
+                        },
+                        onDownloadAndInstallUpdate = {
+                            viewModel.downloadAndInstallApkUpdate(onLaunchApkInstaller)
+                        }
+                    )
+                }
+
+                composable<RouteBrowser> {
+                    BrowserScreen(
+                        state = state,
+                        tabManager = viewModel.container.tabManager,
+                        onSelectTab = viewModel::selectTab,
+                        onCloseTab = viewModel::closeTab,
+                        onAddGameTab = viewModel::addGameTabForActiveProvider,
+                        onNavigateUrl = viewModel::navigateActiveTab,
+                        onGoBack = viewModel::goBackActiveTab,
+                        onGoForward = viewModel::goForwardActiveTab,
+                        onReload = viewModel::reloadActiveTab,
+                        onSetExecutionMode = viewModel::setTabExecutionMode,
+                        onAssignStrategy = viewModel::assignStrategyToActiveTab,
+                        onToggleBot = viewModel::toggleActiveTabBot,
+                        onResumeDesync = viewModel::resumeInterruptedSession,
+                        onResetPaperWallet = viewModel::resetActivePaperWallet,
+                        onActivateOledDim = { viewModel.setOledDimOverlayActive(true) },
+                        onEmergencyStop = viewModel::triggerEmergencyStop
+                    )
+                }
+
+                composable<RouteStrategies> {
+                    StrategyStudioScreen(
+                        state = state,
+                        progressionCalculator = viewModel.container.progressionCalculator,
+                        onSaveAndSync = viewModel::saveStrategyAndSync,
+                        onCreateNewStrategy = viewModel::createNewStrategy,
+                        onLaunchPaperTest = { config ->
+                            viewModel.launchPaperTestInBrowser(config)
+                            navigateToTab("browser")
+                        },
+                        onRunBacktest = viewModel::runPaperTest,
+                        onDismissSimulation = viewModel::dismissPaperSimulation
+                    )
+                }
+
+                composable<RouteTargets> {
+                    TargetsAnalyticsScreen(
+                        state = state,
+                        onExportCsv = onExportCsvSaf,
+                        onUpdateTargetGoal = viewModel::updateTargetGoalAmount,
+                        onCreateTargetWithSplits = viewModel::createTargetWithSplits,
+                        onUpdateSplit = viewModel::updateSplitAllocation,
+                        onAddSplit = viewModel::addTargetSplit
+                    )
+                }
+
+                composable<RouteAutopilot> {
+                    AutopilotSettingsScreen(
+                        state = state,
+                        openAntiKillDialogInitially = openAntiKillWizardOnSettings,
+                        onConsumeInitialAntiKillDialog = { openAntiKillWizardOnSettings = false },
+                        onSetOrchestratorMode = viewModel::setOrchestratorMode,
+                        onSetAutoRotate = viewModel::setAutoRotateOnTargetHit,
+                        onSetVolatilityPause = viewModel::setColdStreakVolatilityPause,
+                        onSetKeepScreenAwake = viewModel::setKeepScreenAwake,
+                        onSetOledDimEnabled = viewModel::setOledDimEnabled,
+                        onLaunchOledDimNow = { viewModel.setOledDimOverlayActive(true) },
+                        onStartForegroundService = viewModel::startEngineService,
+                        onRequestBatteryWhitelist = onRequestBatteryWhitelist,
+                        onOpenOemAutoStart = onOpenOemAutoStart,
+                        onSetThemeMode = viewModel::setThemeMode,
+                        onSetPin = viewModel::configurePin,
+                        onDisablePin = viewModel::disablePinSecurity,
+                        onSetBiometricEnabled = viewModel::setBiometricEnabled,
+                        onSetAutoLockTimeoutMs = viewModel::setAutoLockTimeoutMs,
+                        onSetHideInRecents = viewModel::setHideInRecents,
+                        onSetShowLiveProfitOnLockScreen = viewModel::setShowLiveProfitOnLockScreen,
+                        onLockNow = viewModel::lockNow,
+                        onSetGlobalStopLoss = viewModel::setGlobalDailyStopLoss,
+                        onSetBalanceDesyncGuard = viewModel::setBalanceDesyncGuard,
+                        onSetAutoResumeOnCleanRecovery = viewModel::setAutoResumeOnCleanRecovery,
+                        onSetNaturalBreakEnabled = viewModel::setNaturalBreakEnabled,
+                        onRunAutopilotCheck = viewModel::runAutopilotEvaluationNow,
+                        onCheckAppUpdate = viewModel::checkAppUpdateNow,
+                        onSaveCloudConfig = viewModel::saveCloudSettings,
+                        onSyncNow = viewModel::triggerManualCloudSync,
+                        onRestoreFromCloud = viewModel::triggerCloudRestore
+                    )
+                }
+            }
+        }
+
+        // Pure #000000 OLED Blackout Dim Shield overlay (sits over tabs, below Lock Screen)
+        if (state.oledDimActive && state.lockState != LockState.LOCKED) {
+            val daily = state.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }
+            OledShieldOverlay(
+                activeBotCount = state.runtimeStates.count { it.isRunning == 1 },
+                todayProfit = daily?.currentAmount ?: MoneyMath.ZERO,
+                todayTarget = daily?.targetAmount ?: MoneyMath.ngn(10000),
+                onExitDimMode = { viewModel.setOledDimOverlayActive(false) },
+                onEmergencyStop = viewModel::triggerEmergencyStop
+            )
+        }
+
+        // Non-blocking App Locked security overlay (BotEngineService stays active!)
+        if (state.lockState == LockState.LOCKED) {
+            AppLockScreen(
+                activeBotCount = state.runtimeStates.count { it.isRunning == 1 },
+                pinLength = state.preferences.pinLength,
+                biometricEnabled = state.preferences.biometricEnabled,
+                onVerifyPin = viewModel::verifyPin,
+                onGetRemainingLockoutMs = viewModel::getRemainingLockoutMs,
+                onTriggerBiometric = onTriggerBiometric
+            )
+        }
+    }
+}

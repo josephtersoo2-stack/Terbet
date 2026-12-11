@@ -1,0 +1,6 @@
+{
+  "name": "TerBet",
+  "description": "Security-hardened Android crash-game automation console, portfolio target tracker, and encrypted vault with offline-first execution and self-hosted PHP/MySQL control plane.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

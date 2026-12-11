@@ -1,0 +1,586 @@
+package com.terbet.core.database
+
+import android.content.Context
+import androidx.room.Database
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.TypeConverters
+import androidx.room.withTransaction
+import com.terbet.core.model.MoneyMath
+import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
+import java.math.BigDecimal
+import java.util.concurrent.TimeUnit
+
+@Database(
+    entities = [
+        StrategyEntity::class,
+        TargetEntity::class,
+        TargetSplitEntity::class,
+        BrowserTabEntity::class,
+        BotRuntimeStateEntity::class,
+        InFlightBetJournalEntity::class,
+        BetLedgerEntity::class,
+        SportsbookSiteEntity::class,
+        OtaSelectorCacheEntity::class
+    ],
+    version = 2,
+    exportSchema = false
+)
+@TypeConverters(TerBetTypeConverters::class)
+abstract class TerBetDatabase : RoomDatabase() {
+    abstract fun strategyDao(): StrategyDao
+    abstract fun targetDao(): TargetDao
+    abstract fun workspaceDao(): WorkspaceDao
+    abstract fun ledgerDao(): LedgerDao
+    abstract fun sportsbookDao(): SportsbookDao
+    abstract fun otaSelectorDao(): OtaSelectorDao
+
+    suspend fun recordSettledBetAtomically(
+        ledgerEntry: BetLedgerEntity,
+        updatedRuntime: BotRuntimeStateEntity,
+        pendingBetId: String?,
+        resolvedStatus: String,
+        targetSplitId: String?,
+        nowMs: Long
+    ) {
+        withTransaction {
+            ledgerDao().insertBet(ledgerEntry)
+            workspaceDao().upsertRuntimeState(updatedRuntime)
+            if (pendingBetId != null) {
+                workspaceDao().resolvePendingBet(pendingBetId, resolvedStatus, nowMs)
+            }
+            if (ledgerEntry.pnl.compareTo(BigDecimal.ZERO) != 0) {
+                targetDao().addProfitToSplitAndParent(targetSplitId, ledgerEntry.pnl, nowMs)
+            }
+        }
+    }
+
+    /**
+     * Atomically settles one or more panel wagers (including Dual-Panel Hedge) inside a single
+     * Room transaction: updates in_flight_bet_journal, inserts immutable bet_ledger rows,
+     * checkpoints bot_runtime_state, and updates real profit targets only when splitProfitDelta != null.
+     */
+    suspend fun settleRoundAtomically(
+        resolvedJournals: List<InFlightBetJournalEntity>,
+        ledgerEntries: List<BetLedgerEntity>,
+        updatedRuntime: BotRuntimeStateEntity,
+        targetSplitId: String?,
+        splitProfitDelta: BigDecimal?,
+        nowMs: Long
+    ) {
+        withTransaction {
+            if (resolvedJournals.isNotEmpty()) {
+                workspaceDao().upsertPendingBets(resolvedJournals)
+            }
+            if (ledgerEntries.isNotEmpty()) {
+                ledgerDao().insertAll(ledgerEntries)
+            }
+            workspaceDao().upsertRuntimeState(updatedRuntime)
+            if (splitProfitDelta != null && splitProfitDelta.compareTo(BigDecimal.ZERO) != 0) {
+                targetDao().addProfitToSplitAndParent(targetSplitId, splitProfitDelta, nowMs)
+            }
+        }
+    }
+
+    companion object {
+        const val DATABASE_NAME = "terbet_vault.db"
+
+        fun createEncrypted(
+            context: Context,
+            passphraseBytes: ByteArray
+        ): TerBetDatabase {
+            runCatching { System.loadLibrary("sqlcipher") }
+            val appContext = context.applicationContext
+            ensureVaultReadableOrReset(appContext, passphraseBytes)
+
+            val factory = SupportOpenHelperFactory(passphraseBytes.copyOf(), null, false)
+            return Room.databaseBuilder(
+                appContext,
+                TerBetDatabase::class.java,
+                DATABASE_NAME
+            )
+                .openHelperFactory(factory)
+                .fallbackToDestructiveMigration(dropAllTables = true)
+                .build()
+        }
+
+        /**
+         * Probes an existing terbet_vault.db file before Room opens it. If the file cannot be
+         * decrypted with the current Keystore passphrase (for example after a key mismatch or
+         * corrupted file), removes the unreadable database and WAL sidecars so Room can recreate
+         * a clean Keystore-encrypted vault and re-seed defaults.
+         */
+        private fun ensureVaultReadableOrReset(context: Context, passphraseBytes: ByteArray) {
+            val dbFile = context.getDatabasePath(DATABASE_NAME)
+            if (!dbFile.exists() || dbFile.length() == 0L) return
+
+            val readable = try {
+                val probe = net.zetetic.database.sqlcipher.SQLiteDatabase.openDatabase(
+                    dbFile.absolutePath,
+                    passphraseBytes.copyOf(),
+                    null,
+                    net.zetetic.database.sqlcipher.SQLiteDatabase.OPEN_READONLY,
+                    null
+                )
+                probe.use { sqlDb ->
+                    sqlDb.rawQuery("SELECT COUNT(*) FROM sqlite_schema;", null).use { cursor ->
+                        cursor.moveToFirst()
+                    }
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+
+            if (!readable) {
+                context.deleteDatabase(DATABASE_NAME)
+                listOf("", "-wal", "-shm", "-journal").forEach { suffix ->
+                    runCatching {
+                        java.io.File("${dbFile.absolutePath}$suffix").delete()
+                    }
+                }
+            }
+        }
+
+        fun createInMemoryForTest(context: Context): TerBetDatabase {
+            return Room.inMemoryDatabaseBuilder(
+                context.applicationContext,
+                TerBetDatabase::class.java
+            )
+                .allowMainThreadQueries()
+                .build()
+        }
+    }
+}
+
+object TerBetDatabaseSeeder {
+    suspend fun seedIfEmpty(db: TerBetDatabase) {
+        if (db.sportsbookDao().count() > 0) return
+
+        val now = System.currentTimeMillis()
+        val dayEnd = now + TimeUnit.HOURS.toMillis(12)
+        val weekEnd = now + TimeUnit.DAYS.toMillis(5)
+        val monthEnd = now + TimeUnit.DAYS.toMillis(20)
+
+        db.withTransaction {
+            // 1. Default Nigerian Sportsbooks
+            db.sportsbookDao().upsertAll(
+                listOf(
+                    SportsbookSiteEntity(
+                        providerId = "FOOTBALL_COM",
+                        displayName = "Football.com",
+                        baseUrl = "https://www.football.com/ng/games",
+                        logoKey = "F",
+                        isCustom = 0,
+                        sortOrder = 0,
+                        isEnabled = 1
+                    ),
+                    SportsbookSiteEntity(
+                        providerId = "SPORTYBET",
+                        displayName = "SportyBet",
+                        baseUrl = "https://www.sportybet.com/ng/games",
+                        logoKey = "S",
+                        isCustom = 0,
+                        sortOrder = 1,
+                        isEnabled = 1
+                    ),
+                    SportsbookSiteEntity(
+                        providerId = "BET9JA",
+                        displayName = "Bet9ja",
+                        baseUrl = "https://casino.bet9ja.com/",
+                        logoKey = "B",
+                        isCustom = 0,
+                        sortOrder = 2,
+                        isEnabled = 1
+                    )
+                )
+            )
+
+            // 2. Default 8 Strategy Presets (Starting with Triggered Martingale)
+            db.strategyDao().upsertAll(
+                listOf(
+                    StrategyEntity(
+                        id = "strat_triggered_martingale",
+                        name = "Triggered Martingale",
+                        type = "MARTINGALE",
+                        targetOdds = MoneyMath.ngn("1.50"),
+                        waitBelowOdds = MoneyMath.ngn("1.50"),
+                        consecutiveRounds = 3,
+                        lossCooldownRounds = 1,
+                        skipInstantCrash = 1,
+                        baseStake = MoneyMath.ngn(100),
+                        lossMultiplier = MoneyMath.ngn("2.20"),
+                        maxSteps = 6,
+                        panelAssignment = "PANEL_1",
+                        takeProfit = MoneyMath.ngn(4000),
+                        stopLoss = MoneyMath.ngn(3000),
+                        isTemplate = 1,
+                        syncedToCloud = 1,
+                        updatedAt = now
+                    ),
+                    StrategyEntity(
+                        id = "strat_recovery_ladder",
+                        name = "Recovery Ladder",
+                        type = "RECOVERY_LADDER",
+                        targetOdds = MoneyMath.ngn("1.65"),
+                        waitBelowOdds = MoneyMath.ngn("1.40"),
+                        consecutiveRounds = 2,
+                        lossCooldownRounds = 1,
+                        skipInstantCrash = 1,
+                        baseStake = MoneyMath.ngn(150),
+                        lossMultiplier = MoneyMath.ngn("1.85"),
+                        maxSteps = 5,
+                        panelAssignment = "PANEL_1",
+                        takeProfit = MoneyMath.ngn(3500),
+                        stopLoss = MoneyMath.ngn(2500),
+                        customLadderJson = """[{"step":1,"stake":150.0,"targetOdds":1.65},{"step":2,"stake":300.0,"targetOdds":1.75},{"step":3,"stake":600.0,"targetOdds":1.90},{"step":4,"stake":1200.0,"targetOdds":2.00},{"step":5,"stake":2400.0,"targetOdds":2.10}]""",
+                        isTemplate = 1,
+                        syncedToCloud = 1,
+                        updatedAt = now - 1000
+                    ),
+                    StrategyEntity(
+                        id = "strat_paroli",
+                        name = "Paroli",
+                        type = "PAROLI",
+                        targetOdds = MoneyMath.ngn("2.00"),
+                        waitBelowOdds = MoneyMath.ngn("1.50"),
+                        consecutiveRounds = 2,
+                        lossCooldownRounds = 0,
+                        skipInstantCrash = 1,
+                        baseStake = MoneyMath.ngn(200),
+                        lossMultiplier = MoneyMath.ngn("2.00"),
+                        maxSteps = 3,
+                        panelAssignment = "PANEL_1",
+                        takeProfit = MoneyMath.ngn(5000),
+                        stopLoss = MoneyMath.ngn(2000),
+                        extraConfigJson = """{"paroliWinMultiplier":2.0,"paroliTargetStreak":3}""",
+                        isTemplate = 1,
+                        syncedToCloud = 1,
+                        updatedAt = now - 2000
+                    ),
+                    StrategyEntity(
+                        id = "strat_dalembert",
+                        name = "D'Alembert",
+                        type = "D_ALEMBERT",
+                        targetOdds = MoneyMath.ngn("1.80"),
+                        waitBelowOdds = MoneyMath.ngn("1.60"),
+                        consecutiveRounds = 2,
+                        lossCooldownRounds = 1,
+                        skipInstantCrash = 1,
+                        baseStake = MoneyMath.ngn(100),
+                        lossMultiplier = MoneyMath.ngn("1.25"),
+                        maxSteps = 8,
+                        panelAssignment = "PANEL_1",
+                        takeProfit = MoneyMath.ngn(2500),
+                        stopLoss = MoneyMath.ngn(2000),
+                        extraConfigJson = """{"dAlembertLossUnit":50.0,"dAlembertWinUnit":50.0,"dAlembertMaxCeiling":2000.0}""",
+                        isTemplate = 1,
+                        syncedToCloud = 1,
+                        updatedAt = now - 3000
+                    ),
+                    StrategyEntity(
+                        id = "strat_fibonacci",
+                        name = "Fibonacci",
+                        type = "FIBONACCI",
+                        targetOdds = MoneyMath.ngn("1.75"),
+                        waitBelowOdds = MoneyMath.ngn("1.50"),
+                        consecutiveRounds = 3,
+                        lossCooldownRounds = 1,
+                        skipInstantCrash = 1,
+                        baseStake = MoneyMath.ngn(100),
+                        lossMultiplier = MoneyMath.ngn("1.62"),
+                        maxSteps = 7,
+                        panelAssignment = "PANEL_2",
+                        takeProfit = MoneyMath.ngn(3000),
+                        stopLoss = MoneyMath.ngn(2500),
+                        isTemplate = 1,
+                        syncedToCloud = 1,
+                        updatedAt = now - 4000
+                    ),
+                    StrategyEntity(
+                        id = "strat_dual_hedge",
+                        name = "Dual-Panel Hedge",
+                        type = "DUAL_HEDGE",
+                        targetOdds = MoneyMath.ngn("1.40"),
+                        waitBelowOdds = MoneyMath.ngn("1.35"),
+                        consecutiveRounds = 2,
+                        lossCooldownRounds = 1,
+                        skipInstantCrash = 1,
+                        baseStake = MoneyMath.ngn(200),
+                        lossMultiplier = MoneyMath.ngn("2.00"),
+                        maxSteps = 4,
+                        panelAssignment = "DUAL",
+                        takeProfit = MoneyMath.ngn(4500),
+                        stopLoss = MoneyMath.ngn(3000),
+                        extraConfigJson = """{"panel2Stake":100.0,"panel2TargetOdds":3.00}""",
+                        isTemplate = 1,
+                        syncedToCloud = 1,
+                        updatedAt = now - 5000
+                    ),
+                    StrategyEntity(
+                        id = "strat_flat_sniping",
+                        name = "Flat Sniping",
+                        type = "FLAT",
+                        targetOdds = MoneyMath.ngn("2.20"),
+                        waitBelowOdds = MoneyMath.ngn("1.30"),
+                        consecutiveRounds = 4,
+                        lossCooldownRounds = 0,
+                        skipInstantCrash = 1,
+                        baseStake = MoneyMath.ngn(250),
+                        lossMultiplier = MoneyMath.ngn("1.00"),
+                        maxSteps = 1,
+                        panelAssignment = "PANEL_1",
+                        takeProfit = MoneyMath.ngn(3000),
+                        stopLoss = MoneyMath.ngn(1500),
+                        isTemplate = 1,
+                        syncedToCloud = 1,
+                        updatedAt = now - 6000
+                    ),
+                    StrategyEntity(
+                        id = "strat_volatility_pause",
+                        name = "Volatility Pause",
+                        type = "VOLATILITY_PAUSE",
+                        targetOdds = MoneyMath.ngn("1.55"),
+                        waitBelowOdds = MoneyMath.ngn("1.50"),
+                        consecutiveRounds = 3,
+                        lossCooldownRounds = 2,
+                        skipInstantCrash = 1,
+                        baseStake = MoneyMath.ngn(100),
+                        lossMultiplier = MoneyMath.ngn("2.10"),
+                        maxSteps = 5,
+                        panelAssignment = "PANEL_1",
+                        takeProfit = MoneyMath.ngn(3500),
+                        stopLoss = MoneyMath.ngn(2000),
+                        extraConfigJson = """{"volatilityLookbackRounds":20,"volatilityMinHitRatePercent":45,"enableVolatilityFilter":true}""",
+                        isTemplate = 1,
+                        syncedToCloud = 1,
+                        updatedAt = now - 7000
+                    )
+                )
+            )
+
+            // 3. Initial Targets (Daily, Weekly, Monthly) + Multi-Game Splits — 100% real-time zero baseline
+            val cal = java.util.Calendar.getInstance()
+            cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+            cal.set(java.util.Calendar.MINUTE, 0)
+            cal.set(java.util.Calendar.SECOND, 0)
+            cal.set(java.util.Calendar.MILLISECOND, 0)
+            val startOfToday = cal.timeInMillis
+            val endOfToday = startOfToday + TimeUnit.DAYS.toMillis(1) - 1L
+
+            val startOfWeek = (cal.clone() as java.util.Calendar).apply {
+                set(java.util.Calendar.DAY_OF_WEEK, firstDayOfWeek)
+            }.timeInMillis
+            val endOfWeek = startOfWeek + TimeUnit.DAYS.toMillis(7) - 1L
+
+            val startOfMonth = (cal.clone() as java.util.Calendar).apply {
+                set(java.util.Calendar.DAY_OF_MONTH, 1)
+            }.timeInMillis
+            val daysInMonth = cal.getActualMaximum(java.util.Calendar.DAY_OF_MONTH)
+            val endOfMonth = startOfMonth + TimeUnit.DAYS.toMillis(daysInMonth.toLong()) - 1L
+
+            db.targetDao().upsertTarget(
+                TargetEntity(
+                    id = "target_daily_current",
+                    timeframe = "DAILY",
+                    targetAmount = MoneyMath.ngn(10000),
+                    currentAmount = MoneyMath.ZERO,
+                    globalStopLoss = MoneyMath.ngn(5000),
+                    startTime = startOfToday,
+                    endTime = endOfToday,
+                    status = "ACTIVE",
+                    syncedToCloud = 0,
+                    updatedAt = now
+                )
+            )
+            db.targetDao().upsertTarget(
+                TargetEntity(
+                    id = "target_weekly_current",
+                    timeframe = "WEEKLY",
+                    targetAmount = MoneyMath.ngn(50000),
+                    currentAmount = MoneyMath.ZERO,
+                    globalStopLoss = MoneyMath.ngn(15000),
+                    startTime = startOfWeek,
+                    endTime = endOfWeek,
+                    status = "ACTIVE",
+                    syncedToCloud = 0,
+                    updatedAt = now
+                )
+            )
+            db.targetDao().upsertTarget(
+                TargetEntity(
+                    id = "target_monthly_current",
+                    timeframe = "MONTHLY",
+                    targetAmount = MoneyMath.ngn(200000),
+                    currentAmount = MoneyMath.ZERO,
+                    globalStopLoss = MoneyMath.ngn(40000),
+                    startTime = startOfMonth,
+                    endTime = endOfMonth,
+                    status = "ACTIVE",
+                    syncedToCloud = 0,
+                    updatedAt = now
+                )
+            )
+            db.targetDao().upsertSplits(
+                listOf(
+                    TargetSplitEntity(
+                        id = "split_super_hero",
+                        targetId = "target_daily_current",
+                        providerId = "FOOTBALL_COM",
+                        gameId = "SUPER_HERO",
+                        allocatedAmount = MoneyMath.ngn(4000),
+                        currentAmount = MoneyMath.ZERO,
+                        strategyId = "strat_triggered_martingale",
+                        status = "WAITING",
+                        autoLockOnHit = 1,
+                        updatedAt = now
+                    ),
+                    TargetSplitEntity(
+                        id = "split_aviator",
+                        targetId = "target_daily_current",
+                        providerId = "SPORTYBET",
+                        gameId = "AVIATOR",
+                        allocatedAmount = MoneyMath.ngn(3500),
+                        currentAmount = MoneyMath.ZERO,
+                        strategyId = "strat_recovery_ladder",
+                        status = "WAITING",
+                        autoLockOnHit = 1,
+                        updatedAt = now
+                    ),
+                    TargetSplitEntity(
+                        id = "split_spacexy",
+                        targetId = "target_daily_current",
+                        providerId = "BET9JA",
+                        gameId = "SPACEXY",
+                        allocatedAmount = MoneyMath.ngn(2500),
+                        currentAmount = MoneyMath.ZERO,
+                        strategyId = "strat_dual_hedge",
+                        status = "WAITING",
+                        autoLockOnHit = 1,
+                        updatedAt = now
+                    )
+                )
+            )
+
+            // 4. Persistent Multi-Tab Workspace + Clean Zero-Baseline Runtime States
+            // iframeUrl starts null and is populated live only when GeckoView detects a real crash game iframe.
+            db.workspaceDao().upsertTabs(
+                listOf(
+                    BrowserTabEntity(
+                        tabId = "tab_super_hero",
+                        providerId = "FOOTBALL_COM",
+                        gameId = "SUPER_HERO",
+                        title = "Super Hero",
+                        currentUrl = "https://www.football.com/ng/games",
+                        iframeUrl = null,
+                        sortOrder = 0,
+                        isActiveTab = 1,
+                        executionMode = "PAPER",
+                        updatedAt = now
+                    ),
+                    BrowserTabEntity(
+                        tabId = "tab_aviator",
+                        providerId = "SPORTYBET",
+                        gameId = "AVIATOR",
+                        title = "Aviator",
+                        currentUrl = "https://www.sportybet.com/ng/games",
+                        iframeUrl = null,
+                        sortOrder = 1,
+                        isActiveTab = 0,
+                        executionMode = "PAPER",
+                        updatedAt = now
+                    ),
+                    BrowserTabEntity(
+                        tabId = "tab_spacexy",
+                        providerId = "BET9JA",
+                        gameId = "SPACEXY",
+                        title = "SpaceXY",
+                        currentUrl = "https://casino.bet9ja.com/",
+                        iframeUrl = null,
+                        sortOrder = 2,
+                        isActiveTab = 0,
+                        executionMode = "PAPER",
+                        updatedAt = now
+                    )
+                )
+            )
+
+            db.workspaceDao().upsertRuntimeState(
+                BotRuntimeStateEntity(
+                    tabId = "tab_super_hero",
+                    providerId = "FOOTBALL_COM",
+                    gameId = "SUPER_HERO",
+                    strategyId = "strat_triggered_martingale",
+                    targetSplitId = "split_super_hero",
+                    currentStep = 1,
+                    currentStake = MoneyMath.ngn(100),
+                    triggerStreakCount = 0,
+                    cooldownRemaining = 0,
+                    recentMultipliersJson = "[]",
+                    sessionProfit = MoneyMath.ZERO,
+                    sessionMaxDrawdown = MoneyMath.ZERO,
+                    deepestStepReached = 0,
+                    isRunning = 0,
+                    needsResumeConfirmation = 0,
+                    lastKnownBalance = MoneyMath.ZERO,
+                    updatedAt = now
+                )
+            )
+            db.workspaceDao().upsertRuntimeState(
+                BotRuntimeStateEntity(
+                    tabId = "tab_aviator",
+                    providerId = "SPORTYBET",
+                    gameId = "AVIATOR",
+                    strategyId = "strat_recovery_ladder",
+                    targetSplitId = "split_aviator",
+                    currentStep = 1,
+                    currentStake = MoneyMath.ngn(150),
+                    triggerStreakCount = 0,
+                    cooldownRemaining = 0,
+                    recentMultipliersJson = "[]",
+                    sessionProfit = MoneyMath.ZERO,
+                    sessionMaxDrawdown = MoneyMath.ZERO,
+                    deepestStepReached = 0,
+                    isRunning = 0,
+                    needsResumeConfirmation = 0,
+                    lastKnownBalance = MoneyMath.ZERO,
+                    updatedAt = now
+                )
+            )
+            db.workspaceDao().upsertRuntimeState(
+                BotRuntimeStateEntity(
+                    tabId = "tab_spacexy",
+                    providerId = "BET9JA",
+                    gameId = "SPACEXY",
+                    strategyId = "strat_dual_hedge",
+                    targetSplitId = "split_spacexy",
+                    currentStep = 1,
+                    currentStake = MoneyMath.ngn(200),
+                    triggerStreakCount = 0,
+                    cooldownRemaining = 0,
+                    recentMultipliersJson = "[]",
+                    sessionProfit = MoneyMath.ZERO,
+                    sessionMaxDrawdown = MoneyMath.ZERO,
+                    deepestStepReached = 0,
+                    isRunning = 0,
+                    needsResumeConfirmation = 0,
+                    lastKnownBalance = MoneyMath.ZERO,
+                    updatedAt = now
+                )
+            )
+
+            // 5. Initial OTA Selector Cache (Baseline v2.4)
+            val baselinePayload = """{"version":"v2.4","providers":{"FOOTBALL_COM":{"balance":[".wallet-balance",".m-balance"],"multiplier":[".crash-multiplier",".payout-value"],"panel1Stake":["#panel1-stake","input.stake"]},"SPORTYBET":{"balance":[".m-balance",".wallet-balance"],"multiplier":[".payout-value",".crash-multiplier"],"panel1Stake":["input.stake","#panel1-stake"]},"BET9JA":{"balance":[".user-bal",".wallet-balance"],"multiplier":[".multiplier-readout",".crash-multiplier"],"panel1Stake":[".bet-input input","#panel1-stake"]}}}"""
+            val baselineHash = com.terbet.core.security.Sha256Util.hex(baselinePayload)
+            db.otaSelectorDao().activateSelectorCache(
+                OtaSelectorCacheEntity(
+                    configVersion = "v2.4",
+                    sha256Hash = baselineHash,
+                    payloadJson = baselinePayload,
+                    fetchedAt = now,
+                    isActive = 1
+                )
+            )
+        }
+    }
+}

@@ -1,0 +1,1077 @@
+package com.terbet.strategy.engine
+
+import android.util.Log
+import com.terbet.adapter.OtaSelectorRepository
+import com.terbet.core.browser.GeckoBridgeManager
+import com.terbet.core.browser.TabHeartbeatWatchdog
+import com.terbet.core.browser.TabManager
+import com.terbet.core.database.BetLedgerEntity
+import com.terbet.core.database.BotRuntimeStateEntity
+import com.terbet.core.database.InFlightBetJournalEntity
+import com.terbet.core.database.StrategyEntity
+import com.terbet.core.database.TerBetDatabase
+import com.terbet.core.datastore.AppPreferencesRepository
+import com.terbet.core.model.ExecutionMode
+import com.terbet.core.model.MoneyMath
+import com.terbet.core.model.TargetTimeframe
+import com.terbet.core.model.browser.GameCommand
+import com.terbet.core.model.browser.GameEvent
+import com.terbet.core.model.browser.HudLogEntry
+import com.terbet.core.model.browser.LiveTabTelemetry
+import com.terbet.core.network.CloudRepository
+import com.terbet.strategy.model.ExtraStrategyConfig
+import com.terbet.strategy.model.TabRuntimeSnapshot
+import com.terbet.strategy.recovery.BalanceDesyncGuard
+import com.terbet.strategy.recovery.CrashRecoveryReconciler
+import com.terbet.strategy.recovery.DesyncCheckResult
+import com.terbet.strategy.recovery.RecoveryOutcome
+import com.terbet.strategy.target.PortfolioEvaluation
+import com.terbet.strategy.target.TargetPortfolioManager
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.math.BigDecimal
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.random.Random
+
+sealed interface DomSelfTestGateResult {
+    data object Passed : DomSelfTestGateResult
+    data object NoGameFrameAttached : DomSelfTestGateResult
+    data class Failed(val missingKeys: List<String>) : DomSelfTestGateResult
+}
+
+/**
+ * Live Strategy Engine Coordinator for TerBet (Phases 3–5).
+ *
+ * Consumes real-time GeckoView telemetry from GeckoBridgeManager, enforces entry triggers,
+ * Pre-Arm DOM Self-Test for REAL mode, TabHeartbeatWatchdog 15s stall recovery, Natural Break Rule,
+ * 1.00x instant-crash skips, loss cooldowns, rolling volatility meta-filters, and the
+ * BalanceDesyncGuard, writes in_flight_bet_journal PENDING rows BEFORE dispatching real
+ * DOM PLACE_BET commands, supports zero-DOM-click PAPER dry-run mode (₦50,000 virtual
+ * bankroll), and settles rounds atomically in Room via settleRoundAtomically().
+ */
+class StrategyEngineManager(
+    private val database: TerBetDatabase,
+    private val preferencesRepository: AppPreferencesRepository,
+    private val bridgeManager: GeckoBridgeManager,
+    private val tabManager: TabManager,
+    private val otaSelectorRepository: OtaSelectorRepository,
+    private val heartbeatWatchdog: TabHeartbeatWatchdog,
+    val progressionCalculator: ProgressionCalculator,
+    private val triggerEvaluator: TriggerEvaluator,
+    private val desyncGuard: BalanceDesyncGuard,
+    private val targetPortfolioManager: TargetPortfolioManager,
+    private val crashRecoveryReconciler: CrashRecoveryReconciler,
+    private val cloudRepository: CloudRepository,
+    private val externalScope: CoroutineScope
+) {
+    private val tabMutexes = ConcurrentHashMap<String, Mutex>()
+    private val lastPhaseByTab = ConcurrentHashMap<String, String>()
+    private val lastCrashByTab = ConcurrentHashMap<String, BigDecimal>()
+    private val winStreakByTab = ConcurrentHashMap<String, Int>()
+    private val paperBalanceByTab = ConcurrentHashMap<String, BigDecimal>()
+    private val rollingHistoryByTab = ConcurrentHashMap<String, MutableList<BigDecimal>>()
+    private val dispatchedThisRound = ConcurrentHashMap<String, Boolean>()
+    private val reconciledTabs = ConcurrentHashMap<String, Boolean>()
+    private val pendingDomSelfTests = ConcurrentHashMap<String, CompletableDeferred<GameEvent.DomSelfTestResult>>()
+    private val watchdogPausedTabs = ConcurrentHashMap<String, Boolean>()
+    private val roundsPlayedByTab = ConcurrentHashMap<String, Int>()
+    private val naturalBreakUntilMs = ConcurrentHashMap<String, Long>()
+
+    private val _snapshots = MutableStateFlow<Map<String, TabRuntimeSnapshot>>(emptyMap())
+    val snapshots: StateFlow<Map<String, TabRuntimeSnapshot>> = _snapshots.asStateFlow()
+
+    private val _liveTelemetry = MutableStateFlow<Map<String, LiveTabTelemetry>>(emptyMap())
+    val liveTelemetry: StateFlow<Map<String, LiveTabTelemetry>> = _liveTelemetry.asStateFlow()
+
+    init {
+        externalScope.launch {
+            bridgeManager.incomingEvents.collect { event ->
+                val mutex = tabMutexes.computeIfAbsent(event.tabId) { Mutex() }
+                mutex.withLock {
+                    runCatching { handleGameEvent(event) }
+                        .onFailure { err ->
+                            Log.e(TAG, "Error processing bridge event for tab=${event.tabId}", err)
+                        }
+                }
+            }
+        }
+
+        // Start Phase 5 Tab Heartbeat Watchdog (>15s armed stall -> pause + wait network + reload + reconcile)
+        heartbeatWatchdog.start(
+            scope = externalScope,
+            onTabStalled = { tabId, stalledForMs ->
+                val now = System.currentTimeMillis()
+                watchdogPausedTabs[tabId] = true
+                dispatchedThisRound.remove(tabId)
+                val sec = (stalledForMs / 1000L).coerceAtLeast(15L)
+                val msg = "WATCHDOG • Telemetry stalled for ${sec}s — pausing entries & checking network"
+                logEvent(tabId, now, msg, isError = true)
+                refreshSnapshotFromDb(tabId, statusOverride = msg)
+            },
+            onReloadTab = { tabId ->
+                val now = System.currentTimeMillis()
+                reconciledTabs.remove(tabId)
+                dispatchedThisRound.remove(tabId)
+                val msg = "WATCHDOG • Reloading session & re-running Crash Recovery Reconciler"
+                logEvent(tabId, now, msg, isError = false)
+                refreshSnapshotFromDb(tabId, statusOverride = msg)
+                tabManager.reload(tabId)
+            }
+        )
+    }
+
+    private suspend fun handleGameEvent(event: GameEvent) {
+        val now = System.currentTimeMillis()
+        when (event) {
+            is GameEvent.IframeDetected -> {
+                database.workspaceDao().updateTabIframe(event.tabId, event.iframeUrl, now)
+                val msg = "IFRAME OK • Attached to ${event.iframeUrl.take(64)}"
+                updateTelemetry(event.tabId) { prev ->
+                    prev.copy(
+                        iframeConnected = true,
+                        iframeUrl = event.iframeUrl,
+                        lastTelemetryAtMs = now,
+                        lastEventMessage = "Live crash game iframe attached",
+                        logs = appendLog(prev.logs, now, msg)
+                    )
+                }
+                pushActiveOtaSelectorsToTab(event.tabId)
+                refreshSnapshotFromDb(event.tabId, statusOverride = "Live game iframe attached")
+            }
+
+            is GameEvent.TelemetryUpdate -> {
+                onTelemetryUpdate(event, now)
+            }
+
+            is GameEvent.BetSubmitted -> {
+                val stakeDec = MoneyMath.ngn(event.stake)
+                val msg = "Panel ${event.panel} bet submitted (${MoneyMath.formatNaira(stakeDec)})"
+                logEvent(event.tabId, now, msg, isError = false)
+            }
+
+            is GameEvent.CashoutSubmitted -> {
+                val multLabel = event.multiplier?.let { MoneyMath.formatMultiplier(MoneyMath.ngn(it)) } ?: "live"
+                val msg = "Panel ${event.panel} cashed out @ $multLabel"
+                logEvent(event.tabId, now, msg, isError = false)
+            }
+
+            is GameEvent.AutoBetToggled -> {
+                val msg = "Panel ${event.panel} auto-bet ${if (event.enabled) "ON" else "OFF"}"
+                logEvent(event.tabId, now, msg, isError = false)
+            }
+
+            is GameEvent.OneTapModalConfirmed -> {
+                logEvent(event.tabId, now, "Auto-confirmed One-Tap bet dialog", isError = false)
+            }
+
+            is GameEvent.AutomationError -> {
+                val msg = "DOM Error [${event.code}]: ${event.message}"
+                logEvent(event.tabId, now, msg, isError = true)
+                val tab = database.workspaceDao().getTabById(event.tabId)
+                cloudRepository.reportException(
+                    errorType = "DOM_BREAK",
+                    providerId = tab?.providerId,
+                    gameId = tab?.gameId,
+                    details = "${event.code}: ${event.message}"
+                )
+            }
+
+            is GameEvent.DomSelfTestResult -> {
+                pendingDomSelfTests.remove(event.tabId)?.complete(event)
+                if (event.passed) {
+                    logEvent(event.tabId, now, "DOM Self-Test PASSED • All critical controls verified", isError = false)
+                } else {
+                    val missing = event.missingKeys.joinToString(", ")
+                    logEvent(event.tabId, now, "DOM Self-Test FAILED • Missing: $missing", isError = true)
+                }
+            }
+        }
+    }
+
+    private suspend fun onTelemetryUpdate(event: GameEvent.TelemetryUpdate, nowMs: Long) {
+        val tabId = event.tabId
+        heartbeatWatchdog.recordTelemetryHeartbeat(tabId)
+        watchdogPausedTabs.remove(tabId)
+        val liveMult = MoneyMath.ngn(event.multiplier)
+        val domBalance = event.balance?.let { MoneyMath.ngn(it) }
+        val domHistory = event.history.map { MoneyMath.ngn(it) }
+
+        val tab = database.workspaceDao().getTabById(tabId)
+        val runtime = database.workspaceDao().getRuntimeState(tabId)
+        val strategy = runtime?.let { database.strategyDao().getById(it.strategyId) }
+
+        val mode = tab?.executionMode?.let {
+            runCatching { ExecutionMode.valueOf(it) }.getOrDefault(ExecutionMode.PAPER)
+        } ?: ExecutionMode.PAPER
+
+        // Maintain rolling history window (up to 40 rounds for volatility meta-filter)
+        val historyBuffer = rollingHistoryByTab.computeIfAbsent(tabId) {
+            parseHistoryJson(runtime?.recentMultipliersJson).toMutableList()
+        }
+        if (domHistory.isNotEmpty() && historyBuffer.isEmpty()) {
+            historyBuffer.addAll(domHistory.take(MAX_ROLLING_HISTORY))
+        }
+
+        val activeBalance = when (mode) {
+            ExecutionMode.PAPER -> paperBalanceByTab.computeIfAbsent(tabId) { DEFAULT_PAPER_BALANCE }
+            ExecutionMode.REAL -> domBalance ?: runtime?.lastKnownBalance ?: MoneyMath.ZERO
+        }
+
+        updateTelemetry(tabId) { prev ->
+            val displayHistory = if (domHistory.isNotEmpty()) domHistory else historyBuffer.takeLast(10).reversed()
+            prev.copy(
+                iframeConnected = prev.iframeConnected || event.isIframe,
+                phase = event.phase,
+                liveMultiplier = liveMult,
+                liveBalance = activeBalance,
+                recentMultipliers = displayHistory,
+                lastTelemetryAtMs = nowMs
+            )
+        }
+
+        if (runtime == null || strategy == null) return
+
+        // Phase 4 Crash Recovery: Reconcile any interrupted PENDING journal rows once on first real DOM balance
+        if (domBalance != null && domBalance > MoneyMath.ZERO && reconciledTabs.putIfAbsent(tabId, true) == null) {
+            val recovery = crashRecoveryReconciler.reconcileTabOnLoad(tabId, domBalance, nowMs)
+            when (recovery) {
+                is RecoveryOutcome.NothingToRecover -> Unit
+                is RecoveryOutcome.AutoResumed -> {
+                    logEvent(tabId, nowMs, recovery.summary, isError = false)
+                    refreshSnapshotFromDb(tabId, statusOverride = recovery.summary)
+                    return
+                }
+                is RecoveryOutcome.RequiresUserConfirmation -> {
+                    logEvent(tabId, nowMs, recovery.summary, isError = true)
+                    refreshSnapshotFromDb(tabId, statusOverride = recovery.summary)
+                    return
+                }
+            }
+        }
+
+        val extra = progressionCalculator.parseExtra(strategy.extraConfigJson)
+
+        // Sync fresh DOM wallet balance & history strip into Room when in REAL mode or history changed
+        val persistedHistoryJson = buildHistoryJson(if (domHistory.isNotEmpty()) domHistory else historyBuffer.takeLast(20).reversed())
+        val syncedBalance = if (mode == ExecutionMode.REAL && domBalance != null) domBalance else runtime.lastKnownBalance
+        val latestRuntime = if (syncedBalance.compareTo(runtime.lastKnownBalance) != 0 || persistedHistoryJson != runtime.recentMultipliersJson) {
+            val updated = runtime.copy(
+                lastKnownBalance = syncedBalance,
+                recentMultipliersJson = persistedHistoryJson,
+                updatedAt = nowMs
+            )
+            database.workspaceDao().upsertRuntimeState(updated)
+            updated
+        } else {
+            runtime
+        }
+
+        val prevPhase = lastPhaseByTab.put(tabId, event.phase)
+
+        // 1. WAITING EDGE -> Evaluate pre-bet guards, triggers, and dispatch wager(s)
+        if (event.phase == "WAITING" && prevPhase != "WAITING") {
+            if (latestRuntime.isRunning == 1 && latestRuntime.needsResumeConfirmation == 0) {
+                evaluateAndExecuteWaitingEntry(
+                    tabId = tabId,
+                    runtime = latestRuntime,
+                    strategy = strategy,
+                    extra = extra,
+                    mode = mode,
+                    domBalance = domBalance,
+                    activeBalance = activeBalance,
+                    historyWindow = historyBuffer.toList(),
+                    nowMs = nowMs
+                )
+            } else {
+                publishSnapshot(
+                    tabId = tabId,
+                    runtime = latestRuntime,
+                    strategy = strategy,
+                    extra = extra,
+                    mode = mode,
+                    phase = event.phase,
+                    liveMult = liveMult,
+                    activeBalance = activeBalance,
+                    statusLog = if (latestRuntime.needsResumeConfirmation == 1) {
+                        "Paused — Confirm resume after desync/interruption"
+                    } else {
+                        "Standby — Tap Arm to start automation"
+                    },
+                    nowMs = nowMs
+                )
+            }
+            return
+        }
+
+        // 2. RUNNING -> Stream live multiplier tick to HUD
+        if (event.phase == "RUNNING") {
+            publishSnapshot(
+                tabId = tabId,
+                runtime = latestRuntime,
+                strategy = strategy,
+                extra = extra,
+                mode = mode,
+                phase = event.phase,
+                liveMult = liveMult,
+                activeBalance = activeBalance,
+                statusLog = _snapshots.value[tabId]?.statusLog ?: "Round flying @ ${MoneyMath.formatMultiplier(liveMult)}",
+                nowMs = nowMs
+            )
+            return
+        }
+
+        // 3. CRASHED EDGE -> Settle any pending journal bets atomically, or update trigger streak & cooldown
+        if (event.phase == "CRASHED" && prevPhase != "CRASHED") {
+            dispatchedThisRound.remove(tabId)
+            lastCrashByTab[tabId] = liveMult
+            historyBuffer.add(liveMult)
+            while (historyBuffer.size > MAX_ROLLING_HISTORY) {
+                historyBuffer.removeAt(0)
+            }
+
+            settleCrashedRound(
+                tabId = tabId,
+                runtime = latestRuntime,
+                strategy = strategy,
+                extra = extra,
+                mode = mode,
+                crashOdds = liveMult,
+                domBalance = domBalance,
+                historyBuffer = historyBuffer.toList(),
+                nowMs = nowMs
+            )
+        }
+    }
+
+    private suspend fun evaluateAndExecuteWaitingEntry(
+        tabId: String,
+        runtime: BotRuntimeStateEntity,
+        strategy: StrategyEntity,
+        extra: ExtraStrategyConfig,
+        mode: ExecutionMode,
+        domBalance: BigDecimal?,
+        activeBalance: BigDecimal,
+        historyWindow: List<BigDecimal>,
+        nowMs: Long
+    ) {
+        if (dispatchedThisRound.putIfAbsent(tabId, true) != null) return
+
+        // Guard 0a: Watchdog Stall Pause
+        if (watchdogPausedTabs[tabId] == true) {
+            dispatchedThisRound.remove(tabId)
+            return
+        }
+
+        val prefs = preferencesRepository.getSnapshot()
+
+        // Guard 0b: Natural Break Rule (anti-detection 2-4 minute pause after every N rounds)
+        val breakUntil = naturalBreakUntilMs[tabId]
+        if (prefs.naturalBreakEnabled && breakUntil != null) {
+            if (nowMs < breakUntil) {
+                dispatchedThisRound.remove(tabId)
+                val remainingSec = ((breakUntil - nowMs) / 1000L).coerceAtLeast(1L)
+                val msg = "Natural Break active (${remainingSec}s remaining) — anti-detection pause"
+                publishSnapshot(tabId, runtime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
+                return
+            } else {
+                naturalBreakUntilMs.remove(tabId)
+                logEvent(tabId, nowMs, "Natural Break completed — resuming entries", isError = false)
+            }
+        }
+
+        // Guard 1: Balance Desync Guard (REAL mode only)
+        val desyncResult = desyncGuard.verify(
+            executionMode = mode,
+            guardEnabled = prefs.balanceDesyncGuard,
+            expectedBalance = runtime.lastKnownBalance,
+            actualDomBalance = domBalance
+        )
+        if (desyncResult is DesyncCheckResult.DesyncDetected) {
+            dispatchedThisRound.remove(tabId)
+            val pausedRuntime = runtime.copy(
+                isRunning = 0,
+                needsResumeConfirmation = 1,
+                lastKnownBalance = desyncResult.actualBalance,
+                updatedAt = nowMs
+            )
+            database.workspaceDao().upsertRuntimeState(pausedRuntime)
+            val msg = "DESYNC GUARD • Expected ${MoneyMath.formatNaira(desyncResult.expectedBalance)}, saw ${MoneyMath.formatNaira(desyncResult.actualBalance)} (Δ ${MoneyMath.formatNaira(desyncResult.discrepancy)}). Bot paused."
+            logEvent(tabId, nowMs, msg, isError = true)
+            publishSnapshot(
+                tabId = tabId,
+                runtime = pausedRuntime,
+                strategy = strategy,
+                extra = extra,
+                mode = mode,
+                phase = "WAITING",
+                liveMult = MoneyMath.ONE,
+                activeBalance = desyncResult.actualBalance,
+                statusLog = msg,
+                nowMs = nowMs
+            )
+            return
+        }
+
+        // Guard 2: 1.00x Instant-Crash Skip
+        if (triggerEvaluator.shouldSkipInstantCrash(strategy, lastCrashByTab[tabId])) {
+            dispatchedThisRound.remove(tabId)
+            val msg = "Skipped entry after 1.00x instant crash"
+            logEvent(tabId, nowMs, msg, isError = false)
+            publishSnapshot(tabId, runtime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
+            return
+        }
+
+        // Guard 3: Loss Cooldown
+        if (runtime.cooldownRemaining > 0) {
+            dispatchedThisRound.remove(tabId)
+            val msg = "Loss cooldown active (${runtime.cooldownRemaining} round(s) remaining)"
+            logEvent(tabId, nowMs, msg, isError = false)
+            publishSnapshot(tabId, runtime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
+            return
+        }
+
+        // Guard 4: Volatility Meta-Filter
+        if (!triggerEvaluator.passesVolatilityFilter(
+                recentMultipliers = historyWindow,
+                strategy = strategy,
+                extra = extra,
+                globalVolatilityPauseEnabled = prefs.coldStreakVolatilityPause
+            )
+        ) {
+            dispatchedThisRound.remove(tabId)
+            val msg = "Volatility Pause • Cold streak (< ${extra.volatilityMinHitRatePercent}% hit rate over ${extra.volatilityLookbackRounds} rounds)"
+            logEvent(tabId, nowMs, msg, isError = false)
+            publishSnapshot(tabId, runtime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
+            return
+        }
+
+        // Guard 5: Entry Trigger Condition (active recovery steps bypass initial streak wait)
+        val entryArmed = runtime.currentStep > 1 ||
+            strategy.consecutiveRounds == 0 ||
+            runtime.triggerStreakCount >= strategy.consecutiveRounds
+        if (!entryArmed) {
+            dispatchedThisRound.remove(tabId)
+            val dirSymbol = if (extra.triggerDirection.equals("ABOVE", true)) "≥" else "<"
+            val msg = "Observing trigger ${runtime.triggerStreakCount}/${strategy.consecutiveRounds} $dirSymbol ${MoneyMath.formatMultiplier(strategy.waitBelowOdds)}"
+            publishSnapshot(tabId, runtime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
+            return
+        }
+
+        // Build concrete panel wager(s)
+        val plannedBets = progressionCalculator.buildPlannedBets(
+            strategy = strategy,
+            currentStep = runtime.currentStep,
+            currentStake = runtime.currentStake
+        )
+        val totalStakeRequired = plannedBets.fold(MoneyMath.ZERO) { acc, b -> acc.add(b.stake) }
+
+        // Guard 6: Sufficient Balance Check
+        if (activeBalance > MoneyMath.ZERO && totalStakeRequired > activeBalance) {
+            dispatchedThisRound.remove(tabId)
+            val pausedRuntime = runtime.copy(isRunning = 0, updatedAt = nowMs)
+            database.workspaceDao().upsertRuntimeState(pausedRuntime)
+            val msg = "Insufficient balance (${MoneyMath.formatNaira(activeBalance)} < ${MoneyMath.formatNaira(totalStakeRequired)}) — Bot paused"
+            logEvent(tabId, nowMs, msg, isError = true)
+            publishSnapshot(tabId, pausedRuntime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
+            return
+        }
+
+        // CRITICAL: Write PENDING journal rows BEFORE dispatching real DOM click!
+        val journalRows = plannedBets.map { bet ->
+            InFlightBetJournalEntity(
+                betId = "bet_${UUID.randomUUID().toString().take(12)}",
+                tabId = tabId,
+                roundTimestamp = nowMs,
+                stake = bet.stake,
+                targetOdds = bet.targetOdds,
+                panel = bet.panel,
+                balanceBefore = activeBalance,
+                executionMode = mode.name,
+                status = "PENDING",
+                resolvedAt = null
+            )
+        }
+        database.workspaceDao().upsertPendingBets(journalRows)
+
+        if (mode == ExecutionMode.REAL) {
+            var anyDispatched = false
+            val cancelledIds = mutableListOf<String>()
+            journalRows.forEachIndexed { idx, journal ->
+                val bet = plannedBets[idx]
+                val sent = tabManager.executeAutomation(
+                    GameCommand(
+                        tabId = tabId,
+                        command = "PLACE_BET",
+                        panel = bet.panel,
+                        stake = bet.stake.toDouble(),
+                        autoCashout = bet.targetOdds.toDouble()
+                    )
+                )
+                if (sent) {
+                    anyDispatched = true
+                } else {
+                    cancelledIds.add(journal.betId)
+                }
+            }
+            if (cancelledIds.isNotEmpty()) {
+                cancelledIds.forEach { id ->
+                    database.workspaceDao().resolvePendingBet(id, "CANCELLED", nowMs)
+                }
+            }
+            if (!anyDispatched) {
+                dispatchedThisRound.remove(tabId)
+                val msg = "Bridge port offline — skipped REAL entry"
+                logEvent(tabId, nowMs, msg, isError = true)
+                publishSnapshot(tabId, runtime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
+                return
+            }
+            val desc = plannedBets.joinToString(" + ") {
+                "P${it.panel} ${MoneyMath.formatNaira(it.stake)}@${MoneyMath.formatMultiplier(it.targetOdds)}"
+            }
+            val msg = "REAL Entry (Step ${runtime.currentStep}) • $desc"
+            logEvent(tabId, nowMs, msg, isError = false)
+            publishSnapshot(tabId, runtime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
+        } else {
+            // PAPER Mode: ZERO DOM clicks — simulate cleanly against live GeckoView crash outcome
+            val desc = plannedBets.joinToString(" + ") {
+                "P${it.panel} ${MoneyMath.formatNaira(it.stake)}@${MoneyMath.formatMultiplier(it.targetOdds)}"
+            }
+            val msg = "PAPER Entry (Step ${runtime.currentStep}) • $desc [No DOM Click]"
+            logEvent(tabId, nowMs, msg, isError = false)
+            publishSnapshot(tabId, runtime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
+        }
+    }
+
+    private suspend fun settleCrashedRound(
+        tabId: String,
+        runtime: BotRuntimeStateEntity,
+        strategy: StrategyEntity,
+        extra: ExtraStrategyConfig,
+        mode: ExecutionMode,
+        crashOdds: BigDecimal,
+        domBalance: BigDecimal?,
+        historyBuffer: List<BigDecimal>,
+        nowMs: Long
+    ) {
+        val pendingBets = database.workspaceDao().getPendingBetsForTab(tabId)
+        val persistedHistoryJson = buildHistoryJson(historyBuffer.takeLast(20).reversed())
+
+        val isInstantCrash = crashOdds.compareTo(MoneyMath.INSTANT_CRASH_ODDS) <= 0
+        val observedStreak = if (strategy.skipInstantCrash == 1 && isInstantCrash) {
+            runtime.triggerStreakCount
+        } else {
+            triggerEvaluator.updateStreak(
+                currentStreak = runtime.triggerStreakCount,
+                lastCrash = crashOdds,
+                waitThreshold = strategy.waitBelowOdds,
+                direction = extra.triggerDirection
+            )
+        }
+
+        if (pendingBets.isEmpty()) {
+            val decrementedCooldown = (runtime.cooldownRemaining - 1).coerceAtLeast(0)
+            val activeBalance = when (mode) {
+                ExecutionMode.PAPER -> paperBalanceByTab.computeIfAbsent(tabId) { DEFAULT_PAPER_BALANCE }
+                ExecutionMode.REAL -> domBalance ?: runtime.lastKnownBalance
+            }
+            val updatedRuntime = runtime.copy(
+                triggerStreakCount = observedStreak,
+                cooldownRemaining = decrementedCooldown,
+                recentMultipliersJson = persistedHistoryJson,
+                lastKnownBalance = if (mode == ExecutionMode.REAL) activeBalance else runtime.lastKnownBalance,
+                updatedAt = nowMs
+            )
+            database.workspaceDao().upsertRuntimeState(updatedRuntime)
+            val dirSymbol = if (extra.triggerDirection.equals("ABOVE", true)) "≥" else "<"
+            val msg = "Crash @ ${MoneyMath.formatMultiplier(crashOdds)} • Trigger $observedStreak/${strategy.consecutiveRounds} ($dirSymbol${MoneyMath.formatMultiplier(strategy.waitBelowOdds)})"
+            logEvent(tabId, nowMs, msg, isError = false)
+            publishSnapshot(tabId, updatedRuntime, strategy, extra, mode, "CRASHED", crashOdds, activeBalance, msg, nowMs)
+            return
+        }
+
+        // Settle every pending panel bet (handles single-panel and Dual-Panel Hedge atomically)
+        var roundNetPnl = MoneyMath.ZERO
+        var anyPanelWon = false
+        val resolvedJournals = mutableListOf<InFlightBetJournalEntity>()
+        val ledgerEntries = mutableListOf<BetLedgerEntity>()
+
+        val baselineBalance = when (mode) {
+            ExecutionMode.PAPER -> paperBalanceByTab.computeIfAbsent(tabId) { DEFAULT_PAPER_BALANCE }
+            ExecutionMode.REAL -> pendingBets.first().balanceBefore.takeIf { it > MoneyMath.ZERO }
+                ?: domBalance
+                ?: runtime.lastKnownBalance
+        }
+        var runningBalance = baselineBalance
+
+        for (bet in pendingBets) {
+            val panelWon = crashOdds >= bet.targetOdds
+            if (panelWon) anyPanelWon = true
+            val pnl = if (panelWon) {
+                MoneyMath.computeWinPnl(bet.stake, bet.targetOdds)
+            } else {
+                MoneyMath.computeLossPnl(bet.stake)
+            }
+            roundNetPnl = roundNetPnl.add(pnl).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+            runningBalance = runningBalance.add(pnl).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+
+            resolvedJournals.add(
+                bet.copy(
+                    status = if (panelWon) "CONFIRMED_WIN" else "CONFIRMED_LOSS",
+                    resolvedAt = nowMs
+                )
+            )
+            ledgerEntries.add(
+                BetLedgerEntity(
+                    id = "led_${UUID.randomUUID().toString().take(12)}",
+                    tabId = tabId,
+                    providerId = runtime.providerId,
+                    gameId = runtime.gameId,
+                    strategyId = strategy.id,
+                    strategyName = strategy.name,
+                    targetSplitId = runtime.targetSplitId,
+                    executionMode = bet.executionMode,
+                    timestamp = nowMs,
+                    stake = bet.stake,
+                    targetOdds = bet.targetOdds,
+                    crashMultiplier = crashOdds,
+                    result = if (panelWon) "WIN" else "LOSS",
+                    pnl = pnl,
+                    balanceAfter = runningBalance,
+                    martingaleStep = runtime.currentStep,
+                    syncedToCloud = 0
+                )
+            )
+        }
+
+        val roundNetWon = roundNetPnl >= MoneyMath.ZERO && anyPanelWon
+        val prevWinStreak = winStreakByTab[tabId] ?: 0
+        val progression = progressionCalculator.advanceAfterOutcome(
+            strategy = strategy,
+            currentStep = runtime.currentStep,
+            currentStake = runtime.currentStake,
+            currentWinStreak = prevWinStreak,
+            roundWon = roundNetWon
+        )
+        winStreakByTab[tabId] = progression.nextWinStreak
+
+        if (mode == ExecutionMode.PAPER) {
+            paperBalanceByTab[tabId] = runningBalance
+        }
+
+        val newSessionProfit = runtime.sessionProfit.add(roundNetPnl).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+        val newDrawdown = minOf(runtime.sessionMaxDrawdown, newSessionProfit)
+        val hitTakeProfit = newSessionProfit >= strategy.takeProfit
+        val hitStopLoss = newSessionProfit <= strategy.stopLoss.negate()
+
+        val keepRunning = if (hitTakeProfit || hitStopLoss) 0 else runtime.isRunning
+        val finalBalanceForDb = if (mode == ExecutionMode.REAL) runningBalance else runtime.lastKnownBalance
+
+        val updatedRuntime = runtime.copy(
+            currentStep = progression.nextStep,
+            currentStake = progression.nextStake,
+            triggerStreakCount = if (progression.resetTriggerStreak) 0 else observedStreak,
+            cooldownRemaining = if (progression.applyCooldown) strategy.lossCooldownRounds else 0,
+            recentMultipliersJson = persistedHistoryJson,
+            sessionProfit = newSessionProfit,
+            sessionMaxDrawdown = newDrawdown,
+            deepestStepReached = maxOf(runtime.deepestStepReached, runtime.currentStep),
+            isRunning = keepRunning,
+            lastKnownBalance = finalBalanceForDb,
+            updatedAt = nowMs
+        )
+
+        // Atomic Room settlement: PAPER mode passes splitProfitDelta = null so real targets stay pristine!
+        database.settleRoundAtomically(
+            resolvedJournals = resolvedJournals,
+            ledgerEntries = ledgerEntries,
+            updatedRuntime = updatedRuntime,
+            targetSplitId = runtime.targetSplitId,
+            splitProfitDelta = if (mode == ExecutionMode.REAL) roundNetPnl else null,
+            nowMs = nowMs
+        )
+
+        // Phase 5 Natural Break Rule: track played rounds and schedule 2-4 min organic pause every N rounds
+        val prefsForBreak = preferencesRepository.getSnapshot()
+        val updatedRoundCount = (roundsPlayedByTab[tabId] ?: 0) + 1
+        roundsPlayedByTab[tabId] = updatedRoundCount
+        if (prefsForBreak.naturalBreakEnabled &&
+            prefsForBreak.naturalBreakEveryRounds > 0 &&
+            updatedRoundCount % prefsForBreak.naturalBreakEveryRounds == 0 &&
+            keepRunning == 1
+        ) {
+            val breakDurationMs = Random.nextLong(NATURAL_BREAK_MIN_MS, NATURAL_BREAK_MAX_MS + 1L)
+            naturalBreakUntilMs[tabId] = nowMs + breakDurationMs
+            val breakMins = String.format("%.1f", breakDurationMs / 60_000.0)
+            logEvent(tabId, nowMs, "Natural Break triggered after $updatedRoundCount rounds • Pausing ${breakMins}m", isError = false)
+        }
+
+        // Phase 4: Evaluate Global Daily Stop-Loss, Parent Target Completion, and Split Auto-Rotation (REAL mode only)
+        val portfolioEval = if (mode == ExecutionMode.REAL) {
+            targetPortfolioManager.evaluateAfterRealSettlement(
+                tabId = tabId,
+                splitId = runtime.targetSplitId,
+                nowMs = nowMs
+            )
+        } else {
+            PortfolioEvaluation.Continue
+        }
+
+        val finalRuntimeAfterPortfolio = when (portfolioEval) {
+            is PortfolioEvaluation.GlobalStopLossTripped -> {
+                onAllBotsPaused(_snapshots.value.keys.toList())
+                updatedRuntime.copy(isRunning = 0)
+            }
+            is PortfolioEvaluation.GlobalDailyTargetHit -> {
+                onAllBotsPaused(_snapshots.value.keys.toList())
+                updatedRuntime.copy(isRunning = 0)
+            }
+            is PortfolioEvaluation.SplitTargetHit -> {
+                if (portfolioEval.rotatedToTabId != null) {
+                    pushActiveOtaSelectorsToTab(portfolioEval.rotatedToTabId)
+                    refreshSnapshotFromDb(
+                        portfolioEval.rotatedToTabId,
+                        statusOverride = "Auto-rotated from ${portfolioEval.splitGameId} • Armed"
+                    )
+                }
+                updatedRuntime.copy(isRunning = 0)
+            }
+            PortfolioEvaluation.Continue -> updatedRuntime
+        }
+
+        val summaryMsg = when (portfolioEval) {
+            is PortfolioEvaluation.GlobalStopLossTripped ->
+                "GLOBAL DAILY STOP-LOSS HIT (${MoneyMath.formatNaira(portfolioEval.drawdownAmount)}) • All bots halted safely"
+            is PortfolioEvaluation.GlobalDailyTargetHit ->
+                "DAILY TARGET COMPLETED (${MoneyMath.formatNaira(portfolioEval.currentAmount, true)}) • All bots locked"
+            is PortfolioEvaluation.SplitTargetHit -> if (portfolioEval.rotatedToGameId != null) {
+                "SPLIT TARGET HIT (${portfolioEval.splitGameId}) • Auto-locked & rotated → ${portfolioEval.rotatedToGameId}"
+            } else {
+                "SPLIT TARGET HIT (${portfolioEval.splitGameId}) • Auto-locked safely"
+            }
+            PortfolioEvaluation.Continue -> when {
+                hitTakeProfit -> "TAKE PROFIT HIT (${MoneyMath.formatNaira(newSessionProfit, true)}) • Session completed"
+                hitStopLoss -> "STOP LOSS HIT (${MoneyMath.formatNaira(newSessionProfit, true)}) • Bot halted"
+                roundNetWon -> "${mode.label} WIN @ ${MoneyMath.formatMultiplier(crashOdds)} (${MoneyMath.formatNaira(roundNetPnl, true)}) • Next Step ${progression.nextStep} (${MoneyMath.formatNaira(progression.nextStake)})"
+                else -> "${mode.label} LOSS @ ${MoneyMath.formatMultiplier(crashOdds)} (${MoneyMath.formatNaira(roundNetPnl)}) • Next Step ${progression.nextStep}/${strategy.maxSteps} (${MoneyMath.formatNaira(progression.nextStake)})"
+            }
+        }
+
+        val isErrLog = portfolioEval is PortfolioEvaluation.GlobalStopLossTripped ||
+            (!roundNetWon && portfolioEval is PortfolioEvaluation.Continue) ||
+            hitStopLoss
+
+        logEvent(tabId, nowMs, summaryMsg, isError = isErrLog)
+        publishSnapshot(
+            tabId = tabId,
+            runtime = finalRuntimeAfterPortfolio,
+            strategy = strategy,
+            extra = extra,
+            mode = mode,
+            phase = "CRASHED",
+            liveMult = crashOdds,
+            activeBalance = runningBalance,
+            statusLog = summaryMsg,
+            nowMs = nowMs
+        )
+    }
+
+    // --- Public Lifecycle & Control Hooks (called by TerBetViewModel) ---
+
+    suspend fun pushActiveOtaSelectorsToTab(tabId: String) {
+        val tab = database.workspaceDao().getTabById(tabId)
+        val providerKey = tab?.providerId ?: "FOOTBALL_COM"
+        val gameKey = tab?.gameId ?: "SUPER_HERO"
+        val selectorsJson = otaSelectorRepository.getSelectorsJsonForGame(providerKey, gameKey) ?: return
+        tabManager.pushOtaSelectors(tabId, selectorsJson)
+    }
+
+    /**
+     * Phase 5 Pre-Arm DOM Self-Test Gate:
+     * Runs `RUN_DOM_SELF_TEST` inside GeckoView before REAL mode arming is permitted.
+     * If critical DOM controls are missing, refuses to arm and asynchronously sends a `DOM_BREAK` alert.
+     */
+    suspend fun verifyDomBeforeRealArm(tabId: String): DomSelfTestGateResult {
+        pushActiveOtaSelectorsToTab(tabId)
+        val deferred = CompletableDeferred<GameEvent.DomSelfTestResult>()
+        pendingDomSelfTests[tabId] = deferred
+
+        val sent = tabManager.runDomSelfTest(tabId)
+        if (!sent) {
+            pendingDomSelfTests.remove(tabId)
+            return DomSelfTestGateResult.NoGameFrameAttached
+        }
+
+        val result = withTimeoutOrNull(DOM_SELF_TEST_TIMEOUT_MS) { deferred.await() }
+        pendingDomSelfTests.remove(tabId)
+
+        if (result == null) {
+            // Frame may still be navigating to the crash game iframe; let caller decide
+            return if (_liveTelemetry.value[tabId]?.iframeConnected == true) {
+                reportDomBreak(tabId, listOf("timeout_no_response"))
+                DomSelfTestGateResult.Failed(listOf("timeout_no_response"))
+            } else {
+                DomSelfTestGateResult.NoGameFrameAttached
+            }
+        }
+
+        return if (result.passed) {
+            DomSelfTestGateResult.Passed
+        } else {
+            reportDomBreak(tabId, result.missingKeys)
+            DomSelfTestGateResult.Failed(result.missingKeys)
+        }
+    }
+
+    private suspend fun reportDomBreak(tabId: String, missingKeys: List<String>) {
+        val tab = database.workspaceDao().getTabById(tabId)
+        externalScope.launch {
+            runCatching {
+                cloudRepository.reportException(
+                    errorType = "DOM_BREAK",
+                    providerId = tab?.providerId,
+                    gameId = tab?.gameId,
+                    details = "Pre-Arm DOM Self-Test failed. Missing selectors: ${missingKeys.joinToString(", ")}"
+                )
+            }
+        }
+    }
+
+    fun onBotArmed(tabId: String, message: String) {
+        val now = System.currentTimeMillis()
+        dispatchedThisRound.remove(tabId)
+        watchdogPausedTabs.remove(tabId)
+        heartbeatWatchdog.registerArmedTab(tabId)
+        logEvent(tabId, now, message, isError = false)
+        externalScope.launch {
+            refreshSnapshotFromDb(tabId, statusOverride = message)
+        }
+    }
+
+    fun onBotPaused(tabId: String, message: String) {
+        val now = System.currentTimeMillis()
+        dispatchedThisRound.remove(tabId)
+        watchdogPausedTabs.remove(tabId)
+        heartbeatWatchdog.unregisterTab(tabId)
+        logEvent(tabId, now, message, isError = false)
+        externalScope.launch {
+            database.workspaceDao().cancelPendingBetsForTab(tabId, now)
+            refreshSnapshotFromDb(tabId, statusOverride = message)
+        }
+    }
+
+    fun onAllBotsPaused(tabIds: List<String>) {
+        val now = System.currentTimeMillis()
+        dispatchedThisRound.clear()
+        watchdogPausedTabs.clear()
+        heartbeatWatchdog.clearAll()
+        tabIds.forEach { tabId ->
+            logEvent(tabId, now, "Paused • All active sessions held safely", isError = false)
+            _snapshots.update { current ->
+                val prev = current[tabId] ?: return@update current
+                current + (tabId to prev.copy(isRunning = false, statusLog = "Paused", updatedAtMs = now))
+            }
+        }
+    }
+
+    fun onEmergencyStop(tabIds: List<String>, message: String) {
+        val now = System.currentTimeMillis()
+        dispatchedThisRound.clear()
+        watchdogPausedTabs.clear()
+        heartbeatWatchdog.clearAll()
+        tabIds.forEach { tabId ->
+            logEvent(tabId, now, message, isError = true)
+            _snapshots.update { current ->
+                val prev = current[tabId] ?: return@update current
+                current + (tabId to prev.copy(isRunning = false, statusLog = message, updatedAtMs = now))
+            }
+        }
+    }
+
+    fun onExecutionModeChanged(tabId: String, mode: ExecutionMode, message: String) {
+        val now = System.currentTimeMillis()
+        if (mode == ExecutionMode.PAPER) {
+            paperBalanceByTab.putIfAbsent(tabId, DEFAULT_PAPER_BALANCE)
+        }
+        logEvent(tabId, now, message, isError = false)
+        externalScope.launch {
+            refreshSnapshotFromDb(tabId, statusOverride = message)
+        }
+    }
+
+    fun onStrategyAssigned(tabId: String, message: String) {
+        val now = System.currentTimeMillis()
+        winStreakByTab.remove(tabId)
+        dispatchedThisRound.remove(tabId)
+        logEvent(tabId, now, message, isError = false)
+        externalScope.launch {
+            refreshSnapshotFromDb(tabId, statusOverride = message)
+        }
+    }
+
+    fun onNavigationStarted(tabId: String, url: String) {
+        val now = System.currentTimeMillis()
+        dispatchedThisRound.remove(tabId)
+        reconciledTabs.remove(tabId)
+        updateTelemetry(tabId) { prev ->
+            prev.copy(
+                iframeConnected = false,
+                iframeUrl = null,
+                lastEventMessage = "Navigating to $url",
+                logs = appendLog(prev.logs, now, "Navigating to $url")
+            )
+        }
+    }
+
+    fun onTabClosed(tabId: String) {
+        dispatchedThisRound.remove(tabId)
+        reconciledTabs.remove(tabId)
+        watchdogPausedTabs.remove(tabId)
+        heartbeatWatchdog.unregisterTab(tabId)
+        pendingDomSelfTests.remove(tabId)?.cancel()
+        roundsPlayedByTab.remove(tabId)
+        naturalBreakUntilMs.remove(tabId)
+        lastPhaseByTab.remove(tabId)
+        lastCrashByTab.remove(tabId)
+        winStreakByTab.remove(tabId)
+        paperBalanceByTab.remove(tabId)
+        rollingHistoryByTab.remove(tabId)
+        tabMutexes.remove(tabId)
+        _snapshots.update { it - tabId }
+        _liveTelemetry.update { it - tabId }
+    }
+
+    fun resetPaperBalance(tabId: String) {
+        paperBalanceByTab[tabId] = DEFAULT_PAPER_BALANCE
+        val now = System.currentTimeMillis()
+        val msg = "Paper wallet reset to ${MoneyMath.formatNaira(DEFAULT_PAPER_BALANCE)}"
+        logEvent(tabId, now, msg, isError = false)
+        externalScope.launch {
+            refreshSnapshotFromDb(tabId, statusOverride = msg)
+        }
+    }
+
+    private suspend fun refreshSnapshotFromDb(tabId: String, statusOverride: String? = null) {
+        val tab = database.workspaceDao().getTabById(tabId) ?: return
+        val runtime = database.workspaceDao().getRuntimeState(tabId) ?: return
+        val strategy = database.strategyDao().getById(runtime.strategyId) ?: return
+        val extra = progressionCalculator.parseExtra(strategy.extraConfigJson)
+        val mode = runCatching { ExecutionMode.valueOf(tab.executionMode) }.getOrDefault(ExecutionMode.PAPER)
+        val activeBalance = when (mode) {
+            ExecutionMode.PAPER -> paperBalanceByTab.computeIfAbsent(tabId) { DEFAULT_PAPER_BALANCE }
+            ExecutionMode.REAL -> _liveTelemetry.value[tabId]?.liveBalance ?: runtime.lastKnownBalance
+        }
+        val prev = _snapshots.value[tabId]
+        publishSnapshot(
+            tabId = tabId,
+            runtime = runtime,
+            strategy = strategy,
+            extra = extra,
+            mode = mode,
+            phase = prev?.phase ?: "IDLE",
+            liveMult = prev?.currentMultiplier ?: MoneyMath.ONE,
+            activeBalance = activeBalance,
+            statusLog = statusOverride ?: prev?.statusLog ?: "Ready",
+            nowMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun publishSnapshot(
+        tabId: String,
+        runtime: BotRuntimeStateEntity,
+        strategy: StrategyEntity,
+        extra: ExtraStrategyConfig,
+        mode: ExecutionMode,
+        phase: String,
+        liveMult: BigDecimal,
+        activeBalance: BigDecimal,
+        statusLog: String,
+        nowMs: Long
+    ) {
+        val effectiveMaxSteps = if (strategy.type.equals("RECOVERY_LADDER", true)) {
+            val ladder = progressionCalculator.parseLadder(strategy.customLadderJson)
+            if (ladder.isNotEmpty()) ladder.size else strategy.maxSteps
+        } else {
+            strategy.maxSteps
+        }
+        _snapshots.update { current ->
+            current + (
+                tabId to TabRuntimeSnapshot(
+                    tabId = tabId,
+                    strategyName = strategy.name,
+                    strategyType = strategy.type,
+                    executionMode = mode,
+                    phase = phase,
+                    currentMultiplier = liveMult,
+                    currentStep = runtime.currentStep,
+                    maxSteps = effectiveMaxSteps,
+                    nextStake = runtime.currentStake,
+                    triggerStreak = runtime.triggerStreakCount,
+                    triggerRequired = strategy.consecutiveRounds,
+                    waitBelowOdds = strategy.waitBelowOdds,
+                    triggerDirection = extra.triggerDirection,
+                    cooldownRemaining = runtime.cooldownRemaining,
+                    sessionProfit = runtime.sessionProfit,
+                    activeBalance = activeBalance,
+                    isRunning = runtime.isRunning == 1,
+                    isPausedForDesync = runtime.needsResumeConfirmation == 1,
+                    statusLog = statusLog,
+                    updatedAtMs = nowMs
+                )
+            )
+        }
+    }
+
+    private fun logEvent(tabId: String, timestampMs: Long, message: String, isError: Boolean) {
+        updateTelemetry(tabId) { prev ->
+            prev.copy(
+                lastEventMessage = message,
+                logs = appendLog(prev.logs, timestampMs, message, isError)
+            )
+        }
+    }
+
+    private fun updateTelemetry(tabId: String, transform: (LiveTabTelemetry) -> LiveTabTelemetry) {
+        _liveTelemetry.update { current ->
+            val prev = current[tabId] ?: LiveTabTelemetry(tabId = tabId)
+            current + (tabId to transform(prev))
+        }
+    }
+
+    private fun appendLog(
+        existing: List<HudLogEntry>,
+        timestampMs: Long,
+        message: String,
+        isError: Boolean = false
+    ): List<HudLogEntry> {
+        return (listOf(HudLogEntry(timestampMs, message, isError)) + existing).take(25)
+    }
+
+    private fun parseHistoryJson(raw: String?): List<BigDecimal> {
+        if (raw.isNullOrBlank() || raw == "[]") return emptyList()
+        return raw.removePrefix("[").removeSuffix("]")
+            .split(",")
+            .mapNotNull { it.trim().toBigDecimalOrNull()?.setScale(MoneyMath.SCALE, MoneyMath.ROUNDING) }
+    }
+
+    private fun buildHistoryJson(history: List<BigDecimal>): String {
+        return history.take(20).joinToString(prefix = "[", postfix = "]") { it.toPlainString() }
+    }
+
+    companion object {
+        private const val TAG = "TerBetStrategyEngine"
+        private const val MAX_ROLLING_HISTORY = 40
+        private const val DOM_SELF_TEST_TIMEOUT_MS = 2_500L
+        private const val NATURAL_BREAK_MIN_MS = 120_000L
+        private const val NATURAL_BREAK_MAX_MS = 240_000L
+        val DEFAULT_PAPER_BALANCE: BigDecimal = MoneyMath.ngn(50000)
+    }
+}

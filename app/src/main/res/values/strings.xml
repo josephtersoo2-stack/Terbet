@@ -1,0 +1,38 @@
+<resources>
+    <string name="app_name">TerBet</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_browser">Browser</string>
+    <string name="nav_strategies">Strategies</string>
+    <string name="nav_targets">Targets</string>
+    <string name="nav_autopilot">Autopilot</string>
+
+    <string name="dashboard_title">Dashboard</string>
+    <string name="dashboard_todays_target">TODAY\'S TARGET</string>
+    <string name="dashboard_sportsbook_launcher">Sportsbook Launcher</string>
+    <string name="dashboard_live_sessions">LIVE SESSIONS</string>
+    <string name="dashboard_add_site">+ Add Site</string>
+
+    <string name="lock_title">App Locked</string>
+    <string name="lock_subtitle">Authenticate to access trading console</string>
+    <string name="lock_unlock_fingerprint">Unlock with Fingerprint</string>
+    <string name="lock_footer">Hardware Keystore • FLAG_SECURE Active</string>
+
+    <string name="strategy_studio_title">Strategy Studio</string>
+    <string name="targets_analytics_title">Targets &amp; Analytics</string>
+    <string name="autopilot_system_title">Autopilot &amp; System</string>
+
+    <string name="notif_channel_name">TerBet Engine</string>
+    <string name="notif_channel_desc">Persistent background session monitor and emergency stop controls</string>
+    <string name="notif_public_title">TerBet • Active Session</string>
+    <string name="notif_public_body">Unlock device to view live metrics</string>
+    <string name="notif_action_pause">Pause All</string>
+    <string name="notif_action_emergency">EMERGENCY STOP</string>
+    <string name="notif_recovery_title">TerBet • Session Interrupted</string>
+    <string name="notif_recovery_body">Tap to reconcile checkpoints and resume safely</string>
+
+    <string name="cd_terbet_logo">TerBet emblem</string>
+    <string name="cd_toggle_theme">Switch theme</string>
+    <string name="cd_open_settings">Open system settings</string>
+    <string name="cd_fingerprint">Unlock with fingerprint</string>
+    <string name="cd_backspace">Delete last digit</string>
+</resources>

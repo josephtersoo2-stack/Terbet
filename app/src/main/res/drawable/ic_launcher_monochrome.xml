@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:translateX="24"
+        android:translateY="24"
+        android:scaleX="0.56"
+        android:scaleY="0.56">
+        <!-- TerBet stylized T + rising trajectory arrow monochrome silhouette -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M14,28 L58,28 L52,38 L39,38 L29,80 L17,80 L27,38 L10,38 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M48,38 L74,38 C85,38 92,44 90,53 C89,58 85,62 79,63 C86,65 89,71 87,79 C84,88 75,92 63,92 L38,92 L48,38 Z M56,50 L54,59 L68,59 C73,59 76,57 77,54 C78,51 75,50 70,50 Z M52,70 L50,81 L65,81 C71,81 74,79 75,75 C76,72 73,70 67,70 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M42,42 C60,40 74,30 84,18 L77,15 L96,8 L91,27 L86,23 C75,37 60,46 42,46 Z" />
+    </group>
+</vector>

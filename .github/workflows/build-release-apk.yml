@@ -1,0 +1,65 @@
+name: Build TerBet Release APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-release-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - name: Prepare Release Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+            echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            # Generate a self-signed upload keystore so sideloadable release APKs build out of the box
+            AUTO_PASS="terbet_release_keystore_pass"
+            keytool -genkeypair -v \
+              -keystore my-upload-key.jks \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias upload \
+              -storepass "$AUTO_PASS" \
+              -keypass "$AUTO_PASS" \
+              -dname "CN=TerBet, OU=Mobile, O=TerBet, L=Lagos, ST=Lagos, C=NG"
+            echo "STORE_PASSWORD=$AUTO_PASS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$AUTO_PASS" >> "$GITHUB_ENV"
+          fi
+          echo "KEYSTORE_PATH=$PWD/my-upload-key.jks" >> "$GITHUB_ENV"
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Assemble Release APK
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Package APK & SHA-256 Checksum
+        run: |
+          mkdir -p release-artifact
+          cp app/build/outputs/apk/release/app-release.apk release-artifact/TerBet-v1.0.0-release.apk
+          sha256sum release-artifact/TerBet-v1.0.0-release.apk > release-artifact/TerBet-v1.0.0-release.apk.sha256
+          cat release-artifact/TerBet-v1.0.0-release.apk.sha256
+
+      - name: Upload Downloadable Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TerBet-v1.0.0-release-apk
+          path: release-artifact/
+          retention-days: 30

@@ -1,0 +1,933 @@
+package com.terbet.feature.browser
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.terbet.app.TerBetUiState
+import com.terbet.core.browser.TabManager
+import com.terbet.core.designsystem.PillTone
+import com.terbet.core.designsystem.StatusPill
+import com.terbet.core.designsystem.TerBetCard
+import com.terbet.core.designsystem.TerBetThemeTokens
+import com.terbet.core.model.ExecutionMode
+import com.terbet.core.model.MoneyMath
+import com.terbet.core.model.browser.LiveTabTelemetry
+import com.terbet.core.model.browser.TabNavigationSnapshot
+import org.mozilla.geckoview.GeckoView
+import java.math.BigDecimal
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@Composable
+fun BrowserScreen(
+    state: TerBetUiState,
+    tabManager: TabManager,
+    onSelectTab: (String) -> Unit,
+    onCloseTab: (String) -> Unit,
+    onAddGameTab: (String) -> Unit,
+    onNavigateUrl: (String) -> Unit,
+    onGoBack: () -> Unit,
+    onGoForward: () -> Unit,
+    onReload: () -> Unit,
+    onSetExecutionMode: (String, ExecutionMode) -> Unit,
+    onAssignStrategy: (String) -> Unit,
+    onToggleBot: () -> Unit,
+    onResumeDesync: (String) -> Unit,
+    onResetPaperWallet: () -> Unit,
+    onActivateOledDim: () -> Unit,
+    onEmergencyStop: () -> Unit
+) {
+    val ext = TerBetThemeTokens.colors
+    val focusManager = LocalFocusManager.current
+    val activeTab = state.tabs.firstOrNull { it.isActiveTab == 1 } ?: state.tabs.firstOrNull()
+    val activeProviderId = activeTab?.providerId
+        ?: state.sportsbooks.firstOrNull()?.providerId
+        ?: "FOOTBALL_COM"
+    val activeSite = state.sportsbooks.firstOrNull { it.providerId == activeProviderId }
+    val providerTabs = remember(state.tabs, activeProviderId) {
+        state.tabs.filter { it.providerId == activeProviderId }
+    }
+    val activeRuntime = activeTab?.let { tab ->
+        state.runtimeStates.firstOrNull { it.tabId == tab.tabId }
+    }
+    val activeStrategy = activeRuntime?.let { rt ->
+        state.strategies.firstOrNull { it.id == rt.strategyId }
+    } ?: state.strategies.firstOrNull()
+
+    val telemetry: LiveTabTelemetry = activeTab?.let { state.tabTelemetry[it.tabId] }
+        ?: LiveTabTelemetry(tabId = activeTab?.tabId ?: "")
+    val engineSnapshot = activeTab?.let { state.engineSnapshots[it.tabId] }
+    val navSnapshot: TabNavigationSnapshot = activeTab?.let { state.tabNavigation[it.tabId] }
+        ?: TabNavigationSnapshot(tabId = activeTab?.tabId ?: "", currentUrl = activeTab?.currentUrl.orEmpty())
+
+    val displayUrl = navSnapshot.currentUrl.ifBlank { activeTab?.currentUrl ?: activeSite?.baseUrl ?: "https://www.football.com/ng/games" }
+    var urlInput by remember(activeTab?.tabId) { mutableStateOf(displayUrl) }
+    var hudExpanded by remember { mutableStateOf(false) }
+    var strategyMenuExpanded by remember { mutableStateOf(false) }
+    var showAddGameTabDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(displayUrl) {
+        urlInput = displayUrl
+    }
+
+    val currentMode = activeTab?.executionMode?.let {
+        runCatching { ExecutionMode.valueOf(it) }.getOrDefault(ExecutionMode.PAPER)
+    } ?: ExecutionMode.PAPER
+    val iframeAttached = telemetry.iframeConnected || !activeTab?.iframeUrl.isNullOrBlank()
+    val isBotRunning = engineSnapshot?.isRunning ?: (activeRuntime?.isRunning == 1)
+    val isDesyncPaused = (engineSnapshot?.isPausedForDesync == true) || (activeRuntime?.needsResumeConfirmation == 1)
+    val recentMultipliers = remember(telemetry.recentMultipliers, activeRuntime?.recentMultipliersJson) {
+        if (telemetry.recentMultipliers.isNotEmpty()) {
+            telemetry.recentMultipliers
+        } else {
+            parseRecentMultipliers(activeRuntime?.recentMultipliersJson)
+        }
+    }
+    val liveBalance: BigDecimal? = when {
+        engineSnapshot != null && engineSnapshot.activeBalance > MoneyMath.ZERO -> engineSnapshot.activeBalance
+        currentMode == ExecutionMode.PAPER -> MoneyMath.ngn(50000)
+        else -> telemetry.liveBalance ?: activeRuntime?.lastKnownBalance?.takeIf { it > MoneyMath.ZERO }
+    }
+    val sessionProfit: BigDecimal = engineSnapshot?.sessionProfit ?: activeRuntime?.sessionProfit ?: MoneyMath.ZERO
+    val cooldownRemaining = engineSnapshot?.cooldownRemaining ?: activeRuntime?.cooldownRemaining ?: 0
+    val triggerStreak = engineSnapshot?.triggerStreak ?: activeRuntime?.triggerStreakCount ?: 0
+    val triggerRequired = engineSnapshot?.triggerRequired ?: activeStrategy?.consecutiveRounds ?: 0
+    val waitOdds = engineSnapshot?.waitBelowOdds ?: activeStrategy?.waitBelowOdds ?: MoneyMath.ngn("1.50")
+    val triggerDirSymbol = if (engineSnapshot?.triggerDirection.equals("ABOVE", true)) "≥" else "<"
+    val nextStake = engineSnapshot?.nextStake ?: activeRuntime?.currentStake ?: activeStrategy?.baseStake ?: MoneyMath.ngn(100)
+    val currentStep = engineSnapshot?.currentStep ?: activeRuntime?.currentStep ?: 1
+    val maxSteps = engineSnapshot?.maxSteps ?: activeStrategy?.maxSteps ?: 6
+    val statusLogText = engineSnapshot?.statusLog?.takeIf { it.isNotBlank() } ?: telemetry.lastEventMessage
+
+    val geckoViewHolder = remember { mutableStateOf<GeckoView?>(null) }
+
+    // Cleanly detach session from the view when leaving BrowserScreen while keeping GeckoSession alive in TabManager
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { geckoViewHolder.value?.releaseSession() }
+            geckoViewHolder.value = null
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        // 1. Same-Provider Multi-Game Tab Strip (strictly scoped to the active sportsbook)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StatusPill(
+                text = activeSite?.displayName ?: activeProviderId,
+                tone = PillTone.EMERALD,
+                modifier = Modifier.testTag("browser_active_provider_badge")
+            )
+
+            providerTabs.forEach { tab ->
+                val isSelected = tab.tabId == activeTab?.tabId
+                val rt = state.runtimeStates.firstOrNull { it.tabId == tab.tabId }
+                val tabTel = state.tabTelemetry[tab.tabId]
+                val dotColor = when {
+                    rt?.isRunning == 1 -> ext.profitEmerald
+                    tabTel?.iframeConnected == true || !tab.iframeUrl.isNullOrBlank() -> ext.warningAmber
+                    else -> ext.textSecondary
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isSelected) MaterialTheme.colorScheme.surface else Color.Transparent,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isSelected) ext.profitEmerald.copy(alpha = 0.6f) else ext.borderSubtle
+                    ),
+                    modifier = Modifier
+                        .clickable { onSelectTab(tab.tabId) }
+                        .testTag("browser_tab_${tab.tabId}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(dotColor)
+                        )
+                        Text(
+                            text = tab.title,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (isSelected) ext.textPrimary else ext.textSecondary,
+                            maxLines = 1
+                        )
+                        if (providerTabs.size > 1) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Close tab ${tab.title}",
+                                tint = ext.textSecondary,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clickable { onCloseTab(tab.tabId) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            IconButton(
+                onClick = { showAddGameTabDialog = true },
+                modifier = Modifier
+                    .size(40.dp)
+                    .testTag("browser_add_tab_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Add,
+                    contentDescription = "Open another game tab on ${activeSite?.displayName ?: activeProviderId}",
+                    tint = ext.textSecondary
+                )
+            }
+        }
+
+        // 2. Live HTTPS Address & Navigation Bar
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 2.dp),
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, ext.borderSubtle)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                IconButton(
+                    onClick = onGoBack,
+                    enabled = navSnapshot.canGoBack,
+                    modifier = Modifier.size(36.dp).testTag("browser_back_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        tint = if (navSnapshot.canGoBack) ext.textPrimary else ext.textSecondary.copy(alpha = 0.4f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onGoForward,
+                    enabled = navSnapshot.canGoForward,
+                    modifier = Modifier.size(36.dp).testTag("browser_forward_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                        contentDescription = "Forward",
+                        tint = if (navSnapshot.canGoForward) ext.textPrimary else ext.textSecondary.copy(alpha = 0.4f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Filled.Lock,
+                    contentDescription = "HTTPS",
+                    tint = if (displayUrl.startsWith("https://")) ext.profitEmerald else ext.warningAmber,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                BasicTextField(
+                    value = urlInput,
+                    onValueChange = { urlInput = it },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = ext.textPrimary),
+                    cursorBrush = SolidColor(ext.profitEmerald),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Go
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onGo = {
+                            focusManager.clearFocus()
+                            onNavigateUrl(urlInput)
+                        }
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(vertical = 6.dp)
+                        .testTag("browser_url_input")
+                )
+                StatusPill(
+                    text = if (iframeAttached) "IFRAME OK" else if (state.extensionConnected) "BRIDGE OK" else "LOADING",
+                    tone = when {
+                        iframeAttached -> PillTone.EMERALD
+                        state.extensionConnected -> PillTone.AMBER
+                        else -> PillTone.NEUTRAL
+                    }
+                )
+                IconButton(
+                    onClick = onReload,
+                    modifier = Modifier.size(36.dp).testTag("browser_reload_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = "Reload page",
+                        tint = ext.textPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+
+        // Real-time GeckoView page load progress bar
+        if (navSnapshot.isLoading) {
+            LinearProgressIndicator(
+                progress = { (navSnapshot.loadingProgress / 100f).coerceIn(0.05f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.5.dp),
+                color = ext.profitEmerald,
+                trackColor = Color.Transparent
+            )
+        } else {
+            Spacer(modifier = Modifier.height(2.5.dp))
+        }
+
+        // 3. Full-Viewport Live Mozilla GeckoView + Collapsible Floating Bot HUD
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            if (activeTab != null) {
+                AndroidView(
+                    factory = { context ->
+                        GeckoView(context).also { view ->
+                            geckoViewHolder.value = view
+                            val session = tabManager.getOrCreateSession(activeTab.tabId, activeTab.currentUrl)
+                            view.setSession(session)
+                        }
+                    },
+                    update = { view ->
+                        geckoViewHolder.value = view
+                        val targetSession = tabManager.getOrCreateSession(activeTab.tabId, activeTab.currentUrl)
+                        if (view.session !== targetSession) {
+                            view.releaseSession()
+                            view.setSession(targetSession)
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("geckoview_host")
+                )
+            }
+
+            // 4. Collapsible Floating Bot HUD Overlay (unobtrusive when collapsed so user can log in & play freely)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                TerBetCard(
+                    modifier = Modifier.testTag("browser_bot_hud"),
+                    backgroundColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                    borderColor = if (isBotRunning) ext.profitEmerald.copy(alpha = 0.7f) else ext.borderSubtle,
+                    contentPadding = PaddingValues(12.dp)
+                ) {
+                    // Always-visible Compact HUD Header Bar
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { hudExpanded = !hudExpanded }
+                                .testTag("hud_expand_toggle")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SmartToy,
+                                contentDescription = null,
+                                tint = if (isBotRunning) ext.profitEmerald else ext.textSecondary,
+                                modifier = Modifier.size(19.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = telemetry.liveMultiplier?.let { MoneyMath.formatMultiplier(it) } ?: telemetry.phase,
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontWeight = FontWeight.Bold,
+                                            fontFeatureSettings = "tnum"
+                                        ),
+                                        color = if (telemetry.phase == "CRASHED") ext.dangerCrimson else ext.profitEmerald,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = "• ${engineSnapshot?.strategyName ?: activeStrategy?.name ?: "Strategy"}",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = ext.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                val walletPrefix = if (currentMode == ExecutionMode.PAPER) "Paper" else "Wallet"
+                                val pnlSuffix = if (sessionProfit.compareTo(MoneyMath.ZERO) != 0) {
+                                    " • P&L ${MoneyMath.formatNaira(sessionProfit, includePlusSign = true)}"
+                                } else {
+                                    ""
+                                }
+                                Text(
+                                    text = liveBalance?.let { "$walletPrefix: ${MoneyMath.formatNaira(it)}$pnlSuffix • ${currentMode.label}" }
+                                        ?: "$walletPrefix: — • ${currentMode.label} • Tap to ${if (hudExpanded) "collapse" else "expand"}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                    color = if (isDesyncPaused) ext.dangerCrimson else ext.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Icon(
+                                imageVector = if (hudExpanded) Icons.Filled.ExpandMore else Icons.Filled.ExpandLess,
+                                contentDescription = if (hudExpanded) "Collapse Bot HUD" else "Expand Bot HUD",
+                                tint = ext.textSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        if (!hudExpanded) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            OutlinedButton(
+                                onClick = onToggleBot,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, if (isBotRunning) ext.profitEmerald else ext.borderSubtle),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(38.dp).testTag("hud_compact_run_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (isBotRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                    contentDescription = if (isBotRunning) "Pause bot" else "Arm bot",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(if (isBotRunning) "Pause" else "Arm", style = MaterialTheme.typography.labelMedium)
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Button(
+                                onClick = onEmergencyStop,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = ext.dangerCrimson,
+                                    contentColor = Color.White
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(38.dp).testTag("hud_compact_stop_button")
+                            ) {
+                                Text("STOP", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
+                            }
+                        }
+                    }
+
+                    // Expanded Full Telemetry & Automation Controls
+                    AnimatedVisibility(visible = hudExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            // Balance Desync / Interruption Alert Banner
+                            if (isDesyncPaused && activeTab != null) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth().testTag("hud_desync_alert_banner"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = ext.dangerCrimson.copy(alpha = 0.16f),
+                                    border = BorderStroke(1.dp, ext.dangerCrimson.copy(alpha = 0.6f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.weight(1f),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Warning,
+                                                contentDescription = "Balance Desync Guard Alert",
+                                                tint = ext.dangerCrimson,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = "Balance Desync / Pause Guard active",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                color = ext.dangerCrimson
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = { onResumeDesync(activeTab.tabId) },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.testTag("hud_desync_resume_button")
+                                        ) {
+                                            Text("Verify & Resume", color = ext.profitEmerald, style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Strategy selector + PAPER reset + REAL/PAPER toggle
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = ext.surfaceInput,
+                                        border = BorderStroke(1.dp, ext.borderSubtle),
+                                        modifier = Modifier.clickable { strategyMenuExpanded = true }
+                                    ) {
+                                        Text(
+                                            text = "Rule: ${activeStrategy?.name ?: "Select"} ▾",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = ext.textPrimary,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = strategyMenuExpanded,
+                                        onDismissRequest = { strategyMenuExpanded = false }
+                                    ) {
+                                        state.strategies.forEach { strat ->
+                                            DropdownMenuItem(
+                                                text = { Text("${strat.name} (${MoneyMath.formatMultiplier(strat.targetOdds)})") },
+                                                onClick = {
+                                                    strategyMenuExpanded = false
+                                                    onAssignStrategy(strat.id)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (currentMode == ExecutionMode.PAPER) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = ext.surfaceInput,
+                                            border = BorderStroke(1.dp, ext.borderSubtle),
+                                            modifier = Modifier
+                                                .clickable { onResetPaperWallet() }
+                                                .testTag("hud_reset_paper_wallet")
+                                        ) {
+                                            Text(
+                                                text = "₦50k ↺",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                                color = ext.textSecondary,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)
+                                            )
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(ext.surfaceInput)
+                                            .border(1.dp, ext.borderSubtle, RoundedCornerShape(50))
+                                            .padding(3.dp)
+                                    ) {
+                                        listOf(ExecutionMode.REAL, ExecutionMode.PAPER).forEach { mode ->
+                                            val selected = mode == currentMode
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(50))
+                                                    .background(
+                                                        when {
+                                                            selected && mode == ExecutionMode.REAL -> ext.warningAmber
+                                                            selected -> ext.profitEmerald
+                                                            else -> Color.Transparent
+                                                        }
+                                                    )
+                                                    .clickable {
+                                                        if (activeTab != null) onSetExecutionMode(activeTab.tabId, mode)
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                                    .testTag("hud_mode_${mode.name.lowercase()}")
+                                            ) {
+                                                Text(
+                                                    text = mode.label,
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                    color = if (selected) Color.White else ext.textSecondary
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Live Observed Crash Multipliers Strip (strictly real DOM data, hidden when none yet)
+                            if (recentMultipliers.isNotEmpty()) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                ) {
+                                    recentMultipliers.take(8).forEach { mult ->
+                                        val chipColor = when {
+                                            mult >= MoneyMath.ngn("4.00") -> Color(0xFF10B981)
+                                            mult < MoneyMath.ngn("1.25") -> Color(0xFF8B5CF6)
+                                            else -> Color(0xFF2563EB)
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .background(chipColor.copy(alpha = 0.85f))
+                                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                                        ) {
+                                            Text(
+                                                text = MoneyMath.formatMultiplier(mult),
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFeatureSettings = "tnum"
+                                                ),
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 3 Live Telemetry Tiles: Trigger/Cooldown | Next Stake | Step
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                HudMetricTile(
+                                    label = if (cooldownRemaining > 0) "Cooldown" else "Trigger",
+                                    value = if (cooldownRemaining > 0) {
+                                        "$cooldownRemaining rnd"
+                                    } else {
+                                        "$triggerStreak/$triggerRequired $triggerDirSymbol${MoneyMath.formatMultiplier(waitOdds)}"
+                                    },
+                                    valueColor = if (cooldownRemaining > 0) ext.warningAmber else ext.profitEmerald,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                HudMetricTile(
+                                    label = "Next Stake",
+                                    value = MoneyMath.formatNaira(nextStake),
+                                    valueColor = ext.textPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                HudMetricTile(
+                                    label = "Step",
+                                    value = "$currentStep / $maxSteps",
+                                    valueColor = ext.textPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            // Live Strategy Engine Status Log Strip
+                            val latestLog = telemetry.logs.firstOrNull()
+                            val timePrefix = latestLog?.let {
+                                SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(it.timestampMs)) + " • "
+                            }.orEmpty()
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (latestLog?.isError == true || isDesyncPaused) ext.dangerCrimson.copy(alpha = 0.14f) else ext.profitPillBg,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (latestLog?.isError == true || isDesyncPaused) ext.dangerCrimson.copy(alpha = 0.45f) else ext.profitEmerald.copy(alpha = 0.35f)
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(if (latestLog?.isError == true || isDesyncPaused) ext.dangerCrimson else ext.profitEmerald)
+                                    )
+                                    Text(
+                                        text = "$timePrefix$statusLogText",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = ext.textPrimary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            // HUD Action Bar: Arm/Pause | OLED Dim | EMERGENCY STOP
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = onToggleBot,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, if (isBotRunning) ext.profitEmerald else ext.borderSubtle),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                    modifier = Modifier
+                                        .weight(0.95f)
+                                        .height(48.dp)
+                                        .testTag("hud_run_pause_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (isBotRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isBotRunning) "Pause" else "Arm",
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = onActivateOledDim,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, ext.borderSubtle),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                    modifier = Modifier
+                                        .weight(1.05f)
+                                        .height(48.dp)
+                                        .testTag("hud_oled_dim_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Bedtime,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("OLED Dim", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                                }
+
+                                Button(
+                                    onClick = onEmergencyStop,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = ext.dangerCrimson,
+                                        contentColor = Color.White
+                                    ),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                    modifier = Modifier
+                                        .weight(1.3f)
+                                        .height(48.dp)
+                                        .testTag("hud_emergency_stop_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Warning,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "STOP",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddGameTabDialog) {
+        val providerLabel = activeSite?.displayName ?: activeProviderId
+        var customGameName by remember { mutableStateOf("") }
+        val presets = listOf("Aviator", "Super Hero", "SpaceXY", "JetX", "Crash Lobby")
+        AlertDialog(
+            onDismissRequest = { showAddGameTabDialog = false },
+            title = { Text("New Game Tab • $providerLabel") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Opens another game tab inside your active $providerLabel session.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ext.textSecondary
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        presets.forEach { preset ->
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = ext.surfaceInput,
+                                border = BorderStroke(1.dp, ext.borderSubtle),
+                                modifier = Modifier
+                                    .clickable {
+                                        onAddGameTab(preset)
+                                        showAddGameTabDialog = false
+                                    }
+                                    .testTag("new_game_preset_${preset.lowercase().replace(" ", "_")}")
+                            ) {
+                                Text(
+                                    text = preset,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = ext.textPrimary,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = customGameName,
+                        onValueChange = { customGameName = it },
+                        label = { Text("Or enter game name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("new_game_custom_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onAddGameTab(customGameName.ifBlank { "Game ${providerTabs.size + 1}" })
+                        showAddGameTabDialog = false
+                    },
+                    modifier = Modifier.testTag("new_game_confirm_button")
+                ) {
+                    Text("Open Tab")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddGameTabDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun HudMetricTile(
+    label: String,
+    value: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val ext = TerBetThemeTokens.colors
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(ext.surfaceInput)
+            .border(1.dp, ext.borderSubtle, RoundedCornerShape(12.dp))
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = ext.textSecondary)
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleMedium.copy(
+                fontWeight = FontWeight.Bold,
+                fontFeatureSettings = "tnum"
+            ),
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+private fun parseRecentMultipliers(rawJson: String?): List<BigDecimal> {
+    if (rawJson.isNullOrBlank() || rawJson == "[]") return emptyList()
+    return rawJson.removePrefix("[").removeSuffix("]")
+        .split(",")
+        .mapNotNull { it.trim().toBigDecimalOrNull()?.setScale(2, MoneyMath.ROUNDING) }
+}

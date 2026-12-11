@@ -1,0 +1,150 @@
+package com.terbet.core.model.browser
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.math.BigDecimal
+
+@Serializable
+sealed class GameEvent {
+    abstract val tabId: String
+
+    @Serializable
+    @SerialName("IFRAME_DETECTED")
+    data class IframeDetected(
+        override val tabId: String = "session",
+        val iframeUrl: String,
+        val isIframe: Boolean = true,
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
+
+    @Serializable
+    @SerialName("TELEMETRY_UPDATE")
+    data class TelemetryUpdate(
+        override val tabId: String = "session",
+        val phase: String, // "WAITING", "RUNNING", "CRASHED"
+        val multiplier: Double = 1.0,
+        val balance: Double? = null,
+        val history: List<Double> = emptyList(),
+        val frameUrl: String? = null,
+        val isIframe: Boolean = false,
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
+
+    @Serializable
+    @SerialName("BET_SUBMITTED")
+    data class BetSubmitted(
+        override val tabId: String = "session",
+        val panel: Int = 1,
+        val stake: Double = 0.0,
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
+
+    @Serializable
+    @SerialName("CASHOUT_SUBMITTED")
+    data class CashoutSubmitted(
+        override val tabId: String = "session",
+        val panel: Int = 1,
+        val multiplier: Double? = null,
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
+
+    @Serializable
+    @SerialName("AUTO_BET_TOGGLED")
+    data class AutoBetToggled(
+        override val tabId: String = "session",
+        val panel: Int = 1,
+        val enabled: Boolean = false
+    ) : GameEvent()
+
+    @Serializable
+    @SerialName("ONE_TAP_MODAL_CONFIRMED")
+    data class OneTapModalConfirmed(
+        override val tabId: String = "session",
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
+
+    @Serializable
+    @SerialName("AUTOMATION_ERROR")
+    data class AutomationError(
+        override val tabId: String = "session",
+        val code: String,
+        val message: String
+    ) : GameEvent()
+
+    @Serializable
+    @SerialName("DOM_SELF_TEST_RESULT")
+    data class DomSelfTestResult(
+        override val tabId: String = "session",
+        val passed: Boolean = false,
+        val missingKeys: List<String> = emptyList(),
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
+}
+
+@Serializable
+data class GameCommand(
+    val tabId: String,
+    val command: String, // "PLACE_BET", "CASH_OUT", "SET_AUTO_BET", "APPLY_OTA_SELECTORS", "RUN_DOM_SELF_TEST"
+    val panel: Int = 1,
+    val stake: Double? = null,
+    val autoCashout: Double? = null,
+    val enableAutoBet: Boolean? = null,
+    val selectorsJson: String? = null
+)
+
+object BrowserBridgeCodec {
+    val json: Json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+        classDiscriminator = "type"
+    }
+
+    fun decodeEvent(rawJson: String, overrideTabId: String? = null): GameEvent? {
+        val decoded = runCatching { json.decodeFromString<GameEvent>(rawJson) }.getOrNull() ?: return null
+        if (overrideTabId.isNullOrBlank()) return decoded
+        return when (decoded) {
+            is GameEvent.IframeDetected -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.TelemetryUpdate -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.BetSubmitted -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.CashoutSubmitted -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.AutoBetToggled -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.OneTapModalConfirmed -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.AutomationError -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.DomSelfTestResult -> decoded.copy(tabId = overrideTabId)
+        }
+    }
+
+    fun encodeCommand(command: GameCommand): String = json.encodeToString(command)
+}
+
+data class TabNavigationSnapshot(
+    val tabId: String,
+    val currentUrl: String = "",
+    val pageTitle: String = "",
+    val loadingProgress: Int = 0,
+    val isLoading: Boolean = false,
+    val canGoBack: Boolean = false,
+    val canGoForward: Boolean = false
+)
+
+data class HudLogEntry(
+    val timestampMs: Long,
+    val message: String,
+    val isError: Boolean = false
+)
+
+data class LiveTabTelemetry(
+    val tabId: String,
+    val iframeConnected: Boolean = false,
+    val iframeUrl: String? = null,
+    val phase: String = "IDLE", // IDLE, WAITING, RUNNING, CRASHED
+    val liveMultiplier: BigDecimal? = null,
+    val liveBalance: BigDecimal? = null,
+    val recentMultipliers: List<BigDecimal> = emptyList(),
+    val lastTelemetryAtMs: Long = 0L,
+    val lastEventMessage: String = "Ready — navigate to a crash game to attach live telemetry",
+    val logs: List<HudLogEntry> = emptyList()
+)

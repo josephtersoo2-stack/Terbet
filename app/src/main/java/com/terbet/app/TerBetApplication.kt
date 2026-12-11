@@ -1,0 +1,159 @@
+package com.terbet.app
+
+import android.app.Application
+import com.terbet.adapter.OtaSelectorRepository
+import com.terbet.core.background.CloudSyncWorker
+import com.terbet.core.background.NotificationFactory
+import com.terbet.core.background.ServiceWatchdogWorker
+import com.terbet.core.background.SystemHealthManager
+import com.terbet.core.browser.GeckoBridgeManager
+import com.terbet.core.browser.GeckoRuntimeProvider
+import com.terbet.core.browser.TabHeartbeatWatchdog
+import com.terbet.core.browser.TabManager
+import com.terbet.core.database.TerBetDatabase
+import com.terbet.core.database.TerBetDatabaseSeeder
+import com.terbet.core.datastore.AppPreferencesRepository
+import com.terbet.core.model.ThemeMode
+import com.terbet.core.network.AppUpdateManager
+import com.terbet.core.network.CloudRepository
+import com.terbet.core.security.AppLockCoordinator
+import com.terbet.core.security.BiometricAuthManager
+import com.terbet.core.security.DataStorePinStorage
+import com.terbet.core.security.DatabasePassphraseProvider
+import com.terbet.core.security.KeystoreCryptoManager
+import com.terbet.core.security.PinSecurityManager
+import com.terbet.strategy.autopilot.HardRiskValidator
+import com.terbet.strategy.autopilot.LlmOrchestrator
+import com.terbet.strategy.autopilot.RuleBasedOrchestrator
+import com.terbet.strategy.engine.ProgressionCalculator
+import com.terbet.strategy.engine.StrategyEngineManager
+import com.terbet.strategy.engine.TriggerEvaluator
+import com.terbet.strategy.recovery.BalanceDesyncGuard
+import com.terbet.strategy.recovery.CrashRecoveryReconciler
+import com.terbet.strategy.target.TargetPortfolioManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+
+class TerBetAppContainer(application: Application) {
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    val preferencesRepository = AppPreferencesRepository(application)
+    val cryptoManager = KeystoreCryptoManager()
+    val passphraseProvider = DatabasePassphraseProvider(preferencesRepository, cryptoManager)
+    val pinSecurityManager = PinSecurityManager(DataStorePinStorage(preferencesRepository))
+    val biometricAuthManager = BiometricAuthManager(application, cryptoManager)
+    val appLockCoordinator = AppLockCoordinator(preferencesRepository)
+    val systemHealthManager = SystemHealthManager(application)
+
+    // Phase 2 Mozilla GeckoView + Built-in WebExtension Bridge
+    val geckoBridgeManager = GeckoBridgeManager()
+    val geckoRuntimeProvider = GeckoRuntimeProvider(application, geckoBridgeManager)
+    val tabManager: TabManager by lazy {
+        TabManager(geckoRuntimeProvider, geckoBridgeManager)
+    }
+
+    // Phase 3 Decoupled 8-Strategy Engine & Safety Guards
+    val progressionCalculator = ProgressionCalculator()
+    val triggerEvaluator = TriggerEvaluator()
+    val balanceDesyncGuard = BalanceDesyncGuard()
+
+    // Phase 5 Hardening, Watchdog, Autopilot Risk Sandbox & Self-Hosted APK Updater
+    val tabHeartbeatWatchdog: TabHeartbeatWatchdog = TabHeartbeatWatchdog.createForAndroid(application)
+    val hardRiskValidator = HardRiskValidator()
+    val ruleBasedOrchestrator = RuleBasedOrchestrator(hardRiskValidator)
+    val appUpdateManager = AppUpdateManager(application)
+
+    @Volatile
+    var cachedShowLiveProfitOnLockScreen: Boolean = false
+
+    val initialThemeMode: ThemeMode = runBlocking {
+        val prefs = preferencesRepository.getSnapshot()
+        cachedShowLiveProfitOnLockScreen = prefs.showLiveProfitOnLockScreen
+        prefs.themeMode
+    }
+
+    val database: TerBetDatabase by lazy {
+        // SupportOpenHelperFactory clears the byte array internally once Room lazily opens the DB.
+        val passphrase = runBlocking { passphraseProvider.getOrCreatePassphrase() }
+        TerBetDatabase.createEncrypted(application, passphrase)
+    }
+
+    val otaSelectorRepository: OtaSelectorRepository by lazy {
+        OtaSelectorRepository(database.otaSelectorDao())
+    }
+
+    val cloudRepository: CloudRepository by lazy {
+        CloudRepository(database, preferencesRepository, cryptoManager)
+    }
+
+    val llmOrchestrator: LlmOrchestrator by lazy {
+        LlmOrchestrator(
+            riskValidator = hardRiskValidator,
+            fallbackOrchestrator = ruleBasedOrchestrator,
+            remoteDecide = { snapshotJson -> cloudRepository.requestAiDecision(snapshotJson) }
+        )
+    }
+
+    // Phase 4 Target Portfolio Engine & Crash Recovery Reconciler
+    val targetPortfolioManager: TargetPortfolioManager by lazy {
+        TargetPortfolioManager(database, preferencesRepository)
+    }
+
+    val crashRecoveryReconciler: CrashRecoveryReconciler by lazy {
+        CrashRecoveryReconciler(database, preferencesRepository, progressionCalculator)
+    }
+
+    val strategyEngineManager: StrategyEngineManager by lazy {
+        StrategyEngineManager(
+            database = database,
+            preferencesRepository = preferencesRepository,
+            bridgeManager = geckoBridgeManager,
+            tabManager = tabManager,
+            otaSelectorRepository = otaSelectorRepository,
+            heartbeatWatchdog = tabHeartbeatWatchdog,
+            progressionCalculator = progressionCalculator,
+            triggerEvaluator = triggerEvaluator,
+            desyncGuard = balanceDesyncGuard,
+            targetPortfolioManager = targetPortfolioManager,
+            crashRecoveryReconciler = crashRecoveryReconciler,
+            cloudRepository = cloudRepository,
+            externalScope = appScope
+        )
+    }
+}
+
+class TerBetApplication : Application() {
+
+    lateinit var container: TerBetAppContainer
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        // Load native SQLCipher library once before any Room database access
+        runCatching { System.loadLibrary("sqlcipher") }
+
+        NotificationFactory.ensureChannels(this)
+        container = TerBetAppContainer(this)
+        container.appLockCoordinator.attachToProcessLifecycle()
+
+        container.appScope.launch {
+            runCatching {
+                container.preferencesRepository.getOrCreateDeviceUuid()
+                TerBetDatabaseSeeder.seedIfEmpty(container.database)
+                // Roll over any expired WAT Daily/Weekly/Monthly targets before live telemetry arrives
+                container.targetPortfolioManager.ensureTimeframeRollover()
+                // Boot live Strategy Engine collector & TabHeartbeatWatchdog so GeckoView events are processed immediately
+                container.strategyEngineManager
+            }
+        }
+
+        // Schedule resilient background watchdog & periodic cloud sync
+        runCatching {
+            ServiceWatchdogWorker.schedule(this)
+            CloudSyncWorker.schedulePeriodic(this)
+        }
+    }
+}
