@@ -304,3 +304,27 @@ def test_ably_publisher_signs_valid_token_request(api_client, staff_admin, setti
     assert isinstance(body["timestamp"], int)
     assert isinstance(body["mac"], str) and len(body["mac"]) > 20
 
+
+@pytest.mark.django_db
+def test_admin_realtime_health_endpoint_staff_only(
+    api_client,
+    staff_admin,
+    make_subscriber,
+    settings,
+):
+    settings.REALTIME_DRIVER = "noop"
+    settings.ABLY_API_KEY = ""
+    subscriber, _ = make_subscriber("health_sub")
+
+    api_client.force_authenticate(user=subscriber)
+    assert api_client.get("/terbet-api/v1/admin-api/realtime/health/").status_code == 403
+
+    api_client.force_authenticate(user=staff_admin)
+    resp = api_client.get("/terbet-api/v1/admin-api/realtime/health/")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["driver"] == "noop"
+    assert data["key_configured"] is False
+    assert data["ably_exchange_ok"] is False
+
+

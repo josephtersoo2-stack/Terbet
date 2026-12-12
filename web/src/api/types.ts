@@ -236,3 +236,16 @@ export interface AnalyticsOverviewResponse {
   daily_pnl: DailyPnlPoint[];
   monthly_heatmap: HeatmapDay[];
 }
+
+export interface RealtimeHealthResponse {
+  driver: string;
+  key_configured: boolean;
+  key_name: string;
+  server_time_ms: number;
+  server_time_iso: string;
+  ably_exchange_ok: boolean;
+  ably_status_code: number | null;
+  granted_capability: string;
+  error: string | null;
+}
+

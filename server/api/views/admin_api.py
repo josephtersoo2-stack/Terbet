@@ -627,3 +627,43 @@ class AdminAnalyticsCsvExportView(APIView):
         response["Content-Disposition"] = 'attachment; filename="terbet_ledger_export.csv"'
         response["X-Content-Type-Options"] = "nosniff"
         return response
+
+
+class AdminRealtimeHealthView(APIView):
+    """Staff-only live diagnostic check for Ably config, HMAC signing, and token exchange."""
+
+    permission_classes = [IsAdminUser]
+
+    @extend_schema(
+        summary="Test configured Ably API key and server-to-Ably token exchange",
+        responses={200: dict},
+    )
+    def get(self, request):
+        driver = (getattr(settings, "REALTIME_DRIVER", "noop") or "noop").strip().lower()
+        raw_key = (getattr(settings, "ABLY_API_KEY", "") or "").strip()
+        key_configured = bool(raw_key and ":" in raw_key)
+        key_name = raw_key.split(":", 1)[0] if key_configured else ""
+
+        publisher = get_realtime_publisher()
+        probe = publisher.verify_connection(
+            client_id=f"admin-health:{request.user.pk}",
+            capability={
+                "admin:fleet": ["subscribe", "presence"],
+                "device:*:commands": ["publish"],
+            },
+        )
+        return Response(
+            {
+                "driver": driver,
+                "key_configured": key_configured,
+                "key_name": key_name,
+                "server_time_ms": int(timezone.now().timestamp() * 1000),
+                "server_time_iso": timezone.now().isoformat(),
+                "ably_exchange_ok": bool(probe.get("ok")),
+                "ably_status_code": probe.get("status_code"),
+                "granted_capability": probe.get("granted_capability", ""),
+                "error": probe.get("error"),
+            },
+            status=status.HTTP_200_OK,
+        )
+

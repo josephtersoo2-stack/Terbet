@@ -504,6 +504,25 @@
         }
       }
     },
+    "/terbet-api/v1/admin-api/realtime/health/": {
+      "get": {
+        "operationId": "admin_realtime_health_retrieve",
+        "summary": "Test configured Ably API key and server-to-Ably token exchange",
+        "tags": ["admin-api"],
+        "security": [{ "jwtAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Ably key and token-exchange diagnostic report",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object", "additionalProperties": true }
+              }
+            }
+          },
+          "403": { "description": "Staff only" }
+        }
+      }
+    },
     "/terbet-api/v1/admin-api/fleet/": {
       "get": {
         "operationId": "admin_fleet_retrieve",

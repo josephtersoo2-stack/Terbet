@@ -108,16 +108,25 @@ export function useAblyFleet(enabled: boolean) {
     realtime.connection.on('connecting', () => {
       if (!cancelled) setConnectionState('connecting');
     });
-    realtime.connection.on(['disconnected', 'suspended', 'failed'], (stateChange) => {
-      const reason = stateChange?.reason?.message || stateChange?.current || 'Disconnected';
-      console.warn('[TerBet Ably] connection state:', stateChange?.current, reason);
+    realtime.connection.on(['disconnected', 'suspended', 'failed', 'closed'], (stateChange) => {
+      const code = stateChange?.reason?.code;
+      const msg = stateChange?.reason?.message || stateChange?.current || 'Disconnected';
+      const formatted = code ? `[${code}] ${msg}` : msg;
+      console.warn('[TerBet Ably] connection state:', stateChange?.current, formatted);
       if (!cancelled) {
-        setLastError((prev) => prev || reason);
+        setLastError(formatted);
         setConnectionState((prev) => (prev === 'standby' ? 'standby' : 'disconnected'));
       }
     });
 
     const channel = realtime.channels.get('admin:fleet');
+    channel.on('failed', (stateChange) => {
+      const code = stateChange?.reason?.code;
+      const msg = stateChange?.reason?.message || 'Channel attach failed';
+      const formatted = code ? `[${code}] ${msg}` : msg;
+      console.warn('[TerBet Ably] channel failed:', formatted);
+      if (!cancelled) setLastError(`Channel admin:fleet: ${formatted}`);
+    });
 
     const mergeIntoFleetCache = (incoming: Partial<BotLiveSession> & { event_type?: string; message?: string; timestamp?: string }) => {
       const deviceUuid = incoming.device_uuid;

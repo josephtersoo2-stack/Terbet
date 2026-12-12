@@ -4,6 +4,7 @@ import type {
   AdminUser,
   AnalyticsOverviewResponse,
   FleetResponse,
+  RealtimeHealthResponse,
   RemoteCommandLog,
   RemoteCommandType,
   UserDetailResponse,
@@ -97,4 +98,8 @@ export function fetchRealtimeTokenRequest(): Promise<Record<string, unknown>> {
     method: 'POST',
     body: JSON.stringify({}),
   });
+}
+
+export function fetchRealtimeHealth(): Promise<RealtimeHealthResponse> {
+  return apiRequest<RealtimeHealthResponse>('/admin-api/realtime/health/');
 }

@@ -26,6 +26,7 @@ import {
 } from './api/client';
 import { fetchMe } from './api/endpoints';
 import type { AdminUser } from './api/types';
+import { RelayDiagnosticsModal } from './components/RelayDiagnosticsModal';
 import { useAblyFleet, type RelayConnectionState } from './hooks/useAblyFleet';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { FleetMonitorPage } from './pages/FleetMonitorPage';
@@ -43,38 +44,43 @@ const queryClient = new QueryClient({
 
 function RelayStatusPill({
   state,
-  error,
-  onRetry,
+  onClick,
 }: {
   state: RelayConnectionState;
-  error: string | null;
-  onRetry: () => void;
+  onClick: () => void;
 }) {
   if (state === 'connected') {
     return (
-      <span className="inline-flex items-center gap-2 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-[11px] font-semibold tracking-wider text-emerald-300">
+      <button
+        type="button"
+        onClick={onClick}
+        className="inline-flex items-center gap-2 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-[11px] font-semibold tracking-wider text-emerald-300 transition hover:bg-emerald-500/25"
+      >
         <span className="relative flex h-2 w-2">
           <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
           <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
         </span>
         LIVE RELAY CONNECTED
-      </span>
+      </button>
     );
   }
   if (state === 'connecting') {
     return (
-      <span className="inline-flex items-center gap-2 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-[11px] font-semibold tracking-wider text-amber-300">
+      <button
+        type="button"
+        onClick={onClick}
+        className="inline-flex items-center gap-2 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-[11px] font-semibold tracking-wider text-amber-300 transition hover:bg-amber-500/25"
+      >
         <Loader2 className="h-3 w-3 animate-spin" />
         CONNECTING RELAY
-      </span>
+      </button>
     );
   }
   if (state === 'standby') {
     return (
       <button
         type="button"
-        onClick={onRetry}
-        title={error || 'Standby polling mode — click to retry real-time relay'}
+        onClick={onClick}
         className="inline-flex items-center gap-2 rounded-full border border-sky-500/40 bg-sky-500/15 px-3 py-1 text-[11px] font-semibold tracking-wider text-sky-300 transition hover:bg-sky-500/25"
       >
         <span className="h-2 w-2 rounded-full bg-sky-400" />
@@ -85,8 +91,7 @@ function RelayStatusPill({
   return (
     <button
       type="button"
-      onClick={onRetry}
-      title={error || 'Relay offline — click to reconnect'}
+      onClick={onClick}
       className="inline-flex items-center gap-2 rounded-full border border-slate-700 bg-slate-800/80 px-3 py-1 text-[11px] font-semibold tracking-wider text-slate-400 transition hover:border-slate-600 hover:text-slate-200"
     >
       <span className="h-2 w-2 rounded-full bg-slate-500" />
@@ -103,6 +108,7 @@ function AuthenticatedShell({
   onLogout: () => void;
 }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
   const { connectionState, lastEvent, lastError, reconnect } = useAblyFleet(true);
 
   const navLinkClass = ({ isActive }: { isActive: boolean }) =>
@@ -204,8 +210,7 @@ function AuthenticatedShell({
 
           <RelayStatusPill
             state={connectionState}
-            error={lastError}
-            onRetry={reconnect}
+            onClick={() => setDiagOpen(true)}
           />
         </header>
 
@@ -218,6 +223,14 @@ function AuthenticatedShell({
           </Routes>
         </main>
       </div>
+
+      <RelayDiagnosticsModal
+        open={diagOpen}
+        onClose={() => setDiagOpen(false)}
+        connectionState={connectionState}
+        browserError={lastError}
+        onReconnect={reconnect}
+      />
     </div>
   );
 }

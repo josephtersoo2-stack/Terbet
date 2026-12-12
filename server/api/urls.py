@@ -6,6 +6,7 @@ from api.views.admin_api import (
     AdminDeviceCommandView,
     AdminFleetListView,
     AdminLoginView,
+    AdminRealtimeHealthView,
     AdminUserDetailView,
 )
 from api.views.auth import LoginView, MeView, RefreshView
@@ -49,6 +50,11 @@ urlpatterns = [
     path("realtime/event/", RealtimeEventView.as_view(), name="realtime-event"),
     # Phase 6B: Staff-only Admin Dashboard APIs
     path("admin-api/auth/login/", AdminLoginView.as_view(), name="admin-auth-login"),
+    path(
+        "admin-api/realtime/health/",
+        AdminRealtimeHealthView.as_view(),
+        name="admin-realtime-health",
+    ),
     path("admin-api/fleet/", AdminFleetListView.as_view(), name="admin-fleet"),
     path(
         "admin-api/users/<int:user_id>/detail/",
