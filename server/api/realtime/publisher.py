@@ -66,6 +66,7 @@ class AblyRealtimePublisher(RealtimePublisher):
                 "Authorization": f"Basic {auth_b64}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
+                "Ably-Agent": "ably-pubsub-server/3.0.0",
             },
         )
         with urllib.request.urlopen(req, timeout=5) as resp:

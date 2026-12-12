@@ -1,6 +1,10 @@
 import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import Ably from 'ably';
+import {
+  createClient,
+  type PubSubClient,
+  type TokenDetails,
+} from '@ably/pubsub-device';
 
 import { fetchRealtimeTokenRequest } from '../api/endpoints';
 import type { BotLiveSession, BotStatus, FleetResponse } from '../api/types';
@@ -70,7 +74,7 @@ export function useAblyFleet(enabled: boolean) {
     }
 
     let cancelled = false;
-    let client: Ably.Realtime | null = null;
+    let client: PubSubClient | null = null;
 
     setConnectionState('connecting');
     setLastError(null);
@@ -98,7 +102,7 @@ export function useAblyFleet(enabled: boolean) {
       return base;
     };
 
-    const realtime = new Ably.Realtime({
+    const realtime = createClient({
       autoConnect: true,
       authCallback: async (_tokenParams, callback) => {
         try {
@@ -111,7 +115,7 @@ export function useAblyFleet(enabled: boolean) {
             callback('Ably API key not configured on server (standby polling mode).', null);
             return;
           }
-          callback(null, tokenPayload as unknown as Ably.TokenDetails);
+          callback(null, tokenPayload as unknown as TokenDetails);
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Unable to fetch Ably token';
           if (!cancelled) setLastError(`Token endpoint error: ${msg}`);
