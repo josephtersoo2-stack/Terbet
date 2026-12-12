@@ -110,7 +110,6 @@ async def _execute_agent_async(
             output_type=output_type,
             instructions=system_prompt,
             retries=1,
-            output_retries=1,
         )
         result = await agent.run(user_payload)
 
