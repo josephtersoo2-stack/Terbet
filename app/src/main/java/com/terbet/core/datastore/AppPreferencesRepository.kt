@@ -52,7 +52,10 @@ data class AppPreferences(
     val latestApkDownloadUrl: String? = null,
     val latestApkSha256: String? = null,
     val latestApkMandatory: Boolean = false,
-    val latestApkChangelog: String? = null
+    val latestApkChangelog: String? = null,
+    val showHomepageOnApp: Boolean = true,
+    val homepageHeadline: String = "Precision Autonomous Trading Desk",
+    val homepageAnnouncement: String = ""
 )
 
 data class EncryptedSecretBlob(
@@ -104,6 +107,9 @@ class AppPreferencesRepository(private val context: Context) {
         val LATEST_APK_SHA256 = stringPreferencesKey("latest_apk_sha256")
         val LATEST_APK_MANDATORY = booleanPreferencesKey("latest_apk_mandatory")
         val LATEST_APK_CHANGELOG = stringPreferencesKey("latest_apk_changelog")
+        val SHOW_HOMEPAGE_ON_APP = booleanPreferencesKey("show_homepage_on_app")
+        val HOMEPAGE_HEADLINE = stringPreferencesKey("homepage_headline")
+        val HOMEPAGE_ANNOUNCEMENT = stringPreferencesKey("homepage_announcement")
 
         // Keystore-wrapped secrets & PBKDF2 PIN storage
         val DB_PASS_CT = stringPreferencesKey("db_passphrase_ct")
@@ -159,7 +165,12 @@ class AppPreferencesRepository(private val context: Context) {
             latestApkDownloadUrl = prefs[Keys.LATEST_APK_URL],
             latestApkSha256 = prefs[Keys.LATEST_APK_SHA256],
             latestApkMandatory = prefs[Keys.LATEST_APK_MANDATORY] ?: false,
-            latestApkChangelog = prefs[Keys.LATEST_APK_CHANGELOG]
+            latestApkChangelog = prefs[Keys.LATEST_APK_CHANGELOG],
+            showHomepageOnApp = prefs[Keys.SHOW_HOMEPAGE_ON_APP] ?: true,
+            homepageHeadline = prefs[Keys.HOMEPAGE_HEADLINE]
+                ?.takeIf { it.isNotBlank() }
+                ?: "Precision Autonomous Trading Desk",
+            homepageAnnouncement = prefs[Keys.HOMEPAGE_ANNOUNCEMENT] ?: ""
         )
     }
 
@@ -249,6 +260,19 @@ class AppPreferencesRepository(private val context: Context) {
         context.terBetDataStore.edit {
             it[Keys.CLOUD_BASE_URL] = baseUrl.trim()
             it[Keys.PROVISIONING_KEY] = provisioningKey.trim()
+        }
+    }
+
+    suspend fun saveAppClientConfig(
+        showHomepageOnApp: Boolean,
+        homepageHeadline: String,
+        homepageAnnouncement: String
+    ) {
+        context.terBetDataStore.edit {
+            it[Keys.SHOW_HOMEPAGE_ON_APP] = showHomepageOnApp
+            it[Keys.HOMEPAGE_HEADLINE] = homepageHeadline.trim()
+                .ifBlank { "Precision Autonomous Trading Desk" }
+            it[Keys.HOMEPAGE_ANNOUNCEMENT] = homepageAnnouncement.trim()
         }
     }
 

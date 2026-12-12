@@ -68,4 +68,19 @@
     <string name="backup_to_cloud">Backup to Cloud</string>
     <string name="subscription_renewal_title">Subscription Renewal Required</string>
     <string name="subscription_renewal_body">Bot arming is paused while your plan is expired or suspended. Read-only Ledger, CSV Export, and Settings remain available.</string>
+
+    <string name="homepage_back_button">Back to Homepage</string>
+    <string name="dashboard_view_homepage_hint">Tap for Overview</string>
+    <string name="homepage_kicker_guest">AUTONOMOUS EXECUTION TERMINAL • REV 6D</string>
+    <string name="homepage_kicker_member">VERIFIED OPERATOR BRIEFING • LIVE</string>
+    <string name="homepage_subheadline_guest">Zero-noise precision automation for multi-tab crash execution, hardware-encrypted tokens, and deterministic stop-loss shields.</string>
+    <string name="homepage_subheadline_member">Your trading desk is armed and synced. Review live telemetry below or drop straight into active sessions and AI Co-Pilot.</string>
+    <string name="homepage_enter_workspace">Enter Workspace</string>
+    <string name="homepage_open_ai_copilot">AI Co-Pilot</string>
+    <string name="homepage_sign_out">Sign Out</string>
+    <string name="homepage_start_trial">Start 7-Day Trial</string>
+    <string name="homepage_open_studio">Open Strategy Studio</string>
+    <string name="homepage_theme_dark_label">DARK</string>
+    <string name="homepage_theme_light_label">LIGHT</string>
+    <string name="cd_homepage_sign_out">Sign out of TerBet account</string>
 </resources>

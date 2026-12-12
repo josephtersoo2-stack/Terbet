@@ -306,6 +306,33 @@ class CloudRepository(
         return if (fieldMessages.isNotEmpty()) fieldMessages.joinToString("\n") else fallback
     }
 
+    suspend fun fetchAppClientConfig(): Result<AppClientConfigDto> = withContext(Dispatchers.IO) {
+        val baseUrl = resolveBaseUrl()
+        val request = Request.Builder()
+            .url("${baseUrl}app/config/")
+            .get()
+            .build()
+        try {
+            unauthenticatedClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(
+                        IllegalStateException("App config check failed (HTTP ${response.code}).")
+                    )
+                }
+                val parsed = json.decodeFromString<AppClientConfigDto>(raw)
+                preferencesRepository.saveAppClientConfig(
+                    showHomepageOnApp = parsed.showHomepageOnApp,
+                    homepageHeadline = parsed.homepageHeadline,
+                    homepageAnnouncement = parsed.homepageAnnouncement
+                )
+                Result.success(parsed)
+            }
+        } catch (err: Exception) {
+            Result.failure(err)
+        }
+    }
+
     private suspend fun performTokenRefresh(refreshToken: String): TokenRefreshOutcome {
         val baseUrl = resolveBaseUrl()
         val deviceUuid = getDeviceUuid()

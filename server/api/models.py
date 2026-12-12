@@ -9,6 +9,7 @@ from django.db import models
 from django.utils import timezone
 
 OTA_SELECTOR_CACHE_KEY = "ota_selector_latest"
+APP_CLIENT_CONFIG_CACHE_KEY = "app_client_config_v1"
 
 
 class UserProfile(models.Model):
@@ -575,4 +576,48 @@ class AiEpisodicMemory(models.Model):
 
     def __str__(self) -> str:
         return f"{self.user.username} • {self.action_command} ({self.tab_id or 'global'})"
+
+
+class AppClientConfig(models.Model):
+    """Singleton remote UI configuration for the TerBet Android app (e.g. homepage visibility)."""
+
+    show_homepage_on_app = models.BooleanField(
+        default=True,
+        help_text=(
+            "When enabled, displays the interactive TerBet Homepage in the Android app. "
+            "When disabled, the app opens straight into Sign In or the Trading Dashboard."
+        ),
+    )
+    homepage_headline = models.CharField(
+        max_length=120,
+        default="Precision Autonomous Trading Desk",
+        help_text="Primary editorial headline shown on the Android app homepage.",
+    )
+    homepage_announcement = models.CharField(
+        max_length=240,
+        blank=True,
+        default="",
+        help_text="Optional short live ticker notice shown on the Android homepage.",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "App client config"
+        verbose_name_plural = "App client config"
+
+    @classmethod
+    def get_solo(cls) -> "AppClientConfig":
+        obj = cls.objects.order_by("pk").first()
+        if obj is not None:
+            return obj
+        return cls.objects.create()
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        cache.delete(APP_CLIENT_CONFIG_CACHE_KEY)
+
+    def __str__(self) -> str:
+        state = "VISIBLE" if self.show_homepage_on_app else "HIDDEN"
+        return f"App Client Config (Homepage: {state})"
+
 

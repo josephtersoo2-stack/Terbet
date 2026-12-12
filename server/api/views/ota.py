@@ -2,11 +2,17 @@ from django.core.cache import cache
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from api.models import OTA_SELECTOR_CACHE_KEY, AppRelease, OtaSelector
+from api.models import (
+    APP_CLIENT_CONFIG_CACHE_KEY,
+    OTA_SELECTOR_CACHE_KEY,
+    AppClientConfig,
+    AppRelease,
+    OtaSelector,
+)
 from api.permissions import IsActiveSubscriber
 from api.serializers import (
     AppReleaseResponseSerializer,
@@ -14,6 +20,7 @@ from api.serializers import (
 )
 
 OTA_CACHE_TTL_SECONDS = 300
+APP_CONFIG_CACHE_TTL_SECONDS = 30
 
 
 def _get_cached_active_selector() -> dict | None:
@@ -132,3 +139,34 @@ class AppVersionCheckView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+def serialize_app_client_config(cfg: AppClientConfig) -> dict:
+    return {
+        "show_homepage_on_app": bool(cfg.show_homepage_on_app),
+        "homepage_headline": cfg.homepage_headline,
+        "homepage_announcement": cfg.homepage_announcement,
+        "updated_at": cfg.updated_at.isoformat() if cfg.updated_at else None,
+    }
+
+
+class AppClientConfigView(APIView):
+    """Public remote UI configuration endpoint for the TerBet Android app."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    @extend_schema(
+        summary="Fetch remote Android app client UI flags (e.g. show/hide homepage)",
+        responses={200: dict},
+    )
+    def get(self, request):
+        cached = cache.get(APP_CLIENT_CONFIG_CACHE_KEY)
+        if isinstance(cached, dict):
+            return Response(cached, status=status.HTTP_200_OK)
+
+        cfg = AppClientConfig.get_solo()
+        payload = serialize_app_client_config(cfg)
+        cache.set(APP_CLIENT_CONFIG_CACHE_KEY, payload, timeout=APP_CONFIG_CACHE_TTL_SECONDS)
+        return Response(payload, status=status.HTTP_200_OK)
+

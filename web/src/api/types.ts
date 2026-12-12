@@ -356,4 +356,18 @@ export interface AdminAiLogsResponse {
   logs: AdminAiDecisionLog[];
 }
 
+export interface AdminAppClientConfig {
+  show_homepage_on_app: boolean;
+  homepage_headline: string;
+  homepage_announcement: string;
+  updated_at: string | null;
+}
+
+export interface AdminAppClientConfigUpdate {
+  show_homepage_on_app?: boolean;
+  homepage_headline?: string;
+  homepage_announcement?: string;
+}
+
+
 

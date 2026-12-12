@@ -24,6 +24,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from api.models import (
     AiDecisionLog,
     AiPromptConfig,
+    AppClientConfig,
     BotLiveSession,
     CloudBetLedger,
     CloudStrategy,
@@ -51,6 +52,7 @@ from api.serializers import (
 )
 from api.services.entitlement import active_seat_count
 from api.views.auth import _build_user_me_payload
+from api.views.ota import serialize_app_client_config
 from terbet_agent.provider_factory import (
     DEFAULT_TOKENROUTER_BASE_URL,
     ProviderConfigurationError,
@@ -978,4 +980,78 @@ class AdminAiDecisionLogsView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+class AdminAppConfigView(APIView):
+    """Staff-only read & update endpoint for Android app UI flags (show/hide homepage, copy)."""
+
+    permission_classes = [IsAdminUser]
+
+    @extend_schema(
+        summary="Get remote Android app UI configuration (homepage visibility, headline, announcement)",
+        responses={200: dict},
+    )
+    def get(self, request):
+        cfg = AppClientConfig.get_solo()
+        return Response(serialize_app_client_config(cfg), status=status.HTTP_200_OK)
+
+    @extend_schema(
+        summary="Update remote Android app UI configuration (show/hide homepage, headline, announcement)",
+        request=dict,
+        responses={200: dict},
+    )
+    def patch(self, request):
+        if not isinstance(request.data, dict):
+            return Response(
+                {"code": "VALIDATION_ERROR", "detail": "Request body must be a JSON object."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        cfg = AppClientConfig.get_solo()
+        errors: dict[str, str] = {}
+        updated_fields: list[str] = []
+
+        if "show_homepage_on_app" in request.data:
+            raw_flag = request.data["show_homepage_on_app"]
+            if not isinstance(raw_flag, bool):
+                errors["show_homepage_on_app"] = "Must be a boolean."
+            else:
+                cfg.show_homepage_on_app = raw_flag
+                updated_fields.append("show_homepage_on_app")
+
+        if "homepage_headline" in request.data:
+            raw_headline = request.data["homepage_headline"]
+            if not isinstance(raw_headline, str) or not raw_headline.strip():
+                errors["homepage_headline"] = "Headline must be a non-empty string."
+            elif len(raw_headline.strip()) > 120:
+                errors["homepage_headline"] = "Headline must be 120 characters or fewer."
+            else:
+                cfg.homepage_headline = raw_headline.strip()
+                updated_fields.append("homepage_headline")
+
+        if "homepage_announcement" in request.data:
+            raw_notice = request.data["homepage_announcement"]
+            if not isinstance(raw_notice, str):
+                errors["homepage_announcement"] = "Announcement must be a string."
+            elif len(raw_notice.strip()) > 240:
+                errors["homepage_announcement"] = "Announcement must be 240 characters or fewer."
+            else:
+                cfg.homepage_announcement = raw_notice.strip()
+                updated_fields.append("homepage_announcement")
+
+        if errors:
+            return Response(
+                {
+                    "code": "VALIDATION_ERROR",
+                    "detail": "One or more app configuration fields are invalid.",
+                    "errors": errors,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if updated_fields:
+            cfg.save(update_fields=[*updated_fields, "updated_at"])
+
+        return Response(serialize_app_client_config(cfg), status=status.HTTP_200_OK)
+
 

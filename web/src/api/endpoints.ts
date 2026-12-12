@@ -4,6 +4,8 @@ import type {
   AdminAiConfigUpdate,
   AdminAiLiveModelsResponse,
   AdminAiLogsResponse,
+  AdminAppClientConfig,
+  AdminAppClientConfigUpdate,
   AdminLoginResponse,
   AdminUser,
   AnalyticsOverviewResponse,
@@ -146,3 +148,17 @@ export function fetchAdminAiLogs(params?: {
     `/admin-api/ai/logs/${query ? `?${query}` : ''}`
   );
 }
+
+export function fetchAdminAppConfig(): Promise<AdminAppClientConfig> {
+  return apiRequest<AdminAppClientConfig>('/admin-api/app/config/');
+}
+
+export function updateAdminAppConfig(
+  patch: AdminAppClientConfigUpdate
+): Promise<AdminAppClientConfig> {
+  return apiRequest<AdminAppClientConfig>('/admin-api/app/config/', {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+

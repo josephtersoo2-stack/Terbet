@@ -1,5 +1,6 @@
 package com.terbet.feature.auth
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -29,6 +30,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
@@ -85,6 +87,8 @@ fun LoginScreen(
     errorMessage: String?,
     deviceLimitMessage: String?,
     serverBaseUrl: String,
+    initialRegisterMode: Boolean = false,
+    onBackToHomepage: (() -> Unit)? = null,
     onSignIn: (identifier: String, password: String) -> Unit,
     onRegister: (username: String, email: String, password: String, phoneNumber: String) -> Unit = { _, _, _, _ -> },
     onClearError: () -> Unit = {},
@@ -94,7 +98,16 @@ fun LoginScreen(
     val ext = TerBetThemeTokens.colors
     val focusManager = LocalFocusManager.current
 
-    var authMode by remember { mutableStateOf(AuthFormMode.SIGN_IN) }
+    var authMode by remember(initialRegisterMode) {
+        mutableStateOf(if (initialRegisterMode) AuthFormMode.REGISTER else AuthFormMode.SIGN_IN)
+    }
+
+    if (onBackToHomepage != null && deviceLimitMessage == null) {
+        BackHandler(enabled = !isLoading) {
+            onClearError()
+            onBackToHomepage()
+        }
+    }
 
     // Sign-in form state
     var identifier by remember { mutableStateOf("") }
@@ -141,6 +154,35 @@ fun LoginScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            if (onBackToHomepage != null && deviceLimitMessage == null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Start
+                ) {
+                    TextButton(
+                        onClick = {
+                            onClearError()
+                            onBackToHomepage()
+                        },
+                        enabled = !isLoading,
+                        modifier = Modifier.testTag("login_back_to_homepage")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(id = R.string.cd_navigate_back),
+                            tint = ext.textSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(id = R.string.homepage_back_button),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = ext.textSecondary
+                        )
+                    }
+                }
+            }
+
             TerBetBrandLogo(size = 64.dp)
 
             Column(

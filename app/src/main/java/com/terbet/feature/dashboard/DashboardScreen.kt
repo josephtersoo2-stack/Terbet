@@ -86,7 +86,8 @@ fun DashboardScreen(
     onOpenSportsbook: (SportsbookSiteEntity) -> Unit,
     onAddCustomSite: (String, String) -> String?,
     onOpenBrowserTab: (String) -> Unit,
-    onDownloadAndInstallUpdate: () -> Unit = {}
+    onDownloadAndInstallUpdate: () -> Unit = {},
+    onOpenHomepage: (() -> Unit)? = null
 ) {
     val ext = TerBetThemeTokens.colors
     val dailyTarget = state.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }
@@ -119,14 +120,32 @@ fun DashboardScreen(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = if (onOpenHomepage != null) {
+                        Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onOpenHomepage)
+                            .padding(end = 6.dp)
+                            .testTag("dashboard_open_homepage_button")
+                    } else {
+                        Modifier
+                    }
                 ) {
                     TerBetBrandLogo(size = 34.dp)
-                    Text(
-                        text = stringResource(id = R.string.dashboard_title),
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = ext.textPrimary
-                    )
+                    Column {
+                        Text(
+                            text = stringResource(id = R.string.dashboard_title),
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = ext.textPrimary
+                        )
+                        if (onOpenHomepage != null) {
+                            Text(
+                                text = stringResource(id = R.string.dashboard_view_homepage_hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.profitEmerald
+                            )
+                        }
+                    }
                 }
 
                 Row(

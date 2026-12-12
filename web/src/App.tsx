@@ -16,6 +16,7 @@ import {
   Menu,
   Radio,
   ShieldCheck,
+  Smartphone,
   X,
 } from 'lucide-react';
 
@@ -31,6 +32,7 @@ import { RelayDiagnosticsModal } from './components/RelayDiagnosticsModal';
 import { useAblyFleet, type RelayConnectionState } from './hooks/useAblyFleet';
 import { AiSettingsPage } from './pages/AiSettingsPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
+import { AppConfigPage } from './pages/AppConfigPage';
 import { FleetMonitorPage } from './pages/FleetMonitorPage';
 import { LoginPage } from './pages/LoginPage';
 import { UserDetailPage } from './pages/UserDetailPage';
@@ -169,6 +171,10 @@ function AuthenticatedShell({
             <Bot className="h-4 w-4" />
             AI Settings &amp; Models
           </NavLink>
+          <NavLink to="/app-config" className={navLinkClass} onClick={() => setSidebarOpen(false)}>
+            <Smartphone className="h-4 w-4" />
+            App Homepage &amp; UI
+          </NavLink>
           <a
             href={`${API_ORIGIN}/admin/`}
             target="_blank"
@@ -226,6 +232,7 @@ function AuthenticatedShell({
             <Route path="/users/:userId" element={<UserDetailPage />} />
             <Route path="/analytics" element={<AnalyticsPage />} />
             <Route path="/ai-settings" element={<AiSettingsPage />} />
+            <Route path="/app-config" element={<AppConfigPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </main>

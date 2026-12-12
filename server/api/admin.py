@@ -10,6 +10,7 @@ from api.models import (
     AiDecisionLog,
     AiEpisodicMemory,
     AiPromptConfig,
+    AppClientConfig,
     AppRelease,
     BotLiveSession,
     CloudBetLedger,
@@ -504,4 +505,35 @@ class AiEpisodicMemoryAdmin(ModelAdmin):
     list_filter = ("action_command",)
     search_fields = ("user__username", "tab_id", "action_command", "reason")
     readonly_fields = ("id", "created_at")
+
+
+@admin.register(AppClientConfig)
+class AppClientConfigAdmin(ModelAdmin):
+    list_display = (
+        "show_homepage_on_app",
+        "homepage_headline",
+        "homepage_announcement",
+        "updated_at",
+    )
+    readonly_fields = ("updated_at",)
+    fieldsets = (
+        (
+            "Android App Homepage Visibility",
+            {
+                "fields": (
+                    "show_homepage_on_app",
+                    "homepage_headline",
+                    "homepage_announcement",
+                    "updated_at",
+                )
+            },
+        ),
+    )
+
+    def has_add_permission(self, request) -> bool:
+        return not AppClientConfig.objects.exists()
+
+    def has_delete_permission(self, request, obj=None) -> bool:
+        return False
+
 

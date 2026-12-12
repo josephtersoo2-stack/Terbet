@@ -329,15 +329,20 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // Refresh AI quota on startup when authenticated
+        // Refresh AI quota on startup when authenticated, and fetch remote homepage visibility config
         viewModelScope.launch(Dispatchers.IO) {
+            container.cloudRepository.fetchAppClientConfig()
             if (container.tokenVault.authState.value is AuthState.Authenticated) {
                 container.cloudRepository.fetchAgentQuota().onSuccess { _agentQuota.value = it }
             }
         }
     }
 
-
+    fun refreshAppClientConfig() {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.cloudRepository.fetchAppClientConfig()
+        }
+    }
 
     fun refreshSystemHealth() {
         _health.value = container.systemHealthManager.checkHealth()

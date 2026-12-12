@@ -6,6 +6,7 @@ from api.views.admin_api import (
     AdminAiLiveModelsView,
     AdminAnalyticsCsvExportView,
     AdminAnalyticsOverviewView,
+    AdminAppConfigView,
     AdminDeviceCommandView,
     AdminFleetListView,
     AdminLoginView,
@@ -26,7 +27,7 @@ from api.views.files import (
     UserPrivateFileListUploadView,
 )
 from api.views.health import HealthCheckView
-from api.views.ota import AppVersionCheckView, LatestOtaSelectorView
+from api.views.ota import AppClientConfigView, AppVersionCheckView, LatestOtaSelectorView
 from api.views.realtime import (
     RealtimeEventView,
     RealtimeHeartbeatView,
@@ -45,6 +46,7 @@ urlpatterns = [
     path("sync/restore/", SyncRestoreView.as_view(), name="sync-restore"),
     path("selectors/latest/", LatestOtaSelectorView.as_view(), name="selectors-latest"),
     path("app/version/", AppVersionCheckView.as_view(), name="app-version"),
+    path("app/config/", AppClientConfigView.as_view(), name="app-config"),
     path("logs/exception/", ExceptionIngestView.as_view(), name="logs-exception"),
     path("files/", UserPrivateFileListUploadView.as_view(), name="files-list-upload"),
     path(
@@ -103,6 +105,11 @@ urlpatterns = [
         "admin-api/ai/logs/",
         AdminAiDecisionLogsView.as_view(),
         name="admin-ai-logs",
+    ),
+    path(
+        "admin-api/app/config/",
+        AdminAppConfigView.as_view(),
+        name="admin-app-config",
     ),
     # Phase 6C: Autonomous Backend AI Agent Harness
     path("agent/plan/", AgentPlanView.as_view(), name="agent-plan"),

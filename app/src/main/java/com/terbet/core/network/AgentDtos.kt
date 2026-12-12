@@ -304,3 +304,12 @@ data class AgentChatResponseDto(
     val usage: AgentUsageDto? = null,
     val quota: AgentQuotaDto? = null
 )
+
+@Serializable
+data class AppClientConfigDto(
+    @SerialName("show_homepage_on_app") val showHomepageOnApp: Boolean = true,
+    @SerialName("homepage_headline") val homepageHeadline: String = "Precision Autonomous Trading Desk",
+    @SerialName("homepage_announcement") val homepageAnnouncement: String = "",
+    @SerialName("updated_at") val updatedAt: String? = null
+)
+

@@ -328,3 +328,52 @@ def test_admin_realtime_health_endpoint_staff_only(
     assert data["ably_exchange_ok"] is False
 
 
+@pytest.mark.django_db
+def test_app_client_config_public_read_and_staff_toggle(
+    api_client,
+    staff_admin,
+    make_subscriber,
+):
+    subscriber, _ = make_subscriber("cfg_sub")
+
+    # Public GET works unauthenticated and defaults to showing homepage
+    public_resp = api_client.get("/terbet-api/v1/app/config/")
+    assert public_resp.status_code == 200
+    assert public_resp.json()["show_homepage_on_app"] is True
+
+    # Non-staff cannot read or mutate admin app config
+    api_client.force_authenticate(user=subscriber)
+    assert api_client.get("/terbet-api/v1/admin-api/app/config/").status_code == 403
+    assert (
+        api_client.patch(
+            "/terbet-api/v1/admin-api/app/config/",
+            {"show_homepage_on_app": False},
+            format="json",
+        ).status_code
+        == 403
+    )
+
+    # Staff admin can toggle homepage off and update copy; cache invalidates immediately
+    api_client.force_authenticate(user=staff_admin)
+    patch_resp = api_client.patch(
+        "/terbet-api/v1/admin-api/app/config/",
+        {
+            "show_homepage_on_app": False,
+            "homepage_headline": "TerBet Quant Desk",
+            "homepage_announcement": "Live WAT Risk Shield Active",
+        },
+        format="json",
+    )
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["show_homepage_on_app"] is False
+    assert patch_resp.json()["homepage_headline"] == "TerBet Quant Desk"
+    assert patch_resp.json()["homepage_announcement"] == "Live WAT Risk Shield Active"
+
+    api_client.force_authenticate(user=None)
+    updated_public = api_client.get("/terbet-api/v1/app/config/")
+    assert updated_public.status_code == 200
+    assert updated_public.json()["show_homepage_on_app"] is False
+    assert updated_public.json()["homepage_headline"] == "TerBet Quant Desk"
+
+
+

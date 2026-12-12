@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -34,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.NavHost
@@ -54,6 +56,7 @@ import com.terbet.feature.auth.LoginScreen
 import com.terbet.feature.autopilot.AutopilotSettingsScreen
 import com.terbet.feature.browser.BrowserScreen
 import com.terbet.feature.dashboard.DashboardScreen
+import com.terbet.feature.home.HomepageScreen
 import com.terbet.feature.security.AppLockScreen
 import com.terbet.feature.security.OledShieldOverlay
 import com.terbet.feature.strategy.StrategyStudioScreen
@@ -138,6 +141,18 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
+            val isDarkTheme = when (state.preferences.themeMode) {
+                com.terbet.core.model.ThemeMode.DARK -> true
+                com.terbet.core.model.ThemeMode.LIGHT -> false
+                com.terbet.core.model.ThemeMode.SYSTEM -> androidx.compose.foundation.isSystemInDarkTheme()
+            }
+
+            LaunchedEffect(isDarkTheme) {
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                controller.isAppearanceLightStatusBars = !isDarkTheme
+                controller.isAppearanceLightNavigationBars = !isDarkTheme
+            }
+
             TerBetTheme(themeMode = state.preferences.themeMode) {
                 TerBetRootHost(
                     state = state,
@@ -174,6 +189,7 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshSystemHealth()
+        viewModel.refreshAppClientConfig()
     }
 }
 
@@ -191,6 +207,30 @@ private fun TerBetRootHost(
     val snackbarHostState = remember { SnackbarHostState() }
     var openAntiKillWizardOnSettings by remember { mutableStateOf(false) }
     var focusedStrategyId by remember { mutableStateOf<String?>(null) }
+
+    // Backend-controlled Homepage state:
+    // - When showHomepageOnApp == true: starts on Homepage (unless coming straight out of Login/Register)
+    // - When showHomepageOnApp == false: Homepage is completely hidden everywhere
+    val isUnauthenticated = state.authState is AuthState.Unauthenticated
+    val isDeviceLimitBlocked = state.authState is AuthState.DeviceLimitBlocked
+    val homepageAllowed = state.preferences.showHomepageOnApp
+    var showGuestAuthForm by remember { mutableStateOf(false) }
+    var guestAuthRegisterInitially by remember { mutableStateOf(false) }
+    var viewingMemberHomepage by remember { mutableStateOf(true) }
+    var pendingMemberDestination by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(state.authState) {
+        if (state.authState is AuthState.Authenticated || state.authState is AuthState.SubscriptionExpired) {
+            // If user just completed sign-in/registration from LoginScreen, land straight in Workspace
+            if (showGuestAuthForm) {
+                viewingMemberHomepage = false
+                showGuestAuthForm = false
+            }
+        } else if (state.authState is AuthState.Unauthenticated) {
+            // Reset member homepage flag for next login & return guest to Homepage if allowed
+            viewingMemberHomepage = true
+        }
+    }
 
     LaunchedEffect(state.syncFeedbackMessage) {
         state.syncFeedbackMessage?.let { msg ->
@@ -232,8 +272,8 @@ private fun TerBetRootHost(
         }
     }
 
-    // Phase 6D Multi-User Auth Gate: Require verified TerBet JWT login before entering main workspace
-    if (state.authState is AuthState.Unauthenticated || state.authState is AuthState.DeviceLimitBlocked) {
+    // 1. Device-limit blocked state always shows the resolution screen
+    if (isDeviceLimitBlocked) {
         val blockedMsg = (state.authState as? AuthState.DeviceLimitBlocked)?.message
         LoginScreen(
             isLoading = state.loginLoading,
@@ -249,6 +289,116 @@ private fun TerBetRootHost(
             }
         )
         return
+    }
+
+    // 2. Unauthenticated flow: show Homepage if enabled by backend and user hasn't opened Sign In / Register yet
+    if (isUnauthenticated) {
+        if (homepageAllowed && !showGuestAuthForm) {
+            HomepageScreen(
+                state = state,
+                onToggleTheme = viewModel::cycleThemeQuick,
+                onOpenSignIn = {
+                    guestAuthRegisterInitially = false
+                    showGuestAuthForm = true
+                },
+                onOpenRegister = {
+                    guestAuthRegisterInitially = true
+                    showGuestAuthForm = true
+                },
+                onEnterWorkspace = {
+                    guestAuthRegisterInitially = false
+                    showGuestAuthForm = true
+                },
+                onOpenBrowser = {
+                    guestAuthRegisterInitially = false
+                    showGuestAuthForm = true
+                },
+                onOpenStrategies = {
+                    guestAuthRegisterInitially = false
+                    showGuestAuthForm = true
+                },
+                onOpenTargets = {
+                    guestAuthRegisterInitially = false
+                    showGuestAuthForm = true
+                },
+                onOpenAgentConsole = {
+                    guestAuthRegisterInitially = false
+                    showGuestAuthForm = true
+                },
+                onSignOut = {}
+            )
+            return
+        }
+
+        LoginScreen(
+            isLoading = state.loginLoading,
+            errorMessage = state.loginError,
+            deviceLimitMessage = null,
+            serverBaseUrl = state.preferences.cloudBaseUrl,
+            initialRegisterMode = guestAuthRegisterInitially,
+            onBackToHomepage = if (homepageAllowed) {
+                { showGuestAuthForm = false }
+            } else {
+                null
+            },
+            onSignIn = { identifier, password -> viewModel.signIn(identifier, password, null) },
+            onRegister = viewModel::register,
+            onClearError = viewModel::clearAuthError,
+            onRetryAfterDeviceLimit = viewModel::clearDeviceLimitState,
+            onUpdateServerUrl = { newUrl ->
+                viewModel.saveCloudSettings(newUrl, state.preferences.provisioningKey)
+            }
+        )
+        return
+    }
+
+    // 3. Authenticated flow: show auth-aware Member Homepage when enabled by backend & active
+    if (homepageAllowed && viewingMemberHomepage && state.lockState != LockState.LOCKED && !state.oledDimActive) {
+        BackHandler {
+            viewingMemberHomepage = false
+        }
+        HomepageScreen(
+            state = state,
+            onToggleTheme = viewModel::cycleThemeQuick,
+            onOpenSignIn = {},
+            onOpenRegister = {},
+            onEnterWorkspace = {
+                pendingMemberDestination = "home"
+                viewingMemberHomepage = false
+            },
+            onOpenBrowser = {
+                pendingMemberDestination = "browser"
+                viewingMemberHomepage = false
+            },
+            onOpenStrategies = {
+                pendingMemberDestination = "strategies"
+                viewingMemberHomepage = false
+            },
+            onOpenTargets = {
+                pendingMemberDestination = "targets"
+                viewingMemberHomepage = false
+            },
+            onOpenAgentConsole = {
+                pendingMemberDestination = "agent_chat"
+                viewingMemberHomepage = false
+            },
+            onSignOut = {
+                showGuestAuthForm = false
+                pendingMemberDestination = null
+                viewModel.signOut()
+            }
+        )
+        return
+    }
+
+    LaunchedEffect(pendingMemberDestination) {
+        val target = pendingMemberDestination ?: return@LaunchedEffect
+        if (target == "agent_chat") {
+            navController.navigate(RouteAgentChat)
+        } else {
+            navigateToTab(target)
+        }
+        pendingMemberDestination = null
     }
 
     val isAgentChatRoute = currentRouteName.contains("RouteAgentChat")
@@ -300,6 +450,11 @@ private fun TerBetRootHost(
                         },
                         onDownloadAndInstallUpdate = {
                             viewModel.downloadAndInstallApkUpdate(onLaunchApkInstaller)
+                        },
+                        onOpenHomepage = if (homepageAllowed) {
+                            { viewingMemberHomepage = true }
+                        } else {
+                            null
                         }
                     )
                 }
