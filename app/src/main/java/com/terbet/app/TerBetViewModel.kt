@@ -1385,6 +1385,46 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun register(
+        username: String,
+        email: String,
+        password: String,
+        phoneNumber: String
+    ) = viewModelScope.launch {
+        _loginLoading.value = true
+        _loginError.value = null
+        when (val outcome = container.cloudRepository.register(username, email, password, phoneNumber)) {
+            is LoginOutcome.Success -> {
+                _loginLoading.value = false
+                _loginError.value = null
+                container.realtimeManager.connectIfAuthenticated()
+                container.cloudRepository.fetchAgentQuota().onSuccess { _agentQuota.value = it }
+                CloudSyncWorker.enqueueImmediate(app)
+                _syncFeedback.value = "Account created! Welcome, ${outcome.session.username}"
+            }
+            is LoginOutcome.DeviceLimitBlocked -> {
+                _loginLoading.value = false
+                _loginError.value = outcome.detail
+            }
+            is LoginOutcome.SubscriptionRequired -> {
+                _loginLoading.value = false
+                _loginError.value = outcome.detail
+            }
+            is LoginOutcome.InvalidCredentials -> {
+                _loginLoading.value = false
+                _loginError.value = outcome.detail
+            }
+            is LoginOutcome.NetworkError -> {
+                _loginLoading.value = false
+                _loginError.value = outcome.detail
+            }
+        }
+    }
+
+    fun clearAuthError() {
+        _loginError.value = null
+    }
+
     fun clearDeviceLimitState() {
         container.tokenVault.clearSession()
         _loginError.value = null

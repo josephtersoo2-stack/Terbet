@@ -18,6 +18,18 @@ data class LoginRequestDto(
 )
 
 @Serializable
+data class RegisterRequestDto(
+    val username: String,
+    val email: String,
+    val password: String,
+    @SerialName("phone_number") val phoneNumber: String = "",
+    @SerialName("device_uuid") val deviceUuid: String,
+    @SerialName("device_model") val deviceModel: String = "",
+    @SerialName("android_version") val androidVersion: String = "",
+    @SerialName("app_version_code") val appVersionCode: Int = 1
+)
+
+@Serializable
 data class SubscriptionSummaryDto(
     @SerialName("plan_name") val planName: String = "Pro",
     val status: String = "ACTIVE",

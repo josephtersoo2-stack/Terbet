@@ -22,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -177,7 +178,7 @@ class CloudRepository(
                 }
 
                 val err = runCatching { json.decodeFromString<ApiErrorDto>(raw) }.getOrNull()
-                val detail = err?.detail ?: err?.error ?: "Sign-in failed (HTTP ${response.code})."
+                val detail = extractApiErrorMessage(raw, "Sign-in failed (HTTP ${response.code}).")
                 when {
                     response.code == 403 && err?.code == "DEVICE_LIMIT_REACHED" -> {
                         val msg = "This subscription is already bound to another Android device. Contact admin to reset your device binding."
@@ -198,6 +199,111 @@ class CloudRepository(
         } catch (err: Exception) {
             LoginOutcome.NetworkError(err.message ?: "Unable to reach TerBet server. Check your internet connection.")
         }
+    }
+
+    suspend fun register(
+        username: String,
+        email: String,
+        password: String,
+        phoneNumber: String = ""
+    ): LoginOutcome = withContext(Dispatchers.IO) {
+        val cleanUsername = username.trim()
+        val cleanEmail = email.trim().lowercase(Locale.US)
+        val cleanPhone = phoneNumber.trim()
+
+        if (cleanUsername.length < 3) {
+            return@withContext LoginOutcome.InvalidCredentials("Username must be at least 3 characters.")
+        }
+        if (!cleanEmail.contains("@") || !cleanEmail.contains(".")) {
+            return@withContext LoginOutcome.InvalidCredentials("Enter a valid email address.")
+        }
+        if (password.length < 8) {
+            return@withContext LoginOutcome.InvalidCredentials("Password must be at least 8 characters.")
+        }
+
+        val baseUrl = resolveBaseUrl()
+        val deviceUuid = getDeviceUuid()
+
+        val payload = RegisterRequestDto(
+            username = cleanUsername,
+            email = cleanEmail,
+            password = password,
+            phoneNumber = cleanPhone,
+            deviceUuid = deviceUuid,
+            deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+            androidVersion = Build.VERSION.RELEASE ?: "unknown",
+            appVersionCode = BuildConfig.VERSION_CODE
+        )
+
+        val request = Request.Builder()
+            .url("${baseUrl}auth/register/")
+            .post(json.encodeToString(payload).toRequestBody(jsonMediaType))
+            .header("X-Device-UUID", deviceUuid)
+            .build()
+
+        try {
+            unauthenticatedClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (response.isSuccessful) {
+                    val parsed = json.decodeFromString<LoginResponseDto>(raw)
+                    val session = mapUserToSession(parsed.user, parsed.offlineEntitlementToken)
+                    tokenVault.saveLoginSession(
+                        accessToken = parsed.access,
+                        refreshToken = parsed.refresh,
+                        offlineEntitlementToken = parsed.offlineEntitlementToken,
+                        session = session
+                    )
+                    return@withContext LoginOutcome.Success(session)
+                }
+
+                val err = runCatching { json.decodeFromString<ApiErrorDto>(raw) }.getOrNull()
+                val detail = extractApiErrorMessage(raw, "Registration failed (HTTP ${response.code}).")
+                when {
+                    response.code == 403 && err?.code == "DEVICE_LIMIT_REACHED" -> {
+                        val msg = "This device cannot be bound right now. Contact admin for assistance."
+                        tokenVault.markDeviceLimitBlocked(msg)
+                        LoginOutcome.DeviceLimitBlocked(msg)
+                    }
+                    response.code == 403 && err?.code == "SEAT_CAP_EXCEEDED" -> {
+                        LoginOutcome.SubscriptionRequired(detail)
+                    }
+                    response.code == 400 -> {
+                        LoginOutcome.InvalidCredentials(detail)
+                    }
+                    else -> {
+                        LoginOutcome.NetworkError(detail)
+                    }
+                }
+            }
+        } catch (err: Exception) {
+            LoginOutcome.NetworkError(err.message ?: "Unable to reach TerBet server. Check your internet connection.")
+        }
+    }
+
+    private fun extractApiErrorMessage(raw: String, fallback: String): String {
+        if (raw.isBlank()) return fallback
+        val parsedObj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+            ?: return fallback
+
+        val direct = parsedObj["detail"]?.jsonPrimitive?.contentOrNull
+            ?: parsedObj["error"]?.jsonPrimitive?.contentOrNull
+        if (!direct.isNullOrBlank()) return direct
+
+        // Parse DRF field-level validation errors e.g. {"password": ["This password is too common."]}
+        val fieldMessages = mutableListOf<String>()
+        for ((key, value) in parsedObj) {
+            if (key == "code") continue
+            val text = when (value) {
+                is JsonArray -> value.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.joinToString(" ")
+                is JsonPrimitive -> value.contentOrNull.orEmpty()
+                else -> ""
+            }.trim()
+            if (text.isNotEmpty()) {
+                val label = key.replace("_", " ").replaceFirstChar { it.uppercaseChar() }
+                fieldMessages += if (key == "non_field_errors") text else "$label: $text"
+            }
+        }
+        return if (fieldMessages.isNotEmpty()) fieldMessages.joinToString("\n") else fallback
     }
 
     private suspend fun performTokenRefresh(refreshToken: String): TokenRefreshOutcome {

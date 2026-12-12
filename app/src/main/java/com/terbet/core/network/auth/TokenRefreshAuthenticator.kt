@@ -48,7 +48,7 @@ class TokenRefreshAuthenticator(
 
         // Never attempt recursive refresh on auth endpoints themselves
         val path = response.request.url.encodedPath
-        if (path.endsWith("/auth/login/") || path.endsWith("/auth/refresh/")) {
+        if (path.endsWith("/auth/login/") || path.endsWith("/auth/register/") || path.endsWith("/auth/refresh/")) {
             return null
         }
 

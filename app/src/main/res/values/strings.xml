@@ -45,6 +45,19 @@
     <string name="login_cta">Sign In</string>
     <string name="login_signing_in">Signing In…</string>
     <string name="login_device_binding_notice">Device-bound license • Hardware Keystore encrypted</string>
+    <string name="auth_mode_sign_in">Sign In</string>
+    <string name="auth_mode_register">Create Account</string>
+    <string name="register_title">Create Your Account</string>
+    <string name="register_subtitle">Start a 7-day trial with AI autopilot and encrypted cloud sync</string>
+    <string name="register_username_label">Username</string>
+    <string name="register_email_label">Email Address</string>
+    <string name="register_phone_label">Phone Number (Optional)</string>
+    <string name="register_confirm_password_label">Confirm Password</string>
+    <string name="register_password_hint">At least 8 characters</string>
+    <string name="register_password_mismatch">Passwords do not match</string>
+    <string name="register_cta">Create Account</string>
+    <string name="register_creating_account">Creating Account…</string>
+    <string name="register_trial_notice">Includes 7-day trial • Instant device activation</string>
 
     <string name="agent_console_title">AI Agent Console</string>
     <string name="agent_console_subtitle">Autonomous Strategy Planner &amp; Live Tab Co-Pilot</string>

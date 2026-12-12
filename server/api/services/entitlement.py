@@ -116,16 +116,25 @@ def _signing_secret_bytes() -> bytes:
     return str(secret).encode("utf-8")
 
 
-def issue_offline_grace_token(user, subscription: UserSubscription) -> str:
+def issue_offline_grace_token(user, subscription: UserSubscription | None) -> str:
     """Generate an HMAC-SHA256 signed compact token valid for 24h offline grace."""
     now = timezone.now()
     expires_at = now + timedelta(hours=OFFLINE_GRACE_HOURS)
+    if subscription is not None:
+        sub_status = subscription.status
+        ai_limit = subscription.plan.ai_daily_call_limit
+    elif getattr(user, "is_staff", False) or getattr(user, "is_superuser", False):
+        sub_status = "ACTIVE"
+        ai_limit = 500
+    else:
+        sub_status = "EXPIRED"
+        ai_limit = 0
     payload = {
         "user_id": user.pk,
-        "status": subscription.status,
+        "status": sub_status,
         "issued_at": int(now.timestamp()),
         "expires_at": int(expires_at.timestamp()),
-        "ai_daily_call_limit": subscription.plan.ai_daily_call_limit,
+        "ai_daily_call_limit": ai_limit,
     }
     payload_bytes = json.dumps(
         payload,
@@ -183,7 +192,11 @@ def bind_or_verify_device(
     """Bind or update a device while strictly enforcing subscription.plan.max_devices."""
     meta = meta or {}
     sub = subscription or getattr(user, "subscription", None)
-    max_devices = sub.plan.max_devices if sub is not None else 1
+    is_admin = bool(getattr(user, "is_staff", False) or getattr(user, "is_superuser", False))
+    if sub is not None:
+        max_devices = max(sub.plan.max_devices, 5) if is_admin else sub.plan.max_devices
+    else:
+        max_devices = 5 if is_admin else 1
 
     existing = UserDevice.objects.filter(user=user, device_uuid=device_uuid).first()
     if existing is not None:

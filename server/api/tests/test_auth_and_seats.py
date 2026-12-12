@@ -155,23 +155,11 @@ def test_offline_grace_token_validates_and_rejects_tampering(make_subscriber):
 
 
 @pytest.mark.django_db
-def test_refresh_and_me_and_provisioning_key(api_client, make_subscriber, settings):
+def test_refresh_and_me_without_provisioning_key_header(api_client, make_subscriber, settings):
     settings.PROVISIONING_KEY = "terbet-prov-secret"
     make_subscriber("alpha_trader", password="Password1234!")
 
-    # Missing provisioning key -> 403
-    blocked = api_client.post(
-        "/terbet-api/v1/auth/login/",
-        {
-            "email": "alpha_trader@terbet.test",
-            "password": "Password1234!",
-            "device_uuid": "dev-alpha-1",
-        },
-        format="json",
-    )
-    assert blocked.status_code == 403
-
-    # Valid provisioning key -> 200
+    # Subscribers can sign in directly from the mobile app without needing a hardcoded provisioning key
     login_resp = api_client.post(
         "/terbet-api/v1/auth/login/",
         {
@@ -180,7 +168,6 @@ def test_refresh_and_me_and_provisioning_key(api_client, make_subscriber, settin
             "device_uuid": "dev-alpha-1",
         },
         format="json",
-        HTTP_X_PROVISIONING_KEY="terbet-prov-secret",
     )
     assert login_resp.status_code == 200
     tokens = login_resp.json()
@@ -208,3 +195,74 @@ def test_refresh_and_me_and_provisioning_key(api_client, make_subscriber, settin
     assert refreshed["refresh"] != tokens["refresh"]
     claims = verify_offline_grace_token(refreshed["offline_entitlement_token"])
     assert claims["status"] == "ACTIVE"
+
+
+@pytest.mark.django_db
+def test_staff_admin_can_login_without_subscription(api_client, settings):
+    settings.PROVISIONING_KEY = "configured-prod-secret"
+    User.objects.create_superuser(
+        username="admin_tester",
+        email="admin_tester@terbet.test",
+        password="AdminStrongPassword123!",
+    )
+
+    resp = api_client.post(
+        "/terbet-api/v1/auth/login/",
+        {
+            "username": "admin_tester",
+            "password": "AdminStrongPassword123!",
+            "device_uuid": "admin-pixel-01",
+            "device_model": "Pixel 9",
+        },
+        format="json",
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "access" in body
+    assert "refresh" in body
+    assert body["user"]["is_superuser"] is True
+    assert body["user"]["subscription"]["status"] == "ACTIVE"
+    claims = verify_offline_grace_token(body["offline_entitlement_token"])
+    assert claims["status"] == "ACTIVE"
+
+
+@pytest.mark.django_db
+def test_register_creates_trial_binds_device_and_rejects_duplicates(api_client, pro_plan):
+    resp = api_client.post(
+        "/terbet-api/v1/auth/register/",
+        {
+            "username": "new_trader_01",
+            "email": "NewTrader01@TerBet.Test",
+            "password": "SafePassword2026!",
+            "phone_number": "+2348012345678",
+            "device_uuid": "reg-device-001",
+            "device_model": "Samsung S24",
+            "android_version": "15",
+            "app_version_code": 1,
+        },
+        format="json",
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert "access" in body
+    assert "refresh" in body
+    assert body["user"]["username"] == "new_trader_01"
+    assert body["user"]["email"] == "newtrader01@terbet.test"
+    assert body["user"]["is_staff"] is False
+    assert body["user"]["subscription"]["status"] == "ACTIVE"
+    assert len(body["user"]["devices"]) == 1
+
+    # Duplicate email rejected with 400 EMAIL_TAKEN
+    dup_email = api_client.post(
+        "/terbet-api/v1/auth/register/",
+        {
+            "username": "another_user",
+            "email": "newtrader01@terbet.test",
+            "password": "SafePassword2026!",
+            "device_uuid": "reg-device-002",
+        },
+        format="json",
+    )
+    assert dup_email.status_code == 400
+    assert dup_email.json()["code"] == "EMAIL_TAKEN"
+

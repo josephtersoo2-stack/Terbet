@@ -241,6 +241,8 @@ private fun TerBetRootHost(
             deviceLimitMessage = blockedMsg,
             serverBaseUrl = state.preferences.cloudBaseUrl,
             onSignIn = { identifier, password -> viewModel.signIn(identifier, password, null) },
+            onRegister = viewModel::register,
+            onClearError = viewModel::clearAuthError,
             onRetryAfterDeviceLimit = viewModel::clearDeviceLimitState,
             onUpdateServerUrl = { newUrl ->
                 viewModel.saveCloudSettings(newUrl, state.preferences.provisioningKey)

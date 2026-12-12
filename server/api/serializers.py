@@ -1,3 +1,7 @@
+import re
+
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 
 from api.models import (
@@ -45,6 +49,35 @@ class LoginRequestSerializer(serializers.Serializer):
         attrs["username"] = username
         attrs["email"] = email
         return attrs
+
+
+class RegisterRequestSerializer(serializers.Serializer):
+    username = serializers.CharField(min_length=3, max_length=150)
+    email = serializers.EmailField()
+    password = serializers.CharField(min_length=8, write_only=True, trim_whitespace=False)
+    phone_number = serializers.CharField(max_length=32, required=False, allow_blank=True, default="")
+    device_uuid = serializers.CharField(max_length=64)
+    device_model = serializers.CharField(max_length=128, required=False, allow_blank=True, default="")
+    android_version = serializers.CharField(max_length=32, required=False, allow_blank=True, default="")
+    app_version_code = serializers.IntegerField(min_value=1, required=False, default=1)
+
+    def validate_username(self, value: str) -> str:
+        cleaned = value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{3,150}", cleaned):
+            raise serializers.ValidationError(
+                "Username may only contain letters, numbers, underscores, dots, and hyphens."
+            )
+        return cleaned
+
+    def validate_email(self, value: str) -> str:
+        return value.strip().lower()
+
+    def validate_password(self, value: str) -> str:
+        try:
+            validate_password(value)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(" ".join(exc.messages))
+        return value
 
 
 class UserDeviceSerializer(serializers.ModelSerializer):

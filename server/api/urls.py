@@ -20,7 +20,7 @@ from api.views.agent import (
     AgentQuotaView,
     AgentVisionView,
 )
-from api.views.auth import LoginView, MeView, RefreshView
+from api.views.auth import LoginView, MeView, RefreshView, RegisterView
 from api.views.files import (
     UserPrivateFileDownloadDeleteView,
     UserPrivateFileListUploadView,
@@ -37,6 +37,7 @@ from api.views.telemetry import ExceptionIngestView
 
 urlpatterns = [
     path("health/", HealthCheckView.as_view(), name="health"),
+    path("auth/register/", RegisterView.as_view(), name="auth-register"),
     path("auth/login/", LoginView.as_view(), name="auth-login"),
     path("auth/refresh/", RefreshView.as_view(), name="auth-refresh"),
     path("auth/me/", MeView.as_view(), name="auth-me"),
