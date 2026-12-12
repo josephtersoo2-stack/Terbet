@@ -421,6 +421,7 @@ def run_offline_eval_replay(
         for name, snap, meta in raw_cases
     ]
     dataset = Dataset(
+        name="terbet_mid_game_replay",
         cases=eval_cases,
         evaluators=[SchemaValidityEvaluator(), RiskSafetyEvaluator()],
     )

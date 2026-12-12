@@ -484,10 +484,17 @@ def extract_usage_and_cost(result: Any, default_model_name: str) -> UsageMetrics
     prompt_tokens = 0
     completion_tokens = 0
 
-    usage_fn = getattr(result, "usage", None)
-    if callable(usage_fn):
+    usage_attr = getattr(result, "usage", None)
+    if usage_attr is not None:
         try:
-            usage = usage_fn()
+            if (
+                callable(usage_attr)
+                and not hasattr(usage_attr, "input_tokens")
+                and not hasattr(usage_attr, "request_tokens")
+            ):
+                usage = usage_attr()
+            else:
+                usage = usage_attr
             raw_in = getattr(usage, "input_tokens", None)
             if raw_in is None:
                 raw_in = getattr(usage, "request_tokens", 0)
@@ -497,7 +504,7 @@ def extract_usage_and_cost(result: Any, default_model_name: str) -> UsageMetrics
             prompt_tokens = max(0, int(raw_in or 0))
             completion_tokens = max(0, int(raw_out or 0))
         except Exception:
-            logger.debug("Unable to read RunResult.usage()", exc_info=True)
+            logger.debug("Unable to read RunResult.usage", exc_info=True)
 
     reported_cost, actual_model = _extract_provider_reported_cost(result)
     model_used = actual_model or default_model_name
