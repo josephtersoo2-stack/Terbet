@@ -3,13 +3,10 @@ deployment:
   tasks:
     - export APP_DIR=/home/tersoona/terbet-api
     - export ADMIN_WEB_DIR=/home/tersoona/admin.tersoo.name.ng
-    - export VENV_BIN=/home/tersoona/virtualenv/terbet-api/3.12/bin
-    - /bin/mkdir -p "$APP_DIR/tmp" /home/tersoona/terbet-private-media "$ADMIN_WEB_DIR"
-    # 1. Deploy Django API (preserving live .env, staticfiles & private_media)
-    - /usr/bin/rsync -av --delete --exclude='.env' --exclude='staticfiles/' --exclude='private_media/' --exclude='tmp/' --exclude='db.sqlite3' --exclude='__pycache__/' --exclude='*.pyc' server/ "$APP_DIR/"
-    - "$VENV_BIN/pip" install -r "$APP_DIR/requirements.txt" --quiet
-    - "$VENV_BIN/python" "$APP_DIR/manage.py" migrate --noinput
-    - "$VENV_BIN/python" "$APP_DIR/manage.py" collectstatic --noinput
-    - /bin/touch "$APP_DIR/tmp/restart.txt"
-    # 2. Deploy Static React Admin SPA (including .htaccess) to admin.tersoo.name.ng
-    - /usr/bin/rsync -av --delete web/dist/ "$ADMIN_WEB_DIR/"
+    - /bin/mkdir -p $APP_DIR/tmp /home/tersoona/terbet-private-media $ADMIN_WEB_DIR
+    - /usr/bin/rsync -av --delete --exclude='.well-known/' --exclude='cgi-bin/' web/dist/ $ADMIN_WEB_DIR/
+    - /usr/bin/rsync -av --delete --exclude='.env' --exclude='staticfiles/' --exclude='private_media/' --exclude='tmp/' --exclude='db.sqlite3' --exclude='__pycache__/' --exclude='*.pyc' server/ $APP_DIR/
+    - /home/tersoona/virtualenv/terbet-api/3.12/bin/pip install -r $APP_DIR/requirements.txt --quiet
+    - /home/tersoona/virtualenv/terbet-api/3.12/bin/python $APP_DIR/manage.py migrate --noinput
+    - /home/tersoona/virtualenv/terbet-api/3.12/bin/python $APP_DIR/manage.py collectstatic --noinput
+    - /bin/touch $APP_DIR/tmp/restart.txt
