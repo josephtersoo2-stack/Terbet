@@ -156,15 +156,15 @@ def verify_offline_grace_token(token: str) -> dict[str, Any]:
         payload_b64.encode("ascii"),
         hashlib.sha256,
     ).digest()
+    expected_sig_b64 = _b64url_encode(expected_sig)
+    if not hmac.compare_digest(expected_sig_b64, sig_b64):
+        raise InvalidEntitlementTokenError("Invalid entitlement token signature.")
+
     try:
-        provided_sig = _b64url_decode(sig_b64)
         payload_bytes = _b64url_decode(payload_b64)
         payload = json.loads(payload_bytes.decode("utf-8"))
     except Exception as exc:
         raise InvalidEntitlementTokenError("Unable to decode entitlement token.") from exc
-
-    if not hmac.compare_digest(expected_sig, provided_sig):
-        raise InvalidEntitlementTokenError("Invalid entitlement token signature.")
 
     expires_at = payload.get("expires_at")
     if not isinstance(expires_at, int) or expires_at < int(timezone.now().timestamp()):

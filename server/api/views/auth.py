@@ -147,8 +147,12 @@ class RefreshView(APIView):
         serializer = TokenRefreshSerializer(data=request.data)
         try:
             serializer.is_valid(raise_exception=True)
-        except TokenError as exc:
-            raise InvalidToken(exc.args[0])
+        except (TokenError, InvalidToken) as exc:
+            detail = str(exc.args[0]) if exc.args else "Token is invalid or expired."
+            return Response(
+                {"code": "TOKEN_INVALID", "detail": detail},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
 
         validated = serializer.validated_data
         access_token = AccessToken(validated["access"])
