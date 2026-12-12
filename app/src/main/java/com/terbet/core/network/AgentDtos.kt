@@ -1,8 +1,10 @@
 package com.terbet.core.network
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNames
 
 // --- 1. MULTI-USER JWT AUTH DTOs (/auth/login/, /auth/refresh/, /auth/me/) ---
 
@@ -42,7 +44,7 @@ data class SubscriptionSummaryDto(
 
 @Serializable
 data class UserDeviceDto(
-    val id: Long = 0L,
+    val id: String = "",
     @SerialName("device_uuid") val deviceUuid: String = "",
     @SerialName("device_model") val deviceModel: String = "",
     @SerialName("android_version") val androidVersion: String = "",
@@ -156,14 +158,19 @@ data class AgentUsageDto(
     @SerialName("estimated_cost_usd") val estimatedCostUsd: String = "0.000000"
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class AgentQuotaDto(
     @SerialName("calls_used_today") val callsUsedToday: Int = 0,
     @SerialName("daily_call_limit") val dailyCallLimit: Int = 100,
-    @SerialName("remaining_calls") val remainingCalls: Int = 100,
-    @SerialName("spend_usd_today") val spendUsdToday: String = "0.000000",
-    @SerialName("daily_spend_cap_usd") val dailySpendCapUsd: String = "0.500000",
-    @SerialName("remaining_spend_usd") val remainingSpendUsd: String = "0.500000",
+    @JsonNames("calls_remaining_today", "remaining_calls")
+    @SerialName("calls_remaining_today") val remainingCalls: Int = 100,
+    @JsonNames("usd_spent_today_usd", "spend_usd_today")
+    @SerialName("usd_spent_today_usd") val spendUsdToday: String = "0.000000",
+    @JsonNames("daily_usd_cap_usd", "daily_spend_cap_usd")
+    @SerialName("daily_usd_cap_usd") val dailySpendCapUsd: String = "0.500000",
+    @JsonNames("usd_remaining_today_usd", "remaining_spend_usd")
+    @SerialName("usd_remaining_today_usd") val remainingSpendUsd: String = "0.500000",
     @SerialName("is_exhausted") val isExhausted: Boolean = false
 )
 

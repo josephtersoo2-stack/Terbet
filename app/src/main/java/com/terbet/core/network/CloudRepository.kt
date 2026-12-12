@@ -80,6 +80,8 @@ class CloudRepository(
         ignoreUnknownKeys = true
         encodeDefaults = true
         explicitNulls = false
+        coerceInputValues = true
+        isLenient = true
     }
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
