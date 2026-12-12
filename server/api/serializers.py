@@ -366,6 +366,7 @@ class AdminLoginResponseSerializer(serializers.Serializer):
 
 class RealtimeTokenRequestSerializer(serializers.Serializer):
     device_uuid = serializers.CharField(max_length=64, required=False, allow_blank=True)
+    exchange = serializers.BooleanField(required=False, default=False)
 
 
 class RealtimeHeartbeatRequestSerializer(serializers.Serializer):

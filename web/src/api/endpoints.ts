@@ -96,7 +96,7 @@ export function downloadPrivateFile(
 export function fetchRealtimeTokenRequest(): Promise<Record<string, unknown>> {
   return apiRequest<Record<string, unknown>>('/realtime/token/', {
     method: 'POST',
-    body: JSON.stringify({}),
+    body: JSON.stringify({ exchange: true }),
   });
 }
 

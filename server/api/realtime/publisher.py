@@ -26,6 +26,10 @@ class RealtimePublisher(ABC):
     def verify_connection(self, client_id: str, capability: dict) -> dict:
         pass
 
+    @abstractmethod
+    def request_token_details(self, client_id: str, capability: dict) -> dict:
+        pass
+
 
 class AblyRealtimePublisher(RealtimePublisher):
     """
@@ -102,6 +106,25 @@ class AblyRealtimePublisher(RealtimePublisher):
             "mac": mac,
         }
 
+    def request_token_details(self, client_id: str, capability: dict) -> dict:
+        """Exchanges a signed TokenRequest server-side with Ably and returns TokenDetails."""
+        token_req = self.create_token_request(client_id=client_id, capability=capability)
+        encoded_key = urllib.parse.quote(self._key_name, safe="")
+        url = f"{self.REST_BASE_URL}/keys/{encoded_key}/requestToken"
+        body = json.dumps(token_req).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
+
     def verify_connection(self, client_id: str, capability: dict) -> dict:
         """Exchanges a signed TokenRequest with Ably REST to verify key, signature, clock, and network."""
         token_req = self.create_token_request(client_id=client_id, capability=capability)
@@ -166,6 +189,9 @@ class NoopRealtimePublisher(RealtimePublisher):
         return None
 
     def create_token_request(self, client_id: str, capability: dict) -> dict:
+        return {"clientId": client_id, "capability": capability, "mock": True}
+
+    def request_token_details(self, client_id: str, capability: dict) -> dict:
         return {"clientId": client_id, "capability": capability, "mock": True}
 
     def verify_connection(self, client_id: str, capability: dict) -> dict:

@@ -75,12 +75,35 @@ export function useAblyFleet(enabled: boolean) {
     setConnectionState('connecting');
     setLastError(null);
 
+    const formatAblyReason = (
+      reason: unknown,
+      fallback: string
+    ): string => {
+      if (!reason || typeof reason !== 'object') return fallback;
+      const err = reason as {
+        code?: number;
+        message?: string;
+        cause?: { code?: number; message?: string } | string;
+      };
+      const base = err.code
+        ? `[${err.code}] ${err.message || fallback}`
+        : err.message || fallback;
+      if (err.cause) {
+        if (typeof err.cause === 'string') return `${base} — ${err.cause}`;
+        const causeText = err.cause.code
+          ? `[${err.cause.code}] ${err.cause.message || ''}`
+          : err.cause.message || '';
+        if (causeText) return `${base} — ${causeText}`;
+      }
+      return base;
+    };
+
     const realtime = new Ably.Realtime({
       autoConnect: true,
       authCallback: async (_tokenParams, callback) => {
         try {
-          const tokenRequest = await fetchRealtimeTokenRequest();
-          if (tokenRequest && (tokenRequest as { mock?: boolean }).mock) {
+          const tokenPayload = await fetchRealtimeTokenRequest();
+          if (tokenPayload && (tokenPayload as { mock?: boolean }).mock) {
             if (!cancelled) {
               setConnectionState('standby');
               setLastError('Server is in standby polling mode (ABLY_API_KEY not active).');
@@ -88,10 +111,10 @@ export function useAblyFleet(enabled: boolean) {
             callback('Ably API key not configured on server (standby polling mode).', null);
             return;
           }
-          callback(null, tokenRequest as unknown as Ably.TokenRequest);
+          callback(null, tokenPayload as unknown as Ably.TokenDetails);
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Unable to fetch Ably token';
-          if (!cancelled) setLastError(msg);
+          if (!cancelled) setLastError(`Token endpoint error: ${msg}`);
           console.warn('[TerBet Ably] authCallback error:', msg);
           callback(msg, null);
         }
@@ -109,9 +132,10 @@ export function useAblyFleet(enabled: boolean) {
       if (!cancelled) setConnectionState('connecting');
     });
     realtime.connection.on(['disconnected', 'suspended', 'failed', 'closed'], (stateChange) => {
-      const code = stateChange?.reason?.code;
-      const msg = stateChange?.reason?.message || stateChange?.current || 'Disconnected';
-      const formatted = code ? `[${code}] ${msg}` : msg;
+      const formatted = formatAblyReason(
+        stateChange?.reason,
+        stateChange?.current || 'Disconnected'
+      );
       console.warn('[TerBet Ably] connection state:', stateChange?.current, formatted);
       if (!cancelled) {
         setLastError(formatted);
@@ -121,9 +145,7 @@ export function useAblyFleet(enabled: boolean) {
 
     const channel = realtime.channels.get('admin:fleet');
     channel.on('failed', (stateChange) => {
-      const code = stateChange?.reason?.code;
-      const msg = stateChange?.reason?.message || 'Channel attach failed';
-      const formatted = code ? `[${code}] ${msg}` : msg;
+      const formatted = formatAblyReason(stateChange?.reason, 'Channel attach failed');
       console.warn('[TerBet Ably] channel failed:', formatted);
       if (!cancelled) setLastError(`Channel admin:fleet: ${formatted}`);
     });

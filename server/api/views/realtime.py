@@ -94,7 +94,21 @@ class RealtimeTokenView(APIView):
                 "admin:fleet": ["presence"],
             }
 
-        token_request = get_realtime_publisher().create_token_request(
+        publisher = get_realtime_publisher()
+        if serializer.validated_data.get("exchange"):
+            try:
+                token_details = publisher.request_token_details(
+                    client_id=client_id,
+                    capability=capability,
+                )
+                return Response(token_details, status=status.HTTP_200_OK)
+            except Exception:
+                logger.exception(
+                    "Server-side Ably token exchange failed for client_id=%s; falling back to TokenRequest",
+                    client_id,
+                )
+
+        token_request = publisher.create_token_request(
             client_id=client_id,
             capability=capability,
         )
