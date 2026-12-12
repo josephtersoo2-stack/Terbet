@@ -21,7 +21,12 @@ android {
     versionName = "1.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    buildConfigField("String", "DEFAULT_CLOUD_BASE_URL", "\"https://example.com/terbet-api/v1/\"")
+    buildConfigField("String", "DEFAULT_CLOUD_BASE_URL", "\"https://api.tersoo.name.ng/terbet-api/v1/\"")
+    buildConfigField("String", "API_BASE_URL", "\"https://api.tersoo.name.ng/terbet-api/v1/\"")
+    val provisioningProp = (project.findProperty("TERBET_PROVISIONING_KEY") as? String)
+        ?: System.getenv("TERBET_PROVISIONING_KEY")
+        ?: ""
+    buildConfigField("String", "PROVISIONING_KEY", "\"${provisioningProp.replace("\"", "")}\"")
     ndk {
       abiFilters += listOf("arm64-v8a", "x86_64")
     }
@@ -123,6 +128,7 @@ dependencies {
   implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.sqlcipher.android)
   implementation(libs.kotlinx.serialization.json)
+  implementation(libs.ably.android)
   implementation(libs.geckoview)
   implementation(libs.coil.compose)
   // implementation(libs.converter.moshi)

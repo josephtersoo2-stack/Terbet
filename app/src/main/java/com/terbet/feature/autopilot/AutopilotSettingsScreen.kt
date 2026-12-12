@@ -19,6 +19,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
@@ -67,6 +69,8 @@ import com.terbet.core.designsystem.TerBetThemeTokens
 import com.terbet.core.model.MoneyMath
 import com.terbet.core.model.OrchestratorMode
 import com.terbet.core.model.ThemeMode
+import com.terbet.core.realtime.RealtimeConnectionState
+import com.terbet.core.security.AuthState
 import com.terbet.core.security.BiometricAvailability
 import com.terbet.feature.targets.export.LedgerExporter
 import kotlinx.coroutines.launch
@@ -77,6 +81,8 @@ fun AutopilotSettingsScreen(
     state: TerBetUiState,
     openAntiKillDialogInitially: Boolean = false,
     onConsumeInitialAntiKillDialog: () -> Unit = {},
+    onOpenAgentConsole: () -> Unit = {},
+    onSignOut: () -> Unit = {},
     onSetOrchestratorMode: (OrchestratorMode) -> Unit,
     onSetAutoRotate: (Boolean) -> Unit,
     onSetVolatilityPause: (Boolean) -> Unit,
@@ -236,6 +242,28 @@ fun AutopilotSettingsScreen(
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = onOpenAgentConsole,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ext.profitEmerald,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_open_agent_console_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Open AI Agent Console")
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = onRunAutopilotCheck,
                     shape = RoundedCornerShape(10.dp),
@@ -636,6 +664,84 @@ fun AutopilotSettingsScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Check for Self-Hosted APK Update", color = ext.textPrimary)
+                }
+            }
+        }
+
+        // 6. Account & Subscription Card
+        item {
+            val session = when (val auth = state.authState) {
+                is AuthState.Authenticated -> auth.session
+                is AuthState.SubscriptionExpired -> auth.session
+                else -> null
+            }
+            val isExpired = state.authState is AuthState.SubscriptionExpired
+            val ablyConnected = state.realtimeState is RealtimeConnectionState.Connected
+
+            TerBetCard(modifier = Modifier.testTag("settings_account_card")) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "TERBET SAAS ACCOUNT",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ext.textSecondary
+                    )
+                    StatusPill(
+                        text = if (ablyConnected) "Ably Live" else "Ably Standby",
+                        tone = if (ablyConnected) PillTone.EMERALD else PillTone.NEUTRAL,
+                        showDot = true
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = session?.username?.ifBlank { session.userEmail } ?: "Signed-In Subscriber",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = ext.textPrimary
+                        )
+                        if (!session?.userEmail.isNullOrBlank()) {
+                            Text(
+                                text = session!!.userEmail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ext.textSecondary
+                            )
+                        }
+                    }
+                    StatusPill(
+                        text = "${session?.planName?.uppercase() ?: "PRO"} • ${session?.subscriptionStatus ?: "ACTIVE"}",
+                        tone = if (isExpired) PillTone.CRIMSON else PillTone.EMERALD
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                OutlinedButton(
+                    onClick = onSignOut,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ext.dangerCrimson.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_sign_out_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Logout,
+                        contentDescription = "Sign Out",
+                        tint = ext.dangerCrimson,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Sign Out & Revoke Device Seat", color = ext.dangerCrimson)
                 }
             }
         }

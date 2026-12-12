@@ -46,8 +46,11 @@ import com.terbet.core.designsystem.TerBetBottomNavBar
 import com.terbet.core.designsystem.TerBetTheme
 import com.terbet.core.model.MoneyMath
 import com.terbet.core.model.TargetTimeframe
+import com.terbet.core.security.AuthState
 import com.terbet.core.security.BiometricAuthOutcome
 import com.terbet.core.security.LockState
+import com.terbet.feature.agent.AgentChatScreen
+import com.terbet.feature.auth.LoginScreen
 import com.terbet.feature.autopilot.AutopilotSettingsScreen
 import com.terbet.feature.browser.BrowserScreen
 import com.terbet.feature.dashboard.DashboardScreen
@@ -63,6 +66,7 @@ import kotlinx.serialization.Serializable
 @Serializable data object RouteStrategies
 @Serializable data object RouteTargets
 @Serializable data object RouteAutopilot
+@Serializable data object RouteAgentChat
 
 class MainActivity : FragmentActivity() {
 
@@ -228,11 +232,30 @@ private fun TerBetRootHost(
         }
     }
 
+    // Phase 6D Multi-User Auth Gate: Require verified TerBet JWT login before entering main workspace
+    if (state.authState is AuthState.Unauthenticated || state.authState is AuthState.DeviceLimitBlocked) {
+        val blockedMsg = (state.authState as? AuthState.DeviceLimitBlocked)?.message
+        LoginScreen(
+            isLoading = state.loginLoading,
+            errorMessage = state.loginError,
+            deviceLimitMessage = blockedMsg,
+            serverBaseUrl = state.preferences.cloudBaseUrl,
+            onSignIn = { identifier, password -> viewModel.signIn(identifier, password, null) },
+            onRetryAfterDeviceLimit = viewModel::clearDeviceLimitState,
+            onUpdateServerUrl = { newUrl ->
+                viewModel.saveCloudSettings(newUrl, state.preferences.provisioningKey)
+            }
+        )
+        return
+    }
+
+    val isAgentChatRoute = currentRouteName.contains("RouteAgentChat")
+
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
-                if (state.lockState != LockState.LOCKED && !state.oledDimActive) {
+                if (state.lockState != LockState.LOCKED && !state.oledDimActive && !isAgentChatRoute) {
                     TerBetBottomNavBar(
                         items = navItems,
                         selectedId = selectedTabId,
@@ -254,6 +277,7 @@ private fun TerBetRootHost(
                         state = state,
                         onToggleTheme = viewModel::cycleThemeQuick,
                         onOpenSettings = { navigateToTab("autopilot") },
+                        onOpenAgentConsole = { navController.navigate(RouteAgentChat) },
                         onOpenAntiKillWizard = {
                             openAntiKillWizardOnSettings = true
                             navigateToTab("autopilot")
@@ -282,6 +306,7 @@ private fun TerBetRootHost(
                     BrowserScreen(
                         state = state,
                         tabManager = viewModel.container.tabManager,
+                        frameCapturer = viewModel.container.geckoFrameCapturer,
                         onSelectTab = viewModel::selectTab,
                         onCloseTab = viewModel::closeTab,
                         onAddGameTab = viewModel::addGameTabForActiveProvider,
@@ -301,7 +326,9 @@ private fun TerBetRootHost(
                         onResumeDesync = viewModel::resumeInterruptedSession,
                         onResetPaperWallet = viewModel::resetActivePaperWallet,
                         onActivateOledDim = { viewModel.setOledDimOverlayActive(true) },
-                        onEmergencyStop = viewModel::triggerEmergencyStop
+                        onEmergencyStop = viewModel::triggerEmergencyStop,
+                        onLaunchVisionNavigator = viewModel::launchHybridVisionForActiveTab,
+                        onDismissVisionBanner = viewModel::dismissVisionBanner
                     )
                 }
 
@@ -328,6 +355,7 @@ private fun TerBetRootHost(
                     TargetsAnalyticsScreen(
                         state = state,
                         onExportCsv = onExportCsvSaf,
+                        onBackupCsvToCloud = viewModel::backupCsvToCloud,
                         onUpdateTargetGoal = viewModel::updateTargetGoal,
                         onDeleteTarget = viewModel::deleteTarget,
                         onCreateTargetWithSplits = viewModel::createTargetWithSplits,
@@ -356,6 +384,8 @@ private fun TerBetRootHost(
                         state = state,
                         openAntiKillDialogInitially = openAntiKillWizardOnSettings,
                         onConsumeInitialAntiKillDialog = { openAntiKillWizardOnSettings = false },
+                        onOpenAgentConsole = { navController.navigate(RouteAgentChat) },
+                        onSignOut = viewModel::signOut,
                         onSetOrchestratorMode = viewModel::setOrchestratorMode,
                         onSetAutoRotate = viewModel::setAutoRotateOnTargetHit,
                         onSetVolatilityPause = viewModel::setColdStreakVolatilityPause,
@@ -382,6 +412,19 @@ private fun TerBetRootHost(
                         onSaveCloudConfig = viewModel::saveCloudSettings,
                         onSyncNow = viewModel::triggerManualCloudSync,
                         onRestoreFromCloud = viewModel::triggerCloudRestore
+                    )
+                }
+
+                composable<RouteAgentChat> {
+                    AgentChatScreen(
+                        state = state,
+                        onBack = { navController.popBackStack() },
+                        onSetAutonomyMode = viewModel::setAutonomyMode,
+                        onSendPrompt = viewModel::sendAgentMessage,
+                        onApproveTargetPlan = viewModel::approveTargetPlanProposal,
+                        onRejectTargetPlan = viewModel::rejectTargetPlanProposal,
+                        onApproveCoPilotAction = viewModel::approveCoPilotAction,
+                        onDismissCoPilotAction = viewModel::dismissCoPilotAction
                     )
                 }
             }

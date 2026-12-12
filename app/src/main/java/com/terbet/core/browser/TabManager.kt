@@ -36,6 +36,12 @@ class TabManager(
     private val _navigationStates = MutableStateFlow<Map<String, TabNavigationSnapshot>>(emptyMap())
     val navigationStates: StateFlow<Map<String, TabNavigationSnapshot>> = _navigationStates.asStateFlow()
 
+    private val _activeStakingTabId = MutableStateFlow<String?>(null)
+    val activeStakingTabId: StateFlow<String?> = _activeStakingTabId.asStateFlow()
+
+    private val _passiveScoutTabIds = MutableStateFlow<List<String>>(emptyList())
+    val passiveScoutTabIds: StateFlow<List<String>> = _passiveScoutTabIds.asStateFlow()
+
     @Volatile
     private var locationChangeListener: ((tabId: String, newUrl: String) -> Unit)? = null
 
@@ -55,6 +61,19 @@ class TabManager(
     fun setOnLocationChanged(listener: (tabId: String, newUrl: String) -> Unit) {
         locationChangeListener = listener
     }
+
+    /**
+     * Designates [tabId] as the primary active staking tab and keeps up to [MAX_PASSIVE_SCOUT_TABS] (3)
+     * other open tabs in passive telemetry-only scouting mode.
+     */
+    fun updateActiveAndScoutTabs(activeTabId: String?, allOpenTabIds: List<String>) {
+        _activeStakingTabId.value = activeTabId
+        _passiveScoutTabIds.value = allOpenTabIds
+            .filter { it != activeTabId }
+            .take(MAX_PASSIVE_SCOUT_TABS)
+    }
+
+    fun getOpenTabIds(): Set<String> = sessions.keys.toSet()
 
     fun getOrCreateSession(tabId: String, initialUrl: String): GeckoSession {
         sessions[tabId]?.let { existing ->
@@ -123,6 +142,10 @@ class TabManager(
         delegatesAttached.remove(tabId)
         sessions.remove(tabId)?.close()
         _navigationStates.update { it - tabId }
+        if (_activeStakingTabId.value == tabId) {
+            _activeStakingTabId.value = null
+        }
+        _passiveScoutTabIds.update { list -> list.filterNot { it == tabId } }
     }
 
     fun executeAutomation(command: GameCommand): Boolean {
@@ -261,6 +284,7 @@ class TabManager(
     }
 
     companion object {
+        const val MAX_PASSIVE_SCOUT_TABS = 3
         private const val TAG = "TerBetTabManager"
 
         /**

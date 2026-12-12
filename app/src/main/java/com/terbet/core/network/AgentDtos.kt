@@ -1,0 +1,294 @@
+package com.terbet.core.network
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+
+// --- 1. MULTI-USER JWT AUTH DTOs (/auth/login/, /auth/refresh/, /auth/me/) ---
+
+@Serializable
+data class LoginRequestDto(
+    val username: String = "",
+    val email: String = "",
+    val password: String,
+    @SerialName("device_uuid") val deviceUuid: String,
+    @SerialName("device_model") val deviceModel: String = "",
+    @SerialName("android_version") val androidVersion: String = "",
+    @SerialName("app_version_code") val appVersionCode: Int = 1
+)
+
+@Serializable
+data class SubscriptionSummaryDto(
+    @SerialName("plan_name") val planName: String = "Pro",
+    val status: String = "ACTIVE",
+    @SerialName("is_entitled") val isEntitled: Boolean = true,
+    @SerialName("current_period_start") val currentPeriodStart: String? = null,
+    @SerialName("current_period_end") val currentPeriodEnd: String? = null,
+    @SerialName("max_devices") val maxDevices: Int = 1,
+    @SerialName("ai_daily_call_limit") val aiDailyCallLimit: Int = 100
+)
+
+@Serializable
+data class UserDeviceDto(
+    val id: Long = 0L,
+    @SerialName("device_uuid") val deviceUuid: String = "",
+    @SerialName("device_model") val deviceModel: String = "",
+    @SerialName("android_version") val androidVersion: String = "",
+    @SerialName("app_version_code") val appVersionCode: Int = 1,
+    @SerialName("is_active") val isActive: Boolean = true,
+    @SerialName("last_active_at") val lastActiveAt: String? = null
+)
+
+@Serializable
+data class UserMeResponseDto(
+    val id: Long = 0L,
+    val username: String = "",
+    val email: String = "",
+    @SerialName("phone_number") val phoneNumber: String = "",
+    @SerialName("is_staff") val isStaff: Boolean = false,
+    @SerialName("is_superuser") val isSuperuser: Boolean = false,
+    val subscription: SubscriptionSummaryDto? = null,
+    val devices: List<UserDeviceDto> = emptyList(),
+    @SerialName("ai_daily_call_limit") val aiDailyCallLimit: Int = 100,
+    @SerialName("remaining_daily_ai_quota") val remainingDailyAiQuota: Int = 100
+)
+
+@Serializable
+data class LoginResponseDto(
+    val access: String,
+    val refresh: String,
+    @SerialName("offline_entitlement_token") val offlineEntitlementToken: String = "",
+    val user: UserMeResponseDto
+)
+
+@Serializable
+data class RefreshRequestDto(
+    val refresh: String
+)
+
+@Serializable
+data class RefreshResponseDto(
+    val access: String,
+    val refresh: String? = null,
+    @SerialName("offline_entitlement_token") val offlineEntitlementToken: String = ""
+)
+
+@Serializable
+data class ApiErrorDto(
+    val code: String? = null,
+    val detail: String? = null,
+    val error: String? = null
+)
+
+// --- 2. PRIVATE FILES DTOs (/files/) ---
+
+@Serializable
+data class UserPrivateFileDto(
+    val id: String,
+    val category: String,
+    @SerialName("original_filename") val originalFilename: String,
+    @SerialName("mime_type") val mimeType: String = "text/csv",
+    @SerialName("size_bytes") val sizeBytes: Long = 0L,
+    val sha256: String = "",
+    @SerialName("created_at") val createdAt: String = "",
+    @SerialName("download_url") val downloadUrl: String = ""
+)
+
+// --- 3. REAL-TIME ABLY RELAY DTOs (/realtime/token/, /realtime/heartbeat/, /realtime/event/) ---
+
+@Serializable
+data class RealtimeTokenRequestDto(
+    @SerialName("device_uuid") val deviceUuid: String,
+    val exchange: Boolean = true
+)
+
+@Serializable
+data class RealtimeHeartbeatRequestDto(
+    @SerialName("device_uuid") val deviceUuid: String,
+    val status: String = "RUNNING",
+    @SerialName("provider_id") val providerId: String = "",
+    @SerialName("game_id") val gameId: String = "",
+    @SerialName("strategy_name") val strategyName: String = "",
+    @SerialName("execution_mode") val executionMode: String = "PAPER",
+    @SerialName("current_step") val currentStep: Int = 1,
+    @SerialName("max_steps") val maxSteps: Int = 6,
+    @SerialName("live_balance") val liveBalance: String = "0.00",
+    @SerialName("session_profit") val sessionProfit: String = "0.00",
+    @SerialName("open_tabs_count") val openTabsCount: Int = 0,
+    @SerialName("active_tab_title") val activeTabTitle: String = "",
+    @SerialName("is_running") val isRunning: Boolean = false,
+    @SerialName("last_event_text") val lastEventText: String = ""
+)
+
+@Serializable
+data class RealtimeEventRequestDto(
+    @SerialName("device_uuid") val deviceUuid: String,
+    @SerialName("event_type") val eventType: String,
+    val status: String? = null,
+    @SerialName("provider_id") val providerId: String = "",
+    @SerialName("game_id") val gameId: String = "",
+    @SerialName("strategy_name") val strategyName: String = "",
+    @SerialName("execution_mode") val executionMode: String? = null,
+    @SerialName("live_balance") val liveBalance: String? = null,
+    @SerialName("session_profit") val sessionProfit: String? = null,
+    val message: String = "",
+    val metadata: Map<String, String> = emptyMap()
+)
+
+// --- 4. AI AGENT HARNESS DTOs (/agent/plan/, /agent/decide/, /agent/vision/, /agent/chat/, /agent/quota/) ---
+
+@Serializable
+data class AgentUsageDto(
+    @SerialName("prompt_tokens") val promptTokens: Int = 0,
+    @SerialName("completion_tokens") val completionTokens: Int = 0,
+    @SerialName("estimated_cost_usd") val estimatedCostUsd: String = "0.000000"
+)
+
+@Serializable
+data class AgentQuotaDto(
+    @SerialName("calls_used_today") val callsUsedToday: Int = 0,
+    @SerialName("daily_call_limit") val dailyCallLimit: Int = 100,
+    @SerialName("remaining_calls") val remainingCalls: Int = 100,
+    @SerialName("spend_usd_today") val spendUsdToday: String = "0.000000",
+    @SerialName("daily_spend_cap_usd") val dailySpendCapUsd: String = "0.500000",
+    @SerialName("remaining_spend_usd") val remainingSpendUsd: String = "0.500000",
+    @SerialName("is_exhausted") val isExhausted: Boolean = false
+)
+
+@Serializable
+data class PlannedGameSplitDto(
+    @SerialName("provider_id") val providerId: String,
+    @SerialName("game_id") val gameId: String,
+    @SerialName("strategy_id") val strategyId: String,
+    @SerialName("allocated_amount_ngn") val allocatedAmountNgn: Double,
+    val rationale: String = ""
+)
+
+@Serializable
+data class TargetPlanProposalDto(
+    @SerialName("total_target_ngn") val totalTargetNgn: Double,
+    val days: Int,
+    @SerialName("daily_target_ngn") val dailyTargetNgn: Double,
+    @SerialName("recommended_daily_stop_loss_ngn") val recommendedDailyStopLossNgn: Double,
+    val splits: List<PlannedGameSplitDto> = emptyList(),
+    @SerialName("summary_message") val summaryMessage: String = ""
+)
+
+@Serializable
+data class GoalPlanRequestDto(
+    val prompt: String,
+    @SerialName("wallet_balances") val walletBalances: Map<String, Double> = emptyMap(),
+    @SerialName("auto_apply") val autoApply: Boolean = false,
+    @SerialName("autonomy_mode") val autonomyMode: String = "SUPERVISED"
+)
+
+@Serializable
+data class AgentPlanResponseDto(
+    val proposal: TargetPlanProposalDto,
+    @SerialName("was_adjusted_by_risk_policy") val wasAdjustedByRiskPolicy: Boolean = false,
+    @SerialName("risk_adjustment_reason") val riskAdjustmentReason: String = "",
+    @SerialName("applied_target_id") val appliedTargetId: String? = null,
+    @SerialName("decision_log_id") val decisionLogId: String = "",
+    @SerialName("model_used") val modelUsed: String = "",
+    @SerialName("latency_ms") val latencyMs: Int = 0,
+    val usage: AgentUsageDto? = null,
+    val quota: AgentQuotaDto? = null
+)
+
+@Serializable
+data class TabScoutStateDto(
+    @SerialName("tab_id") val tabId: String,
+    @SerialName("provider_id") val providerId: String,
+    @SerialName("game_id") val gameId: String,
+    @SerialName("is_active_staking") val isActiveStaking: Boolean,
+    @SerialName("is_running") val isRunning: Boolean,
+    @SerialName("has_in_flight_bet") val hasInFlightBet: Boolean,
+    @SerialName("current_step") val currentStep: Int = 1,
+    @SerialName("max_steps") val maxSteps: Int = 6,
+    @SerialName("rounds_since_last_switch") val roundsSinceLastSwitch: Int = 0,
+    @SerialName("live_balance_ngn") val liveBalanceNgn: Double = 0.0,
+    @SerialName("split_remaining_ngn") val splitRemainingNgn: Double = 0.0,
+    @SerialName("assigned_strategy_id") val assignedStrategyId: String = "",
+    @SerialName("recent_multipliers") val recentMultipliers: List<Double> = emptyList(),
+    @SerialName("cold_1x_count_last_10") val cold1xCountLast10: Int = 0,
+    @SerialName("trigger_proximity_score") val triggerProximityScore: Float = 0f
+)
+
+@Serializable
+data class WorldStateSnapshotDto(
+    @SerialName("autonomy_mode") val autonomyMode: String = "SUPERVISED",
+    @SerialName("daily_target_ngn") val dailyTargetNgn: Double,
+    @SerialName("daily_current_pnl_ngn") val dailyCurrentPnlNgn: Double,
+    @SerialName("global_daily_stop_loss_ngn") val globalDailyStopLossNgn: Double,
+    @SerialName("martingale_switch_policy") val martingaleSwitchPolicy: String = "FINISH_RECOVERY",
+    @SerialName("open_tabs") val openTabs: List<TabScoutStateDto> = emptyList(),
+    @SerialName("available_strategy_ids") val availableStrategyIds: List<String> = emptyList(),
+    @SerialName("user_steering_note") val userSteeringNote: String? = null
+)
+
+@Serializable
+data class MidGameActionDto(
+    val command: String = "HOLD", // SWITCH_TAB, ASSIGN_STRATEGY, ADJUST_PARAMS, PAUSE_TAB, RESUME_TAB, HOLD
+    @SerialName("from_tab_id") val fromTabId: String? = null,
+    @SerialName("to_tab_id") val toTabId: String? = null,
+    @SerialName("tab_id") val tabId: String? = null,
+    @SerialName("strategy_id") val strategyId: String? = null,
+    @SerialName("target_odds") val targetOdds: Double? = null,
+    @SerialName("wait_below_rounds") val waitBelowRounds: Int? = null,
+    @SerialName("loss_cooldown_rounds") val lossCooldownRounds: Int? = null,
+    @SerialName("cooldown_rounds") val cooldownRounds: Int? = null,
+    val reason: String = ""
+)
+
+@Serializable
+data class AgentDecideResponseDto(
+    val action: MidGameActionDto,
+    @SerialName("raw_action") val rawAction: MidGameActionDto? = null,
+    @SerialName("was_blocked_by_risk_policy") val wasBlockedByRiskPolicy: Boolean = false,
+    @SerialName("risk_block_reason") val riskBlockReason: String = "",
+    @SerialName("decision_log_id") val decisionLogId: String = "",
+    @SerialName("model_used") val modelUsed: String = "",
+    @SerialName("latency_ms") val latencyMs: Int = 0,
+    val usage: AgentUsageDto? = null,
+    val quota: AgentQuotaDto? = null
+)
+
+@Serializable
+data class VisionActionDto(
+    val action: String = "WAIT", // TAP, SCROLL, TYPE, WAIT, GAME_READY, ABORT_NEEDS_USER
+    @SerialName("x_norm") val xNorm: Int? = null,
+    @SerialName("y_norm") val yNorm: Int? = null,
+    @SerialName("scroll_direction") val scrollDirection: String? = null,
+    @SerialName("text_to_type") val textToType: String? = null,
+    @SerialName("detected_blocker") val detectedBlocker: String? = "NONE",
+    val reason: String = ""
+)
+
+@Serializable
+data class AgentVisionResponseDto(
+    @SerialName("vision_action") val visionAction: VisionActionDto,
+    @SerialName("decision_log_id") val decisionLogId: String = "",
+    @SerialName("model_used") val modelUsed: String = "",
+    @SerialName("latency_ms") val latencyMs: Int = 0,
+    val usage: AgentUsageDto? = null,
+    val quota: AgentQuotaDto? = null
+)
+
+@Serializable
+data class AgentChatRequestDto(
+    val message: String,
+    @SerialName("tab_id") val tabId: String? = null,
+    @SerialName("autonomy_mode") val autonomyMode: String = "SUPERVISED"
+)
+
+@Serializable
+data class AgentChatResponseDto(
+    val reply: String,
+    @SerialName("steering_note") val steeringNote: String? = null,
+    @SerialName("suggested_action") val suggestedAction: MidGameActionDto? = null,
+    @SerialName("decision_log_id") val decisionLogId: String = "",
+    @SerialName("model_used") val modelUsed: String = "",
+    @SerialName("latency_ms") val latencyMs: Int = 0,
+    val usage: AgentUsageDto? = null,
+    val quota: AgentQuotaDto? = null
+)

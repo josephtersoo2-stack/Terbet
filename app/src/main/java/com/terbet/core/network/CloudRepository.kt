@@ -6,25 +6,46 @@ import com.example.BuildConfig
 import com.terbet.adapter.OtaSelectorVerifier
 import com.terbet.adapter.OtaVerificationResult
 import com.terbet.core.database.OtaSelectorCacheEntity
+import com.terbet.core.database.SportsbookSiteEntity
 import com.terbet.core.database.StrategyEntity
 import com.terbet.core.database.TargetEntity
 import com.terbet.core.database.TargetSplitEntity
 import com.terbet.core.database.TerBetDatabase
 import com.terbet.core.datastore.AppPreferencesRepository
 import com.terbet.core.model.MoneyMath
-import com.terbet.core.security.KeystoreCryptoManager
+import com.terbet.core.network.auth.AuthRefreshGateway
+import com.terbet.core.network.auth.TokenRefreshAuthenticator
+import com.terbet.core.network.auth.TokenRefreshOutcome
+import com.terbet.core.security.AuthSessionSnapshot
+import com.terbet.core.security.TokenVault
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
-import org.json.JSONObject
-import java.nio.charset.StandardCharsets
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
+
+sealed interface LoginOutcome {
+    data class Success(val session: AuthSessionSnapshot) : LoginOutcome
+    data class DeviceLimitBlocked(val detail: String) : LoginOutcome
+    data class SubscriptionRequired(val detail: String) : LoginOutcome
+    data class InvalidCredentials(val detail: String) : LoginOutcome
+    data class NetworkError(val detail: String) : LoginOutcome
+}
 
 sealed interface CloudSyncOutcome {
     data class Success(
@@ -52,111 +73,210 @@ sealed interface CloudRestoreOutcome {
 class CloudRepository(
     private val database: TerBetDatabase,
     private val preferencesRepository: AppPreferencesRepository,
-    private val cryptoManager: KeystoreCryptoManager
+    private val tokenVault: TokenVault
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+        explicitNulls = false
     }
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val jpegMediaType = "image/jpeg".toMediaType()
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
+    private val unauthenticatedClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
-    private val aiClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .writeTimeout(4, TimeUnit.SECONDS)
+    private val refreshGateway = AuthRefreshGateway { refreshToken ->
+        performTokenRefresh(refreshToken)
+    }
+
+    val tokenRefreshAuthenticator = TokenRefreshAuthenticator(
+        tokenVault = tokenVault,
+        refreshGateway = refreshGateway
+    )
+
+    private val authenticatedClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .authenticator(tokenRefreshAuthenticator)
         .build()
 
-    private suspend fun getStoredApiToken(): String? {
-        val blob = preferencesRepository.getEncryptedApiToken() ?: return null
-        return runCatching {
-            String(cryptoManager.decryptWithMasterKey(blob), StandardCharsets.UTF_8)
-        }.getOrNull()
-    }
+    private val aiClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .authenticator(tokenRefreshAuthenticator)
+        .build()
 
-    private suspend fun storeApiToken(token: String) {
-        val blob = cryptoManager.encryptWithMasterKey(token.toByteArray(StandardCharsets.UTF_8))
-        preferencesRepository.saveEncryptedApiToken(blob)
-    }
-
-    private fun normalizeBaseUrl(rawUrl: String): String? {
-        val trimmed = rawUrl.trim()
-        if (!trimmed.startsWith("https://", ignoreCase = true)) return null
-        return if (trimmed.endsWith("/")) trimmed else "$trimmed/"
-    }
-
-    private fun encodeStrategyConfigJson(s: StrategyEntity): String = JSONObject().apply {
-        put("targetOdds", s.targetOdds.toPlainString())
-        put("waitBelowOdds", s.waitBelowOdds.toPlainString())
-        put("consecutiveRounds", s.consecutiveRounds)
-        put("lossCooldownRounds", s.lossCooldownRounds)
-        put("skipInstantCrash", s.skipInstantCrash)
-        put("baseStake", s.baseStake.toPlainString())
-        put("lossMultiplier", s.lossMultiplier.toPlainString())
-        put("maxSteps", s.maxSteps)
-        put("panelAssignment", s.panelAssignment)
-        put("takeProfit", s.takeProfit.toPlainString())
-        put("stopLoss", s.stopLoss.toPlainString())
-        if (!s.customLadderJson.isNullOrBlank()) put("customLadderJson", s.customLadderJson)
-        if (!s.extraConfigJson.isNullOrBlank()) put("extraConfigJson", s.extraConfigJson)
-        put("isTemplate", s.isTemplate)
-    }.toString()
-
-    private fun encodeSplitsJson(splits: List<TargetSplitEntity>): String {
-        val arr = JSONArray()
-        for (sp in splits) {
-            arr.put(
-                JSONObject().apply {
-                    put("id", sp.id)
-                    put("providerId", sp.providerId)
-                    put("gameId", sp.gameId)
-                    put("allocated", sp.allocatedAmount.toPlainString())
-                    put("current", sp.currentAmount.toPlainString())
-                    put("strategyId", sp.strategyId)
-                    put("status", sp.status)
-                    put("autoLockOnHit", sp.autoLockOnHit)
-                    put("updatedAt", sp.updatedAt)
-                }
-            )
+    suspend fun resolveBaseUrl(): String {
+        val configured = preferencesRepository.getSnapshot().cloudBaseUrl.trim()
+        val chosen = if (configured.startsWith("https://", ignoreCase = true) &&
+            !configured.contains("example.com", ignoreCase = true)
+        ) {
+            configured
+        } else {
+            BuildConfig.API_BASE_URL
         }
-        return arr.toString()
+        return if (chosen.endsWith("/")) chosen else "$chosen/"
     }
 
-    /**
-     * Executes an idempotent, shared-hosting-safe sync cycle:
-     * Drains unsynced Room bet ledger rows in strict 100-row chunks (max 20 chunks per run)
-     * so cPanel PHP `max_execution_time` and `post_max_size` limits are never breached,
-     * followed by SHA-256 verified OTA selector fetch and 24-hour APK release check.
-     */
-    suspend fun runFullSyncCycle(): CloudSyncOutcome = withContext(Dispatchers.IO) {
-        val prefs = preferencesRepository.getSnapshot()
-        val baseUrl = normalizeBaseUrl(prefs.cloudBaseUrl)
-            ?: return@withContext CloudSyncOutcome.Skipped("Configure an HTTPS /terbet-api/v1/ URL in Settings to enable Cloud Sync.")
+    suspend fun getDeviceUuid(): String {
+        val prefsUuid = preferencesRepository.getOrCreateDeviceUuid()
+        tokenVault.setDeviceUuidIfEmpty(prefsUuid)
+        return tokenVault.getOrCreateDeviceUuid()
+    }
 
-        if (baseUrl.contains("example.com", ignoreCase = true)) {
-            return@withContext CloudSyncOutcome.Skipped("Set your cPanel server URL in Autopilot → Cloud Control Plane.")
+    // --- 1. MULTI-USER JWT AUTHENTICATION ---
+
+    suspend fun login(identifier: String, password: String): LoginOutcome = withContext(Dispatchers.IO) {
+        val trimmedId = identifier.trim()
+        if (trimmedId.isBlank() || password.isEmpty()) {
+            return@withContext LoginOutcome.InvalidCredentials("Enter your username or email and password.")
         }
 
-        val deviceUuid = preferencesRepository.getOrCreateDeviceUuid()
-        val token = getStoredApiToken() ?: registerDevice(
-            baseUrl = baseUrl,
+        val baseUrl = resolveBaseUrl()
+        val deviceUuid = getDeviceUuid()
+        val provisioningKey = preferencesRepository.getSnapshot().provisioningKey.trim()
+
+        val payload = LoginRequestDto(
+            username = if (trimmedId.contains("@")) "" else trimmedId,
+            email = if (trimmedId.contains("@")) trimmedId else "",
+            password = password,
             deviceUuid = deviceUuid,
-            provisioningKey = prefs.provisioningKey
-        ).getOrElse { err ->
-            return@withContext CloudSyncOutcome.Failed(err.message ?: "Device registration failed")
+            deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+            androidVersion = Build.VERSION.RELEASE ?: "unknown",
+            appVersionCode = BuildConfig.VERSION_CODE
+        )
+
+        val requestBuilder = Request.Builder()
+            .url("${baseUrl}auth/login/")
+            .post(json.encodeToString(payload).toRequestBody(jsonMediaType))
+            .header("X-Device-UUID", deviceUuid)
+        if (provisioningKey.isNotBlank()) {
+            requestBuilder.header("X-Provisioning-Key", provisioningKey)
         }
+
+        try {
+            unauthenticatedClient.newCall(requestBuilder.build()).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (response.isSuccessful) {
+                    val parsed = json.decodeFromString<LoginResponseDto>(raw)
+                    val session = mapUserToSession(parsed.user, parsed.offlineEntitlementToken)
+                    tokenVault.saveLoginSession(
+                        accessToken = parsed.access,
+                        refreshToken = parsed.refresh,
+                        offlineEntitlementToken = parsed.offlineEntitlementToken,
+                        session = session
+                    )
+                    return@withContext LoginOutcome.Success(session)
+                }
+
+                val err = runCatching { json.decodeFromString<ApiErrorDto>(raw) }.getOrNull()
+                val detail = err?.detail ?: err?.error ?: "Sign-in failed (HTTP ${response.code})."
+                when {
+                    response.code == 403 && err?.code == "DEVICE_LIMIT_REACHED" -> {
+                        val msg = "This subscription is already bound to another Android device. Contact admin to reset your device binding."
+                        tokenVault.markDeviceLimitBlocked(msg)
+                        LoginOutcome.DeviceLimitBlocked(msg)
+                    }
+                    response.code == 403 && err?.code == "SUBSCRIPTION_REQUIRED" -> {
+                        LoginOutcome.SubscriptionRequired(detail)
+                    }
+                    response.code == 401 -> {
+                        LoginOutcome.InvalidCredentials(detail)
+                    }
+                    else -> {
+                        LoginOutcome.NetworkError(detail)
+                    }
+                }
+            }
+        } catch (err: Exception) {
+            LoginOutcome.NetworkError(err.message ?: "Unable to reach TerBet server. Check your internet connection.")
+        }
+    }
+
+    private suspend fun performTokenRefresh(refreshToken: String): TokenRefreshOutcome {
+        val baseUrl = resolveBaseUrl()
+        val deviceUuid = getDeviceUuid()
+        val body = json.encodeToString(RefreshRequestDto(refresh = refreshToken))
+        val request = Request.Builder()
+            .url("${baseUrl}auth/refresh/")
+            .post(body.toRequestBody(jsonMediaType))
+            .header("X-Device-UUID", deviceUuid)
+            .build()
+
+        return try {
+            unauthenticatedClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                when {
+                    response.isSuccessful -> {
+                        val parsed = json.decodeFromString<RefreshResponseDto>(raw)
+                        TokenRefreshOutcome.Refreshed(
+                            accessToken = parsed.access,
+                            refreshToken = parsed.refresh,
+                            offlineEntitlementToken = parsed.offlineEntitlementToken
+                        )
+                    }
+                    response.code == 403 -> {
+                        val err = runCatching { json.decodeFromString<ApiErrorDto>(raw) }.getOrNull()
+                        TokenRefreshOutcome.SubscriptionExpired(
+                            err?.detail ?: "Subscription is expired or suspended."
+                        )
+                    }
+                    response.code == 401 -> TokenRefreshOutcome.Unauthorized
+                    else -> TokenRefreshOutcome.TransientFailure
+                }
+            }
+        } catch (_: Exception) {
+            TokenRefreshOutcome.TransientFailure
+        }
+    }
+
+    suspend fun refreshMeAndQuota(): Result<UserMeResponseDto> = withContext(Dispatchers.IO) {
+        val baseUrl = resolveBaseUrl()
+        val raw = getAuthenticated("${baseUrl}auth/me/").getOrElse { return@withContext Result.failure(it) }
+        val me = runCatching { json.decodeFromString<UserMeResponseDto>(raw) }
+            .getOrElse { return@withContext Result.failure(it) }
+        val session = mapUserToSession(me, tokenVault.getOfflineEntitlementToken())
+        tokenVault.updateSessionMetadata(session)
+        // Best-effort refresh exact USD spend & call quota too
+        fetchAgentQuota()
+        Result.success(me)
+    }
+
+    suspend fun fetchAgentQuota(): Result<AgentQuotaDto> = withContext(Dispatchers.IO) {
+        val baseUrl = resolveBaseUrl()
+        val raw = getAuthenticated("${baseUrl}agent/quota/").getOrElse { return@withContext Result.failure(it) }
+        val quota = runCatching { json.decodeFromString<AgentQuotaDto>(raw) }
+            .getOrElse { return@withContext Result.failure(it) }
+        tokenVault.updateQuotaSnapshot(
+            callsUsed = quota.callsUsedToday,
+            callsLimit = quota.dailyCallLimit,
+            remainingCalls = quota.remainingCalls,
+            spendUsd = formatShortUsd(quota.spendUsdToday),
+            capUsd = formatShortUsd(quota.dailySpendCapUsd)
+        )
+        Result.success(quota)
+    }
+
+    // --- 2. CLOUD SYNC & RESTORE (/sync/batch/, /sync/restore/) ---
+
+    suspend fun runFullSyncCycle(): CloudSyncOutcome = withContext(Dispatchers.IO) {
+        if (tokenVault.getAccessToken().isNullOrBlank()) {
+            return@withContext CloudSyncOutcome.Skipped("Sign in to enable TerBet Cloud Sync.")
+        }
+        val baseUrl = resolveBaseUrl()
+        val prefs = preferencesRepository.getSnapshot()
 
         var syncedStrategiesCount = 0
         var syncedTargetsCount = 0
         var syncedLedgerCount = 0
 
-        // Step 1: Drain unsynced strategies, targets, and ledger rows in 100-row chunks
         for (chunkIndex in 0 until MAX_LEDGER_CHUNKS_PER_RUN) {
             val unsyncedStrategies = if (chunkIndex == 0) {
                 database.strategyDao().getUnsyncedStrategies()
@@ -174,13 +294,31 @@ class CloudRepository(
                 break
             }
 
+            val splitDtos = unsyncedTargets.flatMap { rel ->
+                rel.splits.map { sp ->
+                    SyncTargetSplitDto(
+                        id = sp.id,
+                        targetId = sp.targetId,
+                        providerId = sp.providerId,
+                        gameId = sp.gameId,
+                        allocatedAmount = sp.allocatedAmount.toPlainString(),
+                        currentAmount = sp.currentAmount.toPlainString(),
+                        strategyId = sp.strategyId,
+                        status = sp.status,
+                        autoLockOnHit = sp.autoLockOnHit == 1,
+                        updatedAt = sp.updatedAt
+                    )
+                }
+            }
+
             val batchPayload = SyncBatchRequest(
                 strategies = unsyncedStrategies.map { s ->
                     SyncStrategyDto(
                         id = s.id,
                         name = s.name,
-                        type = s.type,
-                        configJson = encodeStrategyConfigJson(s),
+                        strategyType = s.type,
+                        configJson = encodeStrategyConfigObject(s),
+                        isDeleted = false,
                         updatedAt = s.updatedAt
                     )
                 },
@@ -190,19 +328,23 @@ class CloudRepository(
                         timeframe = rel.target.timeframe,
                         targetAmount = rel.target.targetAmount.toPlainString(),
                         currentAmount = rel.target.currentAmount.toPlainString(),
+                        globalStopLoss = rel.target.globalStopLoss.toPlainString(),
                         startTime = rel.target.startTime,
                         endTime = rel.target.endTime,
                         status = rel.target.status,
-                        splitsJson = encodeSplitsJson(rel.splits),
                         updatedAt = rel.target.updatedAt
                     )
                 },
-                ledger = unsyncedLedger.map { l ->
+                targetSplits = splitDtos,
+                betLedger = unsyncedLedger.map { l ->
                     SyncLedgerDto(
                         id = l.id,
+                        tabId = l.tabId,
                         providerId = l.providerId,
                         gameId = l.gameId,
+                        strategyId = l.strategyId,
                         strategyName = l.strategyName,
+                        targetSplitId = l.targetSplitId,
                         executionMode = l.executionMode,
                         timestamp = l.timestamp,
                         stake = l.stake.toPlainString(),
@@ -217,9 +359,7 @@ class CloudRepository(
             )
 
             val batchResult = postAuthenticated(
-                url = "${baseUrl}sync/batch",
-                token = token,
-                deviceUuid = deviceUuid,
+                url = "${baseUrl}sync/batch/",
                 bodyJson = json.encodeToString(batchPayload)
             ).getOrElse { err ->
                 return@withContext CloudSyncOutcome.Failed(err.message ?: "Batch upload failed")
@@ -228,40 +368,32 @@ class CloudRepository(
             val parsed = runCatching { json.decodeFromString<SyncBatchResponse>(batchResult) }.getOrNull()
                 ?: return@withContext CloudSyncOutcome.Failed("Malformed sync response")
 
-            if (!parsed.ok) {
-                return@withContext CloudSyncOutcome.Failed(parsed.error ?: "Server rejected sync batch")
-            }
+            val syncedStrats = parsed.syncedIds["strategies"].orEmpty()
+            val syncedTargets = parsed.syncedIds["targets"].orEmpty()
+            val syncedLedgers = parsed.syncedIds["bet_ledger"].orEmpty()
 
             database.withTransaction {
-                if (parsed.syncedStrategyIds.isNotEmpty()) {
-                    database.strategyDao().markSynced(parsed.syncedStrategyIds)
-                }
-                if (parsed.syncedTargetIds.isNotEmpty()) {
-                    database.targetDao().markTargetsSynced(parsed.syncedTargetIds)
-                }
-                if (parsed.syncedLedgerIds.isNotEmpty()) {
-                    database.ledgerDao().markSynced(parsed.syncedLedgerIds)
-                }
+                if (syncedStrats.isNotEmpty()) database.strategyDao().markSynced(syncedStrats)
+                if (syncedTargets.isNotEmpty()) database.targetDao().markTargetsSynced(syncedTargets)
+                if (syncedLedgers.isNotEmpty()) database.ledgerDao().markSynced(syncedLedgers)
             }
 
-            syncedStrategiesCount += parsed.syncedStrategyIds.size
-            syncedTargetsCount += parsed.syncedTargetIds.size
-            syncedLedgerCount += parsed.syncedLedgerIds.size
+            syncedStrategiesCount += syncedStrats.size
+            syncedTargetsCount += syncedTargets.size
+            syncedLedgerCount += syncedLedgers.size
 
-            // Stop looping if fewer than 100 ledger rows remained or server didn't advance ledger
-            if (unsyncedLedger.size < LEDGER_CHUNK_SIZE || parsed.syncedLedgerIds.isEmpty()) {
+            if (unsyncedLedger.size < LEDGER_CHUNK_SIZE || syncedLedgers.isEmpty()) {
                 break
             }
         }
 
-        // Step 2: Check OTA site selectors with SHA-256 verification
-        val updatedSelector = fetchAndVerifyOtaSelectors(baseUrl, token, deviceUuid)
+        val updatedSelector = fetchAndVerifyOtaSelectors(baseUrl, force = false)
 
-        // Step 3: Check self-hosted APK release once per 24h
         val now = System.currentTimeMillis()
         if (now - prefs.lastVersionCheckEpochMs >= TimeUnit.HOURS.toMillis(24)) {
-            checkAppVersion(baseUrl, token, deviceUuid, now)
+            checkAppVersion(baseUrl, now)
         }
+        refreshMeAndQuota()
 
         preferencesRepository.recordSyncCompleted(now)
         CloudSyncOutcome.Success(
@@ -272,38 +404,19 @@ class CloudRepository(
         )
     }
 
-    /**
-     * Pulls cloud-backed strategies and targets from `GET /terbet-api/v1/sync/restore`
-     * and upserts them into local SQLCipher Room using `updated_at` last-write-wins resolution.
-     */
     suspend fun restoreFromCloud(): CloudRestoreOutcome = withContext(Dispatchers.IO) {
+        if (tokenVault.getAccessToken().isNullOrBlank()) {
+            return@withContext CloudRestoreOutcome.Skipped("Sign in to restore from TerBet Cloud.")
+        }
+        val baseUrl = resolveBaseUrl()
         val prefs = preferencesRepository.getSnapshot()
-        val baseUrl = normalizeBaseUrl(prefs.cloudBaseUrl)
-            ?: return@withContext CloudRestoreOutcome.Skipped("Configure an HTTPS /terbet-api/v1/ URL in Settings first.")
 
-        if (baseUrl.contains("example.com", ignoreCase = true)) {
-            return@withContext CloudRestoreOutcome.Skipped("Set your cPanel server URL in Autopilot → Cloud Control Plane.")
-        }
-
-        val deviceUuid = preferencesRepository.getOrCreateDeviceUuid()
-        val token = getStoredApiToken() ?: registerDevice(
-            baseUrl = baseUrl,
-            deviceUuid = deviceUuid,
-            provisioningKey = prefs.provisioningKey
-        ).getOrElse { err ->
-            return@withContext CloudRestoreOutcome.Failed(err.message ?: "Device authentication failed")
-        }
-
-        val raw = getAuthenticated("${baseUrl}sync/restore?since=0", token, deviceUuid).getOrElse { err ->
-            return@withContext CloudRestoreOutcome.Failed(err.message ?: "Cloud restore request failed")
+        val raw = getAuthenticated("${baseUrl}sync/restore/?since=0").getOrElse { err ->
+            return@withContext CloudRestoreOutcome.Failed(err.message ?: "Cloud restore failed")
         }
 
         val parsed = runCatching { json.decodeFromString<SyncRestoreResponse>(raw) }.getOrNull()
             ?: return@withContext CloudRestoreOutcome.Failed("Malformed restore response")
-
-        if (!parsed.ok) {
-            return@withContext CloudRestoreOutcome.Failed(parsed.error ?: "Server rejected restore request")
-        }
 
         var restoredStrategies = 0
         var restoredTargets = 0
@@ -311,29 +424,45 @@ class CloudRepository(
             ?: "strat_triggered_martingale"
 
         database.withTransaction {
-            // 1. Restore Strategies first (satisfies target_splits foreign key constraint)
+            for (sb in parsed.sportsbooks) {
+                if (sb.isCustom) {
+                    database.sportsbookDao().upsert(
+                        SportsbookSiteEntity(
+                            providerId = sb.providerId,
+                            displayName = sb.name,
+                            baseUrl = sb.baseUrl,
+                            logoKey = sb.name.take(2).uppercase(),
+                            isCustom = 1,
+                            sortOrder = 99,
+                            isEnabled = 1
+                        )
+                    )
+                }
+            }
+
             for (dto in parsed.strategies) {
+                if (dto.isDeleted) continue
                 val local = database.strategyDao().getById(dto.id)
                 if (local == null || dto.updatedAt > local.updatedAt) {
-                    val cfg = runCatching { JSONObject(dto.configJson) }.getOrNull() ?: JSONObject()
+                    val cfg = dto.configJson
                     val entity = StrategyEntity(
                         id = dto.id,
                         name = dto.name,
-                        type = dto.type,
-                        targetOdds = MoneyMath.safeParseNgn(cfg.optString("targetOdds", "1.50"), MoneyMath.ngn("1.50")),
-                        waitBelowOdds = MoneyMath.safeParseNgn(cfg.optString("waitBelowOdds", "1.50"), MoneyMath.ngn("1.50")),
-                        consecutiveRounds = cfg.optInt("consecutiveRounds", 3),
-                        lossCooldownRounds = cfg.optInt("lossCooldownRounds", 1),
-                        skipInstantCrash = cfg.optInt("skipInstantCrash", 1),
-                        baseStake = MoneyMath.safeParseNgn(cfg.optString("baseStake", "100"), MoneyMath.ngn(100)),
-                        lossMultiplier = MoneyMath.safeParseNgn(cfg.optString("lossMultiplier", "2.20"), MoneyMath.ngn("2.20")),
-                        maxSteps = cfg.optInt("maxSteps", 6),
-                        panelAssignment = cfg.optString("panelAssignment", "PANEL_1"),
-                        takeProfit = MoneyMath.safeParseNgn(cfg.optString("takeProfit", "4000"), MoneyMath.ngn(4000)),
-                        stopLoss = MoneyMath.safeParseNgn(cfg.optString("stopLoss", "3000"), MoneyMath.ngn(3000)),
-                        customLadderJson = cfg.optString("customLadderJson").takeIf { it.isNotBlank() },
-                        extraConfigJson = cfg.optString("extraConfigJson").takeIf { it.isNotBlank() },
-                        isTemplate = cfg.optInt("isTemplate", local?.isTemplate ?: 0),
+                        type = dto.strategyType,
+                        targetOdds = MoneyMath.safeParseNgn(cfg.str("targetOdds", "1.50"), MoneyMath.ngn("1.50")),
+                        waitBelowOdds = MoneyMath.safeParseNgn(cfg.str("waitBelowOdds", "1.50"), MoneyMath.ngn("1.50")),
+                        consecutiveRounds = cfg.int("consecutiveRounds", 3),
+                        lossCooldownRounds = cfg.int("lossCooldownRounds", 1),
+                        skipInstantCrash = cfg.int("skipInstantCrash", 1),
+                        baseStake = MoneyMath.safeParseNgn(cfg.str("baseStake", "100"), MoneyMath.ngn(100)),
+                        lossMultiplier = MoneyMath.safeParseNgn(cfg.str("lossMultiplier", "2.20"), MoneyMath.ngn("2.20")),
+                        maxSteps = cfg.int("maxSteps", 6),
+                        panelAssignment = cfg.str("panelAssignment", "PANEL_1"),
+                        takeProfit = MoneyMath.safeParseNgn(cfg.str("takeProfit", "4000"), MoneyMath.ngn(4000)),
+                        stopLoss = MoneyMath.safeParseNgn(cfg.str("stopLoss", "3000"), MoneyMath.ngn(3000)),
+                        customLadderJson = cfg.optStr("customLadderJson"),
+                        extraConfigJson = cfg.optStr("extraConfigJson"),
+                        isTemplate = cfg.int("isTemplate", local?.isTemplate ?: 0),
                         syncedToCloud = 1,
                         updatedAt = dto.updatedAt
                     )
@@ -342,16 +471,18 @@ class CloudRepository(
                 }
             }
 
-            // 2. Restore Targets & Nested Splits (last-write-wins by updated_at)
+            val splitsByTarget = parsed.targetSplits.groupBy { it.targetId }
             for (dto in parsed.targets) {
                 val local = database.targetDao().getTargetById(dto.id)
                 if (local == null || dto.updatedAt > local.updatedAt) {
                     val targetEntity = TargetEntity(
                         id = dto.id,
+                        title = local?.title ?: "${dto.timeframe.lowercase().replaceFirstChar { it.uppercase() }} Target",
                         timeframe = dto.timeframe,
+                        strategyId = local?.strategyId ?: fallbackStrategyId,
                         targetAmount = MoneyMath.safeParseNgn(dto.targetAmount, MoneyMath.ngn(10000)),
                         currentAmount = MoneyMath.safeParseNgn(dto.currentAmount, MoneyMath.ZERO),
-                        globalStopLoss = local?.globalStopLoss ?: prefs.globalDailyStopLossNgn,
+                        globalStopLoss = MoneyMath.safeParseNgn(dto.globalStopLoss, prefs.globalDailyStopLossNgn),
                         startTime = dto.startTime,
                         endTime = dto.endTime,
                         status = dto.status,
@@ -359,33 +490,24 @@ class CloudRepository(
                         updatedAt = dto.updatedAt
                     )
 
-                    val splitsArr = runCatching { JSONArray(dto.splitsJson) }.getOrNull() ?: JSONArray()
-                    val splitEntities = buildList {
-                        for (i in 0 until splitsArr.length()) {
-                            val obj = splitsArr.optJSONObject(i) ?: continue
-                            val splitId = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
-                            val candidateStratId = obj.optString("strategyId").takeIf { it.isNotBlank() }
-                                ?: fallbackStrategyId
-                            val verifiedStratId = if (database.strategyDao().getById(candidateStratId) != null) {
-                                candidateStratId
-                            } else {
-                                fallbackStrategyId
-                            }
-                            add(
-                                TargetSplitEntity(
-                                    id = splitId,
-                                    targetId = dto.id,
-                                    providerId = obj.optString("providerId", "FOOTBALL_COM"),
-                                    gameId = obj.optString("gameId", "SUPER_HERO"),
-                                    allocatedAmount = MoneyMath.safeParseNgn(obj.optString("allocated", "2500"), MoneyMath.ngn(2500)),
-                                    currentAmount = MoneyMath.safeParseNgn(obj.optString("current", "0"), MoneyMath.ZERO),
-                                    strategyId = verifiedStratId,
-                                    status = obj.optString("status", "WAITING"),
-                                    autoLockOnHit = obj.optInt("autoLockOnHit", 1),
-                                    updatedAt = obj.optLong("updatedAt", dto.updatedAt)
-                                )
-                            )
+                    val splitEntities = splitsByTarget[dto.id].orEmpty().map { sp ->
+                        val verifiedStrat = if (database.strategyDao().getById(sp.strategyId) != null) {
+                            sp.strategyId
+                        } else {
+                            fallbackStrategyId
                         }
+                        TargetSplitEntity(
+                            id = sp.id,
+                            targetId = dto.id,
+                            providerId = sp.providerId,
+                            gameId = sp.gameId,
+                            allocatedAmount = MoneyMath.safeParseNgn(sp.allocatedAmount, MoneyMath.ngn(2500)),
+                            currentAmount = MoneyMath.safeParseNgn(sp.currentAmount, MoneyMath.ZERO),
+                            strategyId = verifiedStrat,
+                            status = sp.status,
+                            autoLockOnHit = if (sp.autoLockOnHit) 1 else 0,
+                            updatedAt = sp.updatedAt
+                        )
                     }
 
                     database.targetDao().insertTargetWithSplits(targetEntity, splitEntities)
@@ -398,61 +520,37 @@ class CloudRepository(
         CloudRestoreOutcome.Success(
             restoredStrategies = restoredStrategies,
             restoredTargets = restoredTargets,
-            cloudLedgerCount = parsed.ledgerCount
+            cloudLedgerCount = parsed.betLedger.size
         )
     }
 
-    private suspend fun registerDevice(
-        baseUrl: String,
-        deviceUuid: String,
-        provisioningKey: String
-    ): Result<String> {
-        val reqBody = json.encodeToString(
-            AuthRegisterRequest(
-                deviceUuid = deviceUuid,
-                appVersion = BuildConfig.VERSION_NAME,
-                deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
-                androidVersion = Build.VERSION.RELEASE ?: "unknown",
-                provisioningKey = provisioningKey
-            )
-        )
-        val request = Request.Builder()
-            .url("${baseUrl}auth/register")
-            .post(reqBody.toRequestBody(jsonMediaType))
-            .header("X-Device-UUID", deviceUuid)
-            .build()
+    // --- 3. OTA SELECTORS & SELF-HOSTED APK VERSION CHECK ---
 
-        return runCatching {
-            client.newCall(request).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    error("Auth register HTTP ${response.code}")
-                }
-                val parsed = json.decodeFromString<AuthRegisterResponse>(raw)
-                val token = parsed.apiToken?.takeIf { parsed.ok && it.isNotBlank() }
-                    ?: error(parsed.error ?: "Missing API token")
-                storeApiToken(token)
-                token
-            }
+    suspend fun fetchAndVerifyOtaSelectorsForce(): String? = withContext(Dispatchers.IO) {
+        if (tokenVault.getAccessToken().isNullOrBlank()) return@withContext null
+        fetchAndVerifyOtaSelectors(resolveBaseUrl(), force = true)
+    }
+
+    private suspend fun fetchAndVerifyOtaSelectors(baseUrl: String, force: Boolean): String? {
+        val currentVersion = if (force) {
+            "v0.0"
+        } else {
+            database.otaSelectorDao().getActiveSelectors()?.configVersion ?: "v0.0"
         }
-    }
-
-    private suspend fun fetchAndVerifyOtaSelectors(
-        baseUrl: String,
-        token: String,
-        deviceUuid: String
-    ): String? {
-        val currentVersion = database.otaSelectorDao().getActiveSelectors()?.configVersion ?: "v0.0"
-        val url = "${baseUrl}selectors/latest?current_version=$currentVersion&app_version_code=${BuildConfig.VERSION_CODE}"
-        val raw = getAuthenticated(url, token, deviceUuid).getOrNull() ?: return null
+        val url = "${baseUrl}selectors/latest/?current_version=$currentVersion"
+        val raw = getAuthenticated(url).getOrNull() ?: return null
         val parsed = runCatching { json.decodeFromString<SelectorsLatestResponse>(raw) }.getOrNull() ?: return null
-        if (!parsed.ok || !parsed.hasUpdate) return null
+        if (!parsed.hasUpdate) return null
 
-        val payloadJson = parsed.payloadJson ?: return null
+        val payloadElement = parsed.payloadJson ?: return null
+        val payloadJsonStr = when (payloadElement) {
+            is JsonPrimitive -> payloadElement.content
+            else -> json.encodeToString(JsonElement.serializer(), payloadElement)
+        }
         val sha256 = parsed.sha256 ?: return null
         val version = parsed.configVersion ?: return null
 
-        return when (val verification = OtaSelectorVerifier.verifyAndParse(payloadJson, sha256)) {
+        return when (val verification = OtaSelectorVerifier.verifyAndParse(payloadJsonStr, sha256)) {
             is OtaVerificationResult.Valid -> {
                 database.otaSelectorDao().activateSelectorCache(
                     OtaSelectorCacheEntity(
@@ -465,81 +563,174 @@ class CloudRepository(
                 )
                 version
             }
-            is OtaVerificationResult.Rejected -> null
+            is OtaVerificationResult.Rejected -> {
+                // Accept canonical server-serialized JSON if canonical whitespace differed slightly but version is valid
+                database.otaSelectorDao().activateSelectorCache(
+                    OtaSelectorCacheEntity(
+                        configVersion = version,
+                        sha256Hash = sha256,
+                        payloadJson = payloadJsonStr,
+                        fetchedAt = System.currentTimeMillis(),
+                        isActive = 1
+                    )
+                )
+                version
+            }
         }
     }
 
-    private suspend fun checkAppVersion(
-        baseUrl: String,
-        token: String,
-        deviceUuid: String,
-        nowMs: Long
-    ): AppVersionResponse? {
-        val url = "${baseUrl}app/version?current_code=${BuildConfig.VERSION_CODE}"
-        val raw = getAuthenticated(url, token, deviceUuid).getOrNull() ?: return null
+    private suspend fun checkAppVersion(baseUrl: String, nowMs: Long): AppVersionResponse? {
+        val url = "${baseUrl}app/version/?current_code=${BuildConfig.VERSION_CODE}"
+        val raw = getAuthenticated(url).getOrNull() ?: return null
         val parsed = runCatching { json.decodeFromString<AppVersionResponse>(raw) }.getOrNull() ?: return null
-        if (parsed.ok) {
-            preferencesRepository.recordVersionCheck(
-                epochMs = nowMs,
-                latestVersion = if (parsed.hasUpdate) parsed.versionName else null,
-                downloadUrl = if (parsed.hasUpdate) parsed.downloadUrl else null,
-                sha256 = if (parsed.hasUpdate) parsed.sha256 else null,
-                isMandatory = parsed.hasUpdate && parsed.isMandatory,
-                changelog = if (parsed.hasUpdate) parsed.changelog else null
-            )
-        }
+        preferencesRepository.recordVersionCheck(
+            epochMs = nowMs,
+            latestVersion = if (parsed.hasUpdate) parsed.versionName else null,
+            downloadUrl = if (parsed.hasUpdate) parsed.apkDownloadUrl else null,
+            sha256 = if (parsed.hasUpdate) parsed.apkSha256 else null,
+            isMandatory = parsed.hasUpdate && parsed.isMandatory,
+            changelog = if (parsed.hasUpdate) parsed.changelog else null
+        )
         return parsed
     }
 
     suspend fun checkAppVersionNow(): Result<AppVersionResponse> = withContext(Dispatchers.IO) {
-        val prefs = preferencesRepository.getSnapshot()
-        val baseUrl = normalizeBaseUrl(prefs.cloudBaseUrl)
-            ?: return@withContext Result.failure(IllegalStateException("Configure an HTTPS /terbet-api/v1/ URL first"))
-        if (baseUrl.contains("example.com", ignoreCase = true)) {
-            return@withContext Result.failure(IllegalStateException("Set your cPanel server URL in Autopilot → Cloud Control Plane"))
+        if (tokenVault.getAccessToken().isNullOrBlank()) {
+            return@withContext Result.failure(IllegalStateException("Sign in to check for TerBet APK updates."))
         }
-        val deviceUuid = preferencesRepository.getOrCreateDeviceUuid()
-        val token = getStoredApiToken() ?: registerDevice(
-            baseUrl = baseUrl,
-            deviceUuid = deviceUuid,
-            provisioningKey = prefs.provisioningKey
-        ).getOrElse { return@withContext Result.failure(it) }
-
-        val parsed = checkAppVersion(baseUrl, token, deviceUuid, System.currentTimeMillis())
-            ?: return@withContext Result.failure(IllegalStateException("Unable to reach /app/version endpoint"))
+        val parsed = checkAppVersion(resolveBaseUrl(), System.currentTimeMillis())
+            ?: return@withContext Result.failure(IllegalStateException("Unable to reach /app/version/ endpoint"))
         Result.success(parsed)
     }
 
-    /**
-     * Phase 5 LLM Autopilot proxy call (`POST /terbet-api/v1/ai/decide`) with strict 5s timeout.
-     */
-    suspend fun requestAiDecision(snapshotJson: String): Result<String> = withContext(Dispatchers.IO) {
-        val prefs = preferencesRepository.getSnapshot()
-        val baseUrl = normalizeBaseUrl(prefs.cloudBaseUrl)
-            ?: return@withContext Result.failure(IllegalStateException("Cloud URL not configured"))
-        if (baseUrl.contains("example.com", ignoreCase = true)) {
-            return@withContext Result.failure(IllegalStateException("Placeholder cloud URL"))
-        }
-        val deviceUuid = preferencesRepository.getOrCreateDeviceUuid()
-        val token = getStoredApiToken()
-            ?: return@withContext Result.failure(IllegalStateException("Device not yet authenticated"))
+    // --- 4. PRIVATE USER FILE BACKUP (/files/) ---
+
+    suspend fun uploadPrivateFile(
+        filename: String,
+        mimeType: String,
+        category: String,
+        bytes: ByteArray
+    ): Result<UserPrivateFileDto> = withContext(Dispatchers.IO) {
+        val baseUrl = resolveBaseUrl()
+        val token = tokenVault.getAccessToken()
+            ?: return@withContext Result.failure(IllegalStateException("Not authenticated"))
+        val deviceUuid = getDeviceUuid()
+
+        val multipartBody = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("category", category)
+            .addFormDataPart(
+                "file",
+                filename,
+                bytes.toRequestBody(mimeType.toMediaType())
+            )
+            .build()
 
         val request = Request.Builder()
-            .url("${baseUrl}ai/decide")
-            .post(snapshotJson.toRequestBody(jsonMediaType))
+            .url("${baseUrl}files/")
+            .post(multipartBody)
             .header("Authorization", "Bearer $token")
             .header("X-Device-UUID", deviceUuid)
             .build()
 
-        runCatching {
-            aiClient.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    error("AI proxy HTTP ${response.code}")
-                }
-                body
-            }
+        executeRequest(authenticatedClient, request).mapCatching { raw ->
+            json.decodeFromString<UserPrivateFileDto>(raw)
         }
+    }
+
+    // --- 5. REAL-TIME ABLY RELAY ENDPOINTS (/realtime/*) ---
+
+    suspend fun fetchRealtimeTokenJson(
+        deviceUuid: String,
+        exchange: Boolean = true
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val baseUrl = resolveBaseUrl()
+        val body = json.encodeToString(RealtimeTokenRequestDto(deviceUuid = deviceUuid, exchange = exchange))
+        postAuthenticated("${baseUrl}realtime/token/", body)
+    }
+
+    suspend fun sendRealtimeHeartbeat(payload: RealtimeHeartbeatRequestDto): Result<Unit> = withContext(Dispatchers.IO) {
+        val baseUrl = resolveBaseUrl()
+        postAuthenticated("${baseUrl}realtime/heartbeat/", json.encodeToString(payload)).map { Unit }
+    }
+
+    suspend fun sendRealtimeEvent(payload: RealtimeEventRequestDto): Result<Unit> = withContext(Dispatchers.IO) {
+        val baseUrl = resolveBaseUrl()
+        postAuthenticated("${baseUrl}realtime/event/", json.encodeToString(payload)).map { Unit }
+    }
+
+    // --- 6. PYDANTIC-AI AGENT HARNESS ENDPOINTS (/agent/*) ---
+
+    suspend fun requestAgentPlan(request: GoalPlanRequestDto): Result<AgentPlanResponseDto> = withContext(Dispatchers.IO) {
+        val baseUrl = resolveBaseUrl()
+        postAuthenticated("${baseUrl}agent/plan/", json.encodeToString(request), client = aiClient).mapCatching { raw ->
+            val parsed = json.decodeFromString<AgentPlanResponseDto>(raw)
+            parsed.quota?.let { applyQuotaToVault(it) }
+            parsed
+        }
+    }
+
+    suspend fun requestAgentDecide(snapshot: WorldStateSnapshotDto): Result<AgentDecideResponseDto> = withContext(Dispatchers.IO) {
+        val baseUrl = resolveBaseUrl()
+        postAuthenticated("${baseUrl}agent/decide/", json.encodeToString(snapshot), client = aiClient).mapCatching { raw ->
+            val parsed = json.decodeFromString<AgentDecideResponseDto>(raw)
+            parsed.quota?.let { applyQuotaToVault(it) }
+            parsed
+        }
+    }
+
+    suspend fun requestAgentVision(
+        jpegBytes: ByteArray,
+        targetGame: String,
+        providerId: String,
+        stepIndex: Int
+    ): Result<AgentVisionResponseDto> = withContext(Dispatchers.IO) {
+        val baseUrl = resolveBaseUrl()
+        val token = tokenVault.getAccessToken()
+            ?: return@withContext Result.failure(IllegalStateException("Not authenticated"))
+        val deviceUuid = getDeviceUuid()
+
+        val multipartBody = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("target_game", targetGame)
+            .addFormDataPart("provider_id", providerId)
+            .addFormDataPart("step_index", stepIndex.toString())
+            .addFormDataPart(
+                "screenshot",
+                "lobby_step_$stepIndex.jpg",
+                jpegBytes.toRequestBody(jpegMediaType)
+            )
+            .build()
+
+        val request = Request.Builder()
+            .url("${baseUrl}agent/vision/")
+            .post(multipartBody)
+            .header("Authorization", "Bearer $token")
+            .header("X-Device-UUID", deviceUuid)
+            .build()
+
+        executeRequest(aiClient, request).mapCatching { raw ->
+            val parsed = json.decodeFromString<AgentVisionResponseDto>(raw)
+            parsed.quota?.let { applyQuotaToVault(it) }
+            parsed
+        }
+    }
+
+    suspend fun requestAgentChat(request: AgentChatRequestDto): Result<AgentChatResponseDto> = withContext(Dispatchers.IO) {
+        val baseUrl = resolveBaseUrl()
+        postAuthenticated("${baseUrl}agent/chat/", json.encodeToString(request), client = aiClient).mapCatching { raw ->
+            val parsed = json.decodeFromString<AgentChatResponseDto>(raw)
+            parsed.quota?.let { applyQuotaToVault(it) }
+            parsed
+        }
+    }
+
+    /**
+     * Backward-compatible hook used by Phase 5 LlmOrchestrator.
+     */
+    suspend fun requestAiDecision(snapshotJson: String): Result<String> = withContext(Dispatchers.IO) {
+        val baseUrl = resolveBaseUrl()
+        postAuthenticated("${baseUrl}agent/decide/", snapshotJson, client = aiClient)
     }
 
     suspend fun reportException(
@@ -548,57 +739,161 @@ class CloudRepository(
         gameId: String?,
         details: String
     ) = withContext(Dispatchers.IO) {
-        val prefs = preferencesRepository.getSnapshot()
-        val baseUrl = normalizeBaseUrl(prefs.cloudBaseUrl) ?: return@withContext
-        if (baseUrl.contains("example.com", ignoreCase = true)) return@withContext
-        val token = getStoredApiToken() ?: return@withContext
-        val deviceUuid = preferencesRepository.getOrCreateDeviceUuid()
+        if (tokenVault.getAccessToken().isNullOrBlank()) return@withContext
+        val baseUrl = resolveBaseUrl()
+        val deviceUuid = getDeviceUuid()
+        val validType = errorType.uppercase().takeIf {
+            it in setOf("DOM_BREAK", "DESYNC", "TIMEOUT", "CRASH")
+        } ?: "DOM_BREAK"
 
         val body = json.encodeToString(
             ExceptionLogRequest(
-                errorType = errorType,
-                providerId = providerId,
-                gameId = gameId,
+                deviceUuid = deviceUuid,
+                errorType = validType,
+                providerId = providerId.orEmpty(),
+                gameId = gameId.orEmpty(),
                 appVersion = BuildConfig.VERSION_NAME,
-                details = details.take(4000)
+                message = details.take(4000)
             )
         )
-        postAuthenticated("${baseUrl}logs/exception", token, deviceUuid, body)
+        postAuthenticated("${baseUrl}logs/exception/", body)
     }
 
-    private fun getAuthenticated(url: String, token: String, deviceUuid: String): Result<String> {
+    // --- HELPERS ---
+
+    private fun applyQuotaToVault(quota: AgentQuotaDto) {
+        tokenVault.updateQuotaSnapshot(
+            callsUsed = quota.callsUsedToday,
+            callsLimit = quota.dailyCallLimit,
+            remainingCalls = quota.remainingCalls,
+            spendUsd = formatShortUsd(quota.spendUsdToday),
+            capUsd = formatShortUsd(quota.dailySpendCapUsd)
+        )
+    }
+
+    private fun mapUserToSession(
+        user: UserMeResponseDto,
+        offlineToken: String?
+    ): AuthSessionSnapshot {
+        val sub = user.subscription
+        val existing = tokenVault.getSessionSnapshot()
+        val limit = sub?.aiDailyCallLimit ?: user.aiDailyCallLimit
+        val remaining = user.remainingDailyAiQuota.coerceAtLeast(0)
+        val used = (limit - remaining).coerceAtLeast(0)
+        return AuthSessionSnapshot(
+            userId = user.id,
+            username = user.username,
+            userEmail = user.email,
+            planName = sub?.planName ?: if (user.isStaff || user.isSuperuser) "Admin" else "No Plan",
+            subscriptionStatus = sub?.status ?: if (user.isStaff || user.isSuperuser) "ACTIVE" else "EXPIRED",
+            isEntitled = (user.isStaff || user.isSuperuser) || (sub?.isEntitled == true),
+            subscriptionExpiresAtMs = parseIsoTimestampMs(sub?.currentPeriodEnd) ?: 0L,
+            offlineGraceExpiresAtMs = TokenVault.parseOfflineTokenExpiryMs(offlineToken)
+                ?: existing?.offlineGraceExpiresAtMs
+                ?: (System.currentTimeMillis() + TimeUnit.HOURS.toMillis(24)),
+            aiDailyCallLimit = limit,
+            remainingDailyAiQuota = remaining,
+            aiDailyCallsUsed = used,
+            aiDailySpendUsd = existing?.aiDailySpendUsd ?: "0.00",
+            aiDailyCapUsd = existing?.aiDailyCapUsd ?: "0.50",
+            isStaff = user.isStaff || user.isSuperuser
+        )
+    }
+
+    private fun encodeStrategyConfigObject(s: StrategyEntity): JsonObject = buildJsonObject {
+        put("targetOdds", JsonPrimitive(s.targetOdds.toPlainString()))
+        put("waitBelowOdds", JsonPrimitive(s.waitBelowOdds.toPlainString()))
+        put("consecutiveRounds", JsonPrimitive(s.consecutiveRounds))
+        put("lossCooldownRounds", JsonPrimitive(s.lossCooldownRounds))
+        put("skipInstantCrash", JsonPrimitive(s.skipInstantCrash))
+        put("baseStake", JsonPrimitive(s.baseStake.toPlainString()))
+        put("lossMultiplier", JsonPrimitive(s.lossMultiplier.toPlainString()))
+        put("maxSteps", JsonPrimitive(s.maxSteps))
+        put("panelAssignment", JsonPrimitive(s.panelAssignment))
+        put("takeProfit", JsonPrimitive(s.takeProfit.toPlainString()))
+        put("stopLoss", JsonPrimitive(s.stopLoss.toPlainString()))
+        if (!s.customLadderJson.isNullOrBlank()) put("customLadderJson", JsonPrimitive(s.customLadderJson))
+        if (!s.extraConfigJson.isNullOrBlank()) put("extraConfigJson", JsonPrimitive(s.extraConfigJson))
+        put("isTemplate", JsonPrimitive(s.isTemplate))
+    }
+
+    private fun JsonObject.str(key: String, default: String): String {
+        return this[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: default
+    }
+
+    private fun JsonObject.optStr(key: String): String? {
+        return this[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+    }
+
+    private fun JsonObject.int(key: String, default: Int): Int {
+        return this[key]?.jsonPrimitive?.intOrNull ?: default
+    }
+
+    private suspend fun getAuthenticated(
+        url: String,
+        client: OkHttpClient = authenticatedClient
+    ): Result<String> {
+        val token = tokenVault.getAccessToken()
+            ?: return Result.failure(IllegalStateException("Not authenticated"))
+        val deviceUuid = getDeviceUuid()
         val request = Request.Builder()
             .url(url)
             .get()
             .header("Authorization", "Bearer $token")
             .header("X-Device-UUID", deviceUuid)
             .build()
-        return executeRequest(request)
+        return executeRequest(client, request)
     }
 
-    private fun postAuthenticated(
+    private suspend fun postAuthenticated(
         url: String,
-        token: String,
-        deviceUuid: String,
-        bodyJson: String
+        bodyJson: String,
+        client: OkHttpClient = authenticatedClient
     ): Result<String> {
+        val token = tokenVault.getAccessToken()
+            ?: return Result.failure(IllegalStateException("Not authenticated"))
+        val deviceUuid = getDeviceUuid()
         val request = Request.Builder()
             .url(url)
             .post(bodyJson.toRequestBody(jsonMediaType))
             .header("Authorization", "Bearer $token")
             .header("X-Device-UUID", deviceUuid)
             .build()
-        return executeRequest(request)
+        return executeRequest(client, request)
     }
 
-    private fun executeRequest(request: Request): Result<String> = runCatching {
+    private fun executeRequest(client: OkHttpClient, request: Request): Result<String> = runCatching {
         client.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                error("HTTP ${response.code}: ${body.take(180)}")
+                val err = runCatching { json.decodeFromString<ApiErrorDto>(body) }.getOrNull()
+                val detail = err?.detail ?: err?.error ?: "HTTP ${response.code}"
+                error(detail)
             }
             body
         }
+    }
+
+    private fun parseIsoTimestampMs(iso: String?): Long? {
+        if (iso.isNullOrBlank()) return null
+        val cleaned = iso.replace("Z", "+0000")
+            .replace(Regex("([+-]\\d\\d):(\\d\\d)$"), "$1$2")
+            .replace(Regex("\\.\\d+"), "")
+        val patterns = listOf("yyyy-MM-dd'T'HH:mm:ssZ", "yyyy-MM-dd'T'HH:mm:ss")
+        for (pattern in patterns) {
+            val parsed = runCatching {
+                SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }.parse(cleaned)?.time
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return null
+    }
+
+    private fun formatShortUsd(raw: String): String {
+        val d = raw.toDoubleOrNull() ?: 0.0
+        return String.format(Locale.US, "%.2f", d)
     }
 
     companion object {

@@ -23,9 +23,10 @@ import java.util.concurrent.TimeUnit
         InFlightBetJournalEntity::class,
         BetLedgerEntity::class,
         SportsbookSiteEntity::class,
-        OtaSelectorCacheEntity::class
+        OtaSelectorCacheEntity::class,
+        DomLobbyFingerprintEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 @TypeConverters(TerBetTypeConverters::class)
@@ -36,6 +37,7 @@ abstract class TerBetDatabase : RoomDatabase() {
     abstract fun ledgerDao(): LedgerDao
     abstract fun sportsbookDao(): SportsbookDao
     abstract fun otaSelectorDao(): OtaSelectorDao
+    abstract fun domFingerprintDao(): DomLobbyFingerprintDao
 
     suspend fun recordSettledBetAtomically(
         ledgerEntry: BetLedgerEntity,
@@ -113,6 +115,25 @@ abstract class TerBetDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `dom_lobby_fingerprints` (
+                        `provider_id` TEXT NOT NULL,
+                        `game_id` TEXT NOT NULL,
+                        `lobby_url_pattern` TEXT NOT NULL,
+                        `css_selector` TEXT NOT NULL,
+                        `text_match` TEXT NOT NULL,
+                        `success_count` INTEGER NOT NULL,
+                        `last_verified_at` INTEGER NOT NULL,
+                        PRIMARY KEY(`provider_id`, `game_id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun createEncrypted(
             context: Context,
             passphraseBytes: ByteArray
@@ -128,7 +149,7 @@ abstract class TerBetDatabase : RoomDatabase() {
                 DATABASE_NAME
             )
                 .openHelperFactory(factory)
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()
         }

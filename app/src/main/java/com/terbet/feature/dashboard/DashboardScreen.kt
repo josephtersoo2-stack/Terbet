@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.Contrast
 import androidx.compose.material.icons.filled.Settings
@@ -70,12 +71,15 @@ import com.terbet.core.designsystem.TerBetCard
 import com.terbet.core.designsystem.TerBetThemeTokens
 import com.terbet.core.model.MoneyMath
 import com.terbet.core.model.TargetTimeframe
+import com.terbet.core.realtime.RealtimeConnectionState
+import com.terbet.core.security.AuthState
 
 @Composable
 fun DashboardScreen(
     state: TerBetUiState,
     onToggleTheme: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenAgentConsole: () -> Unit = {},
     onOpenAntiKillWizard: () -> Unit,
     onOpenTargets: () -> Unit = {},
     onResumeSession: (String) -> Unit,
@@ -153,6 +157,138 @@ fun DashboardScreen(
                             imageVector = Icons.Filled.Settings,
                             contentDescription = stringResource(id = R.string.cd_open_settings),
                             tint = ext.textSecondary
+                        )
+                    }
+                }
+            }
+        }
+
+        // 1a. Subscription Expired Renewal Banner (blocks bot arming until renewed)
+        val expiredAuth = state.authState as? AuthState.SubscriptionExpired
+        if (expiredAuth != null) {
+            item {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("dashboard_subscription_expired_banner"),
+                    shape = RoundedCornerShape(14.dp),
+                    color = ext.dangerCrimson.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, ext.dangerCrimson.copy(alpha = 0.65f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.WarningAmber,
+                            contentDescription = "Subscription expired warning",
+                            tint = ext.dangerCrimson,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Subscription Renewal Required",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = ext.dangerCrimson
+                            )
+                            Text(
+                                text = expiredAuth.message.ifBlank {
+                                    "Your TerBet subscription has expired. Bot arming is paused until renewed."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ext.textPrimary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1a-ii. Subscription, AI Quota & Ably Live Status Strip + 1-Tap AI Agent Console
+        item {
+            val session = when (val auth = state.authState) {
+                is AuthState.Authenticated -> auth.session
+                is AuthState.SubscriptionExpired -> auth.session
+                else -> null
+            }
+            val planBadge = session?.planName?.uppercase()?.takeIf { it.isNotBlank() } ?: "PRO"
+            val remainingCalls = state.agentQuota?.remainingCalls ?: session?.remainingDailyAiQuota
+            val dailyLimit = state.agentQuota?.dailyCallLimit ?: session?.aiDailyCallLimit
+            val quotaLabel = if (remainingCalls != null && dailyLimit != null) {
+                "AI $remainingCalls/$dailyLimit"
+            } else {
+                "AI Ready"
+            }
+            val ablyConnected = state.realtimeState is RealtimeConnectionState.Connected
+            val ablyConnecting = state.realtimeState is RealtimeConnectionState.Connecting
+
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("dashboard_saas_status_strip"),
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, ext.borderSubtle)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        StatusPill(
+                            text = planBadge,
+                            tone = if (expiredAuth != null) PillTone.CRIMSON else PillTone.EMERALD
+                        )
+                        StatusPill(
+                            text = quotaLabel,
+                            tone = PillTone.NEUTRAL
+                        )
+                        StatusPill(
+                            text = when {
+                                ablyConnected -> "LIVE"
+                                ablyConnecting -> "SYNC"
+                                else -> "OFFLINE"
+                            },
+                            tone = when {
+                                ablyConnected -> PillTone.EMERALD
+                                ablyConnecting -> PillTone.AMBER
+                                else -> PillTone.NEUTRAL
+                            },
+                            showDot = true
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = onOpenAgentConsole,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ext.profitEmerald,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(50),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .height(36.dp)
+                            .testTag("dashboard_open_agent_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = "Open AI Agent Console",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "AI Agent",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
                         )
                     }
                 }

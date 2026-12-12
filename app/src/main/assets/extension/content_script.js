@@ -577,7 +577,143 @@
         }
         break;
       }
+
+      case "TAP_LEARNED_FINGERPRINT": {
+        // Lobby navigation always runs in the top-level document frame
+        if (isIframe) return;
+        const targetEl = findElementByFingerprint(cmd.cssSelector, cmd.textMatch);
+        if (targetEl) {
+          try {
+            targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+          } catch (_) {}
+          setTimeout(() => {
+            dispatchHumanClick(targetEl);
+            sendNative({
+              type: "FINGERPRINT_TAP_RESULT",
+              tabId: "session",
+              found: true,
+              selector: cmd.cssSelector || buildStableSelector(targetEl),
+              timestamp: Date.now()
+            });
+          }, gaussianDelayMs(160, 320));
+        } else {
+          sendNative({
+            type: "FINGERPRINT_TAP_RESULT",
+            tabId: "session",
+            found: false,
+            selector: cmd.cssSelector || null,
+            timestamp: Date.now()
+          });
+        }
+        break;
+      }
+
+      case "VISION_POINT_ACTION": {
+        if (isIframe) return;
+        const action = String(cmd.visionAction || "").toUpperCase();
+        if (action === "SCROLL") {
+          const dir = String(cmd.scrollDirection || "DOWN").toUpperCase();
+          const deltaY = dir === "UP" ? -420 : 420;
+          try {
+            window.scrollBy({ top: deltaY, behavior: "smooth" });
+          } catch (_) {
+            window.scrollBy(0, deltaY);
+          }
+          break;
+        }
+        const xNorm = Number(cmd.xNorm || 0);
+        const yNorm = Number(cmd.yNorm || 0);
+        const px = Math.max(0, Math.min(window.innerWidth - 1, Math.round((xNorm / 1000) * window.innerWidth)));
+        const py = Math.max(0, Math.min(window.innerHeight - 1, Math.round((yNorm / 1000) * window.innerHeight)));
+        const hitEl = document.elementFromPoint(px, py);
+        if (!hitEl) break;
+
+        if (action === "TYPE") {
+          const inputTarget = hitEl.closest("input, textarea") || hitEl;
+          setInputValue(inputTarget, String(cmd.textToType || ""));
+          break;
+        }
+
+        if (action === "TAP") {
+          const clickable = hitEl.closest("a, button, [role='button'], [onclick], .game-card, .game-item") || hitEl;
+          const selector = buildStableSelector(clickable);
+          const textMatch = extractElementLabel(clickable);
+          dispatchHumanClick(clickable);
+          sendNative({
+            type: "VISION_FINGERPRINT_CAPTURED",
+            tabId: "session",
+            cssSelector: selector,
+            textMatch: textMatch,
+            xNorm: xNorm,
+            yNorm: yNorm,
+            timestamp: Date.now()
+          });
+        }
+        break;
+      }
     }
+  }
+
+  function extractElementLabel(el) {
+    if (!el) return "";
+    const aria = el.getAttribute && (el.getAttribute("aria-label") || el.getAttribute("title") || el.getAttribute("alt"));
+    if (aria && aria.trim()) return aria.trim().slice(0, 64);
+    const img = el.querySelector && el.querySelector("img[alt]");
+    if (img && img.getAttribute("alt")) return img.getAttribute("alt").trim().slice(0, 64);
+    const text = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+    return text.slice(0, 64);
+  }
+
+  function buildStableSelector(el) {
+    if (!el || el.nodeType !== 1) return "";
+    if (el.id && /^[A-Za-z][A-Za-z0-9_-]{1,48}$/.test(el.id)) {
+      return `#${el.id}`;
+    }
+    const testId = el.getAttribute && el.getAttribute("data-testid");
+    if (testId) return `[data-testid="${testId.replace(/"/g, '\\"')}"]`;
+    const href = el.getAttribute && el.getAttribute("href");
+    if (el.tagName === "A" && href && href.length < 120) {
+      return `a[href="${href.replace(/"/g, '\\"')}"]`;
+    }
+    const parts = [];
+    let current = el;
+    let depth = 0;
+    while (current && current.nodeType === 1 && depth < 4 && current !== document.body) {
+      let part = current.tagName.toLowerCase();
+      if (current.classList && current.classList.length > 0) {
+        const safeClasses = Array.from(current.classList)
+          .filter((c) => /^[A-Za-z][A-Za-z0-9_-]{1,32}$/.test(c))
+          .slice(0, 2);
+        if (safeClasses.length > 0) {
+          part += "." + safeClasses.join(".");
+        }
+      }
+      parts.unshift(part);
+      current = current.parentElement;
+      depth++;
+    }
+    return parts.join(" > ");
+  }
+
+  function findElementByFingerprint(cssSelector, textMatch) {
+    if (cssSelector && typeof cssSelector === "string" && cssSelector.trim().length > 0) {
+      try {
+        const direct = document.querySelector(cssSelector);
+        if (direct && direct.offsetParent !== null) return direct;
+      } catch (_) {}
+    }
+    if (textMatch && typeof textMatch === "string" && textMatch.trim().length > 0) {
+      const needle = textMatch.trim().toLowerCase();
+      const candidates = document.querySelectorAll("a, button, [role='button'], img[alt], .game-card, .game-item, div, span");
+      for (const node of candidates) {
+        if (node.offsetParent === null) continue;
+        const label = extractElementLabel(node).toLowerCase();
+        if (label && (label === needle || (label.length <= 48 && label.includes(needle)))) {
+          return node.closest("a, button, [role='button'], .game-card, .game-item") || node;
+        }
+      }
+    }
+    return null;
   }
 
   function connectNativeBridge() {

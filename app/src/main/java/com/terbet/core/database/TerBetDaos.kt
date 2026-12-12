@@ -342,3 +342,22 @@ interface OtaSelectorDao {
         insert(entry.copy(isActive = 1))
     }
 }
+
+@Dao
+interface DomLobbyFingerprintDao {
+    @Query("SELECT * FROM dom_lobby_fingerprints WHERE provider_id = :providerId AND game_id = :gameId LIMIT 1")
+    suspend fun getFingerprint(providerId: String, gameId: String): DomLobbyFingerprintEntity?
+
+    @Upsert
+    suspend fun upsert(entry: DomLobbyFingerprintEntity)
+
+    @Query(
+        "UPDATE dom_lobby_fingerprints SET success_count = success_count + 1, last_verified_at = :nowMs " +
+            "WHERE provider_id = :providerId AND game_id = :gameId"
+    )
+    suspend fun incrementSuccess(providerId: String, gameId: String, nowMs: Long)
+
+    @Query("DELETE FROM dom_lobby_fingerprints WHERE provider_id = :providerId AND game_id = :gameId")
+    suspend fun delete(providerId: String, gameId: String)
+}
+

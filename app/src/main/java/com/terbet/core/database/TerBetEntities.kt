@@ -215,3 +215,18 @@ data class OtaSelectorCacheEntity(
     @ColumnInfo(name = "fetched_at") val fetchedAt: Long,
     @ColumnInfo(name = "is_active") val isActive: Int = 1
 )
+
+@Entity(
+    tableName = "dom_lobby_fingerprints",
+    primaryKeys = ["provider_id", "game_id"]
+)
+data class DomLobbyFingerprintEntity(
+    @ColumnInfo(name = "provider_id") val providerId: String,
+    @ColumnInfo(name = "game_id") val gameId: String,
+    @ColumnInfo(name = "lobby_url_pattern") val lobbyUrlPattern: String,
+    @ColumnInfo(name = "css_selector") val cssSelector: String,
+    @ColumnInfo(name = "text_match") val textMatch: String,
+    @ColumnInfo(name = "success_count") val successCount: Int = 1,
+    @ColumnInfo(name = "last_verified_at") val lastVerifiedAt: Long
+)
+

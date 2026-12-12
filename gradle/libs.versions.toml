@@ -47,9 +47,11 @@ coreSplashscreen = "1.2.0"
 appcompat = "1.7.0"
 kotlinxSerializationJson = "1.8.0"
 geckoView = "134.+"
+ably = "1.2.47"
 
 
 [libraries]
+ably-android = { group = "io.ably", name = "ably-android", version.ref = "ably" }
 geckoview = { group = "org.mozilla.geckoview", name = "geckoview", version.ref = "geckoView" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }

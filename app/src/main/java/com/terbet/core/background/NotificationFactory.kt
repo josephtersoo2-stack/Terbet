@@ -164,4 +164,31 @@ object NotificationFactory {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         runCatching { manager.notify(EMERGENCY_NOTIFICATION_ID, notif) }
     }
+
+    fun postActionRequiredNotification(context: Context, title: String, body: String) {
+        ensureChannels(context)
+        val openAppIntent = PendingIntent.getActivity(
+            context,
+            30,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notif = NotificationCompat.Builder(context, ALERTS_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(openAppIntent)
+            .setAutoCancel(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .build()
+
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { manager.notify(ACTION_REQUIRED_NOTIFICATION_ID, notif) }
+    }
+
+    const val ACTION_REQUIRED_NOTIFICATION_ID = 1004
 }

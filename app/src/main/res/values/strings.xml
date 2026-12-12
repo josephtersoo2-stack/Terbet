@@ -35,4 +35,24 @@
     <string name="cd_open_settings">Open system settings</string>
     <string name="cd_fingerprint">Unlock with fingerprint</string>
     <string name="cd_backspace">Delete last digit</string>
+    <string name="cd_device_limit">Device binding limit reached</string>
+    <string name="cd_agent_send">Send message to AI Agent</string>
+
+    <string name="login_title">Sign In to TerBet</string>
+    <string name="login_subtitle">Connect your active subscriber account to unlock AI autopilot and cloud sync</string>
+    <string name="login_identifier_label">Username or Email</string>
+    <string name="login_password_label">Password</string>
+    <string name="login_cta">Sign In</string>
+    <string name="login_signing_in">Signing In…</string>
+    <string name="login_device_binding_notice">Device-bound license • Hardware Keystore encrypted</string>
+
+    <string name="agent_console_title">AI Agent Console</string>
+    <string name="agent_console_subtitle">Autonomous Strategy Planner &amp; Live Tab Co-Pilot</string>
+    <string name="agent_composer_placeholder">Ask AI: \"Make ₦10,000 in 3 days\" or steer live tabs…</string>
+    <string name="agent_prompt_placeholder">Ask AI: \"Make ₦10,000 in 3 days\" or steer live tabs…</string>
+    <string name="cd_navigate_back">Navigate back</string>
+    <string name="cd_send_agent_prompt">Send prompt to AI Agent</string>
+    <string name="backup_to_cloud">Backup to Cloud</string>
+    <string name="subscription_renewal_title">Subscription Renewal Required</string>
+    <string name="subscription_renewal_body">Bot arming is paused while your plan is expired or suspended. Read-only Ledger, CSV Export, and Settings remain available.</string>
 </resources>

@@ -9,6 +9,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.terbet.app.TerBetApplication
+import com.terbet.core.network.RealtimeHeartbeatRequestDto
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -76,6 +77,7 @@ class BotEngineService : LifecycleService() {
                     val now = System.currentTimeMillis()
                     container.database.workspaceDao().pauseAllBots(now)
                     container.database.workspaceDao().cancelAllPendingBets(now)
+                    container.realtimeManager.stopHeartbeatLoop()
                     wakeLockManager.release()
                     BotServiceStateHolder.markEmergencyStopped()
                     NotificationFactory.postEmergencyStoppedConfirmation(this@BotEngineService)
@@ -92,9 +94,41 @@ class BotEngineService : LifecycleService() {
                     isObserving = true
                     observeEngineState(container)
                     startWakeLockRenewalLoop()
+                    startRealtimeHeartbeat(container)
                 }
                 return START_STICKY
             }
+        }
+    }
+
+    private fun startRealtimeHeartbeat(container: com.terbet.app.TerBetAppContainer) {
+        container.realtimeManager.connectIfAuthenticated()
+        container.realtimeManager.startHeartbeatLoop {
+            val deviceUuid = container.tokenVault.getOrCreateDeviceUuid().ifBlank {
+                container.preferencesRepository.getOrCreateDeviceUuid()
+            }
+            val runningStates = container.database.workspaceDao().getRunningStates()
+            val primary = runningStates.firstOrNull()
+            val tab = primary?.let { container.database.workspaceDao().getTabById(it.tabId) }
+            val snap = primary?.let { container.strategyEngineManager.snapshots.value[it.tabId] }
+            val strategy = primary?.let { container.database.strategyDao().getById(it.strategyId) }
+
+            RealtimeHeartbeatRequestDto(
+                deviceUuid = deviceUuid,
+                status = if (runningStates.isNotEmpty()) "RUNNING" else "IDLE",
+                providerId = primary?.providerId ?: tab?.providerId.orEmpty(),
+                gameId = primary?.gameId ?: tab?.gameId.orEmpty(),
+                strategyName = strategy?.name ?: snap?.strategyName.orEmpty(),
+                executionMode = tab?.executionMode ?: "PAPER",
+                currentStep = primary?.currentStep ?: 1,
+                maxSteps = strategy?.maxSteps ?: snap?.maxSteps ?: 6,
+                liveBalance = (snap?.activeBalance ?: primary?.lastKnownBalance)?.toPlainString() ?: "0.00",
+                sessionProfit = (primary?.sessionProfit)?.toPlainString() ?: "0.00",
+                openTabsCount = container.tabManager.getOpenTabIds().size,
+                activeTabTitle = tab?.title.orEmpty(),
+                isRunning = runningStates.isNotEmpty(),
+                lastEventText = snap?.statusLog.orEmpty()
+            )
         }
     }
 
@@ -183,6 +217,9 @@ class BotEngineService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        runCatching {
+            (application as? TerBetApplication)?.container?.realtimeManager?.stopHeartbeatLoop()
+        }
         wakeLockManager.release()
         BotServiceStateHolder.updateRunningState(
             isRunning = false,

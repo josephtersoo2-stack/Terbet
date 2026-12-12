@@ -40,9 +40,11 @@ data class AppPreferences(
     val naturalBreakEnabled: Boolean = true,
     val naturalBreakEveryRounds: Int = 30,
     val orchestratorMode: OrchestratorMode = OrchestratorMode.RULE_BASED,
+    val autonomyMode: String = "SUPERVISED",
+    val martingaleSwitchPolicy: String = "FINISH_RECOVERY",
     val globalDailyStopLossNgn: BigDecimal = MoneyMath.ngn(5000),
     val cloudBaseUrl: String = BuildConfig.DEFAULT_CLOUD_BASE_URL,
-    val provisioningKey: String = "",
+    val provisioningKey: String = BuildConfig.PROVISIONING_KEY,
     val deviceUuid: String = "",
     val lastSyncEpochMs: Long = 0L,
     val lastVersionCheckEpochMs: Long = 0L,
@@ -89,6 +91,8 @@ class AppPreferencesRepository(private val context: Context) {
         val NATURAL_BREAK_ENABLED = booleanPreferencesKey("natural_break_enabled")
         val NATURAL_BREAK_EVERY_ROUNDS = intPreferencesKey("natural_break_every_rounds")
         val ORCHESTRATOR_MODE = stringPreferencesKey("orchestrator_mode")
+        val AUTONOMY_MODE = stringPreferencesKey("autonomy_mode")
+        val MARTINGALE_SWITCH_POLICY = stringPreferencesKey("martingale_switch_policy")
         val GLOBAL_DAILY_STOP_LOSS = stringPreferencesKey("global_daily_stop_loss_ngn")
         val CLOUD_BASE_URL = stringPreferencesKey("cloud_base_url")
         val PROVISIONING_KEY = stringPreferencesKey("provisioning_key")
@@ -134,11 +138,20 @@ class AppPreferencesRepository(private val context: Context) {
             orchestratorMode = prefs[Keys.ORCHESTRATOR_MODE]
                 ?.let { runCatching { OrchestratorMode.valueOf(it) }.getOrNull() }
                 ?: OrchestratorMode.RULE_BASED,
+            autonomyMode = prefs[Keys.AUTONOMY_MODE]
+                ?.takeIf { it in setOf("COPILOT", "SUPERVISED", "FULL_AUTOPILOT") }
+                ?: "SUPERVISED",
+            martingaleSwitchPolicy = prefs[Keys.MARTINGALE_SWITCH_POLICY]
+                ?.takeIf { it in setOf("FINISH_RECOVERY", "PARK_STEP", "CUT_LOSS") }
+                ?: "FINISH_RECOVERY",
             globalDailyStopLossNgn = prefs[Keys.GLOBAL_DAILY_STOP_LOSS]
                 ?.let { MoneyMath.safeParseNgn(it, MoneyMath.ngn(5000)) }
                 ?: MoneyMath.ngn(5000),
-            cloudBaseUrl = prefs[Keys.CLOUD_BASE_URL] ?: BuildConfig.DEFAULT_CLOUD_BASE_URL,
-            provisioningKey = prefs[Keys.PROVISIONING_KEY] ?: "",
+            cloudBaseUrl = prefs[Keys.CLOUD_BASE_URL]
+                ?.takeIf { it.isNotBlank() && !it.contains("example.com", ignoreCase = true) }
+                ?: BuildConfig.DEFAULT_CLOUD_BASE_URL,
+            provisioningKey = prefs[Keys.PROVISIONING_KEY]?.takeIf { it.isNotBlank() }
+                ?: BuildConfig.PROVISIONING_KEY,
             deviceUuid = prefs[Keys.DEVICE_UUID] ?: "",
             lastSyncEpochMs = prefs[Keys.LAST_SYNC_EPOCH_MS] ?: 0L,
             lastVersionCheckEpochMs = prefs[Keys.LAST_VERSION_CHECK_MS] ?: 0L,
@@ -210,6 +223,20 @@ class AppPreferencesRepository(private val context: Context) {
 
     suspend fun setOrchestratorMode(mode: OrchestratorMode) {
         context.terBetDataStore.edit { it[Keys.ORCHESTRATOR_MODE] = mode.name }
+    }
+
+    suspend fun setAutonomyMode(mode: String) {
+        val normalized = mode.uppercase()
+        if (normalized in setOf("COPILOT", "SUPERVISED", "FULL_AUTOPILOT")) {
+            context.terBetDataStore.edit { it[Keys.AUTONOMY_MODE] = normalized }
+        }
+    }
+
+    suspend fun setMartingaleSwitchPolicy(policy: String) {
+        val normalized = policy.uppercase()
+        if (normalized in setOf("FINISH_RECOVERY", "PARK_STEP", "CUT_LOSS")) {
+            context.terBetDataStore.edit { it[Keys.MARTINGALE_SWITCH_POLICY] = normalized }
+        }
     }
 
     suspend fun setGlobalDailyStopLoss(amount: BigDecimal) {

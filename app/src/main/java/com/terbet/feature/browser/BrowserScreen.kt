@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -79,6 +80,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.terbet.app.TerBetUiState
 import com.terbet.core.browser.TabManager
+import com.terbet.core.browser.vision.GeckoFrameCapturer
 import com.terbet.core.database.SportsbookSiteEntity
 import com.terbet.core.designsystem.PillTone
 import com.terbet.core.designsystem.StatusPill
@@ -99,6 +101,7 @@ import java.util.Locale
 fun BrowserScreen(
     state: TerBetUiState,
     tabManager: TabManager,
+    frameCapturer: GeckoFrameCapturer? = null,
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
     onAddGameTab: (String) -> Unit,
@@ -116,7 +119,9 @@ fun BrowserScreen(
     onResumeDesync: (String) -> Unit,
     onResetPaperWallet: () -> Unit,
     onActivateOledDim: () -> Unit,
-    onEmergencyStop: () -> Unit
+    onEmergencyStop: () -> Unit,
+    onLaunchVisionNavigator: () -> Unit = {},
+    onDismissVisionBanner: () -> Unit = {}
 ) {
     val ext = TerBetThemeTokens.colors
     val focusManager = LocalFocusManager.current
@@ -195,7 +200,10 @@ fun BrowserScreen(
     // Cleanly detach session from the view when leaving BrowserScreen while keeping GeckoSession alive in TabManager
     DisposableEffect(Unit) {
         onDispose {
-            runCatching { geckoViewHolder.value?.releaseSession() }
+            geckoViewHolder.value?.let { view ->
+                frameCapturer?.detachView(view)
+                runCatching { view.releaseSession() }
+            }
             geckoViewHolder.value = null
         }
     }
@@ -359,6 +367,35 @@ fun BrowserScreen(
                         else -> PillTone.NEUTRAL
                     }
                 )
+                if (!iframeAttached && activeTab != null) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = ext.profitEmerald.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .clickable(onClick = onLaunchVisionNavigator)
+                            .testTag("browser_vision_autofind_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = "Auto-Find Game Lobby",
+                                tint = ext.profitEmerald,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "Auto-Find",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = ext.profitEmerald
+                            )
+                        }
+                    }
+                }
                 IconButton(
                     onClick = onReload,
                     modifier = Modifier.size(36.dp).testTag("browser_reload_button")
@@ -511,12 +548,14 @@ fun BrowserScreen(
                     factory = { context ->
                         GeckoView(context).also { view ->
                             geckoViewHolder.value = view
+                            frameCapturer?.attachView(view)
                             val session = tabManager.getOrCreateSession(activeTab.tabId, activeTab.currentUrl)
                             view.setSession(session)
                         }
                     },
                     update = { view ->
                         geckoViewHolder.value = view
+                        frameCapturer?.attachView(view)
                         val targetSession = tabManager.getOrCreateSession(activeTab.tabId, activeTab.currentUrl)
                         if (view.session !== targetSession) {
                             view.releaseSession()
@@ -527,6 +566,71 @@ fun BrowserScreen(
                         .fillMaxSize()
                         .testTag("geckoview_host")
                 )
+
+                // 3b. Hybrid Vision Navigator status / human-intervention overlay banner
+                val visionBanner = state.visionBanner
+                if (visionBanner != null) {
+                    val isBlocker = visionBanner.needsUserIntervention
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .testTag("browser_vision_banner"),
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isBlocker) ext.dangerCrimson.copy(alpha = 0.94f) else MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isBlocker) ext.dangerCrimson else ext.profitEmerald.copy(alpha = 0.65f)
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isBlocker) Icons.Filled.Warning else Icons.Filled.AutoAwesome,
+                                contentDescription = if (isBlocker) "User action required" else "Vision navigator active",
+                                tint = if (isBlocker) Color.White else ext.profitEmerald,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isBlocker) {
+                                        "Action Required: ${visionBanner.blocker ?: "Complete Login / CAPTCHA"}"
+                                    } else {
+                                        "Hybrid Vision Navigator"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = if (isBlocker) Color.White else ext.textPrimary
+                                )
+                                if (visionBanner.message.isNotBlank()) {
+                                    Text(
+                                        text = visionBanner.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isBlocker) Color.White.copy(alpha = 0.92f) else ext.textSecondary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = onDismissVisionBanner,
+                                modifier = Modifier.size(32.dp).testTag("browser_vision_banner_dismiss")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Dismiss Vision banner",
+                                    tint = if (isBlocker) Color.White else ext.textSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
 
                 // 4. Collapsible Floating Bot HUD Overlay (unobtrusive when collapsed so user can log in & play freely)
                 Column(

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
@@ -92,6 +93,7 @@ import java.util.Calendar
 fun TargetsAnalyticsScreen(
     state: TerBetUiState,
     onExportCsv: () -> Unit,
+    onBackupCsvToCloud: () -> Unit = {},
     onUpdateTargetGoal: (targetId: String, title: String, amount: BigDecimal, strategyId: String?) -> Unit,
     onDeleteTarget: (targetId: String) -> Unit,
     onCreateTargetWithSplits: (
@@ -162,25 +164,51 @@ fun TargetsAnalyticsScreen(
                     )
                 }
 
-                OutlinedButton(
-                    onClick = onExportCsv,
-                    shape = RoundedCornerShape(50),
-                    border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.55f)),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("targets_export_csv_button")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Download,
-                        contentDescription = null,
-                        tint = ext.profitEmerald,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Export CSV",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = ext.profitEmerald
-                    )
+                    OutlinedButton(
+                        onClick = onBackupCsvToCloud,
+                        enabled = !state.uploadingCloudCsv,
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, ext.borderSubtle),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("targets_backup_cloud_csv_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CloudUpload,
+                            contentDescription = "Backup CSV to Cloud",
+                            tint = ext.textPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (state.uploadingCloudCsv) "..." else "Cloud",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = ext.textPrimary
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onExportCsv,
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.55f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("targets_export_csv_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Download,
+                            contentDescription = null,
+                            tint = ext.profitEmerald,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "CSV",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = ext.profitEmerald
+                        )
+                    }
                 }
             }
         }

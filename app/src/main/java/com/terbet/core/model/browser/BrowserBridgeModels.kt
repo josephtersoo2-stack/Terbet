@@ -90,17 +90,44 @@ sealed class GameEvent {
         val detectedGame: Boolean = false,
         val timestamp: Long = System.currentTimeMillis()
     ) : GameEvent()
+
+    @Serializable
+    @SerialName("FINGERPRINT_TAP_RESULT")
+    data class FingerprintTapResult(
+        override val tabId: String = "session",
+        val found: Boolean = false,
+        val selector: String? = null,
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
+
+    @Serializable
+    @SerialName("VISION_FINGERPRINT_CAPTURED")
+    data class VisionFingerprintCaptured(
+        override val tabId: String = "session",
+        val cssSelector: String = "",
+        val textMatch: String = "",
+        val xNorm: Int = 0,
+        val yNorm: Int = 0,
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
 }
 
 @Serializable
 data class GameCommand(
     val tabId: String,
-    val command: String, // "PLACE_BET", "CASH_OUT", "SET_AUTO_BET", "APPLY_OTA_SELECTORS", "RUN_DOM_SELF_TEST"
+    val command: String, // "PLACE_BET", "CASH_OUT", "SET_AUTO_BET", "APPLY_OTA_SELECTORS", "RUN_DOM_SELF_TEST", "TAP_LEARNED_FINGERPRINT", "VISION_POINT_ACTION"
     val panel: Int = 1,
     val stake: Double? = null,
     val autoCashout: Double? = null,
     val enableAutoBet: Boolean? = null,
-    val selectorsJson: String? = null
+    val selectorsJson: String? = null,
+    val cssSelector: String? = null,
+    val textMatch: String? = null,
+    val visionAction: String? = null, // "TAP", "SCROLL", "TYPE"
+    val xNorm: Int? = null,
+    val yNorm: Int? = null,
+    val scrollDirection: String? = null, // "UP", "DOWN"
+    val textToType: String? = null
 )
 
 object BrowserBridgeCodec {
@@ -124,6 +151,8 @@ object BrowserBridgeCodec {
             is GameEvent.AutomationError -> decoded.copy(tabId = overrideTabId)
             is GameEvent.DomSelfTestResult -> decoded.copy(tabId = overrideTabId)
             is GameEvent.Heartbeat -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.FingerprintTapResult -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.VisionFingerprintCaptured -> decoded.copy(tabId = overrideTabId)
         }
     }
 

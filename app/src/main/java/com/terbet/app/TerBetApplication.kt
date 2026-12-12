@@ -2,6 +2,7 @@ package com.terbet.app
 
 import android.app.Application
 import com.terbet.adapter.OtaSelectorRepository
+import com.terbet.core.background.BotEngineService
 import com.terbet.core.background.CloudSyncWorker
 import com.terbet.core.background.NotificationFactory
 import com.terbet.core.background.ServiceWatchdogWorker
@@ -10,38 +11,57 @@ import com.terbet.core.browser.GeckoBridgeManager
 import com.terbet.core.browser.GeckoRuntimeProvider
 import com.terbet.core.browser.TabHeartbeatWatchdog
 import com.terbet.core.browser.TabManager
+import com.terbet.core.browser.vision.CloudVisionApiClient
+import com.terbet.core.browser.vision.GeckoFrameCapturer
+import com.terbet.core.browser.vision.HybridLobbyNavigator
+import com.terbet.core.browser.vision.LobbyBridgeClient
+import com.terbet.core.browser.vision.RoomFingerprintStore
 import com.terbet.core.database.TerBetDatabase
 import com.terbet.core.database.TerBetDatabaseSeeder
 import com.terbet.core.datastore.AppPreferencesRepository
 import com.terbet.core.model.ThemeMode
+import com.terbet.core.model.browser.GameCommand
+import com.terbet.core.model.browser.GameEvent
 import com.terbet.core.network.AppUpdateManager
 import com.terbet.core.network.CloudRepository
+import com.terbet.core.realtime.RemoteCommandExecutor
+import com.terbet.core.realtime.RemoteCommandHooks
+import com.terbet.core.realtime.TerBetRealtimeManager
 import com.terbet.core.security.AppLockCoordinator
+import com.terbet.core.security.AuthState
 import com.terbet.core.security.BiometricAuthManager
 import com.terbet.core.security.DataStorePinStorage
 import com.terbet.core.security.DatabasePassphraseProvider
+import com.terbet.core.security.EntitlementGuard
 import com.terbet.core.security.KeystoreCryptoManager
 import com.terbet.core.security.PinSecurityManager
+import com.terbet.core.security.TokenVault
+import com.terbet.strategy.autopilot.AgentDecisionScheduler
 import com.terbet.strategy.autopilot.HardRiskValidator
 import com.terbet.strategy.autopilot.LlmOrchestrator
+import com.terbet.strategy.autopilot.LocalHardRiskValidator
 import com.terbet.strategy.autopilot.RuleBasedOrchestrator
 import com.terbet.strategy.engine.ProgressionCalculator
 import com.terbet.strategy.engine.StrategyEngineManager
 import com.terbet.strategy.engine.TriggerEvaluator
 import com.terbet.strategy.recovery.BalanceDesyncGuard
 import com.terbet.strategy.recovery.CrashRecoveryReconciler
+import com.terbet.strategy.scout.GameTemperatureScorer
 import com.terbet.strategy.target.TargetPortfolioManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
-class TerBetAppContainer(application: Application) {
+class TerBetAppContainer(private val application: Application) {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val preferencesRepository = AppPreferencesRepository(application)
     val cryptoManager = KeystoreCryptoManager()
+    val tokenVault = TokenVault.create(application, cryptoManager)
+    val entitlementGuard = EntitlementGuard(tokenVault)
     val passphraseProvider = DatabasePassphraseProvider(preferencesRepository, cryptoManager)
     val pinSecurityManager = PinSecurityManager(DataStorePinStorage(preferencesRepository))
     val biometricAuthManager = BiometricAuthManager(application, cryptoManager)
@@ -66,6 +86,12 @@ class TerBetAppContainer(application: Application) {
     val ruleBasedOrchestrator = RuleBasedOrchestrator(hardRiskValidator)
     val appUpdateManager = AppUpdateManager(application)
 
+    // Phase 6D Zero-Token Scout, Local Hard Risk Validator, Vision Frame Capturer & Ably Real-Time
+    val gameTemperatureScorer = GameTemperatureScorer()
+    val localHardRiskValidator = LocalHardRiskValidator()
+    val agentDecisionScheduler = AgentDecisionScheduler()
+    val geckoFrameCapturer = GeckoFrameCapturer()
+
     @Volatile
     var cachedShowLiveProfitOnLockScreen: Boolean = false
 
@@ -86,7 +112,65 @@ class TerBetAppContainer(application: Application) {
     }
 
     val cloudRepository: CloudRepository by lazy {
-        CloudRepository(database, preferencesRepository, cryptoManager)
+        CloudRepository(database, preferencesRepository, tokenVault)
+    }
+
+    val remoteCommandExecutor: RemoteCommandExecutor by lazy {
+        RemoteCommandExecutor(
+            appContext = application,
+            database = database,
+            tabManager = tabManager,
+            cloudRepository = cloudRepository,
+            tokenVault = tokenVault
+        ).apply {
+            attachHooks(object : RemoteCommandHooks {
+                override suspend fun pauseAllTabs(reason: String) {
+                    strategyEngineManager.onAllBotsPaused(tabManager.getOpenTabIds().toList())
+                }
+
+                override suspend fun emergencyStopAll(reason: String) {
+                    strategyEngineManager.onEmergencyStop(tabManager.getOpenTabIds().toList(), reason)
+                    BotEngineService.sendEmergencyStop(application)
+                }
+
+                override suspend fun pushOtaSelectorsToAllTabs(): Int {
+                    strategyEngineManager.pushActiveOtaSelectorsToAllTabs()
+                    return tabManager.getOpenTabIds().size
+                }
+
+                override fun disconnectRealtime() {
+                    realtimeManager.disconnect()
+                }
+            })
+        }
+    }
+
+    val realtimeManager: TerBetRealtimeManager by lazy {
+        TerBetRealtimeManager(
+            tokenVault = tokenVault,
+            cloudRepository = cloudRepository,
+            remoteCommandExecutor = remoteCommandExecutor,
+            externalScope = appScope
+        )
+    }
+
+    val hybridLobbyNavigator: HybridLobbyNavigator by lazy {
+        HybridLobbyNavigator(
+            fingerprintStore = RoomFingerprintStore(database.domFingerprintDao()),
+            bridgeClient = object : LobbyBridgeClient {
+                override val incomingEvents: Flow<GameEvent> = geckoBridgeManager.incomingEvents
+                override fun sendCommand(command: GameCommand): Boolean = geckoBridgeManager.sendCommand(command)
+            },
+            visionApiClient = CloudVisionApiClient(cloudRepository),
+            frameCapturer = geckoFrameCapturer,
+            onUserInterventionRequired = { _, blocker, reason ->
+                NotificationFactory.postActionRequiredNotification(
+                    context = application,
+                    title = "TerBet Action Required ($blocker)",
+                    body = reason
+                )
+            }
+        )
     }
 
     val llmOrchestrator: LlmOrchestrator by lazy {
@@ -120,7 +204,11 @@ class TerBetAppContainer(application: Application) {
             targetPortfolioManager = targetPortfolioManager,
             crashRecoveryReconciler = crashRecoveryReconciler,
             cloudRepository = cloudRepository,
-            externalScope = appScope
+            externalScope = appScope,
+            realtimeManager = realtimeManager,
+            gameTemperatureScorer = gameTemperatureScorer,
+            agentDecisionScheduler = agentDecisionScheduler,
+            localHardRiskValidator = localHardRiskValidator
         )
     }
 }
@@ -141,12 +229,18 @@ class TerBetApplication : Application() {
 
         container.appScope.launch {
             runCatching {
-                container.preferencesRepository.getOrCreateDeviceUuid()
+                val deviceUuid = container.preferencesRepository.getOrCreateDeviceUuid()
+                container.tokenVault.setDeviceUuidIfEmpty(deviceUuid)
                 TerBetDatabaseSeeder.seedIfEmpty(container.database)
                 // Roll over any expired WAT Daily/Weekly/Monthly targets before live telemetry arrives
                 container.targetPortfolioManager.ensureTimeframeRollover()
                 // Boot live Strategy Engine collector & TabHeartbeatWatchdog so GeckoView events are processed immediately
                 container.strategyEngineManager
+                // Connect Ably real-time channel & refresh user/quota if already signed in
+                if (container.tokenVault.authState.value is AuthState.Authenticated) {
+                    container.realtimeManager.connectIfAuthenticated()
+                    container.cloudRepository.refreshMeAndQuota()
+                }
             }
         }
 

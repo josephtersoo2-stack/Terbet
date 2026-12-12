@@ -19,18 +19,32 @@ import com.terbet.core.model.browser.GameEvent
 import com.terbet.core.model.browser.HudLogEntry
 import com.terbet.core.model.browser.LiveTabTelemetry
 import com.terbet.core.network.CloudRepository
+import com.terbet.core.network.MidGameActionDto
+import com.terbet.core.network.TabScoutStateDto
+import com.terbet.core.network.WorldStateSnapshotDto
+import com.terbet.core.realtime.TerBetRealtimeManager
+import com.terbet.strategy.autopilot.AgentDecisionScheduler
+import com.terbet.strategy.autopilot.AutonomyMode
+import com.terbet.strategy.autopilot.LocalHardRiskValidator
+import com.terbet.strategy.autopilot.LocalRiskValidationContext
+import com.terbet.strategy.autopilot.LocalRiskVerdict
 import com.terbet.strategy.model.ExtraStrategyConfig
 import com.terbet.strategy.model.TabRuntimeSnapshot
 import com.terbet.strategy.recovery.BalanceDesyncGuard
 import com.terbet.strategy.recovery.CrashRecoveryReconciler
 import com.terbet.strategy.recovery.DesyncCheckResult
 import com.terbet.strategy.recovery.RecoveryOutcome
+import com.terbet.strategy.scout.GameTemperatureScorer
+import com.terbet.strategy.scout.TabTemperatureMetrics
 import com.terbet.strategy.target.PortfolioEvaluation
 import com.terbet.strategy.target.TargetPortfolioManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -48,15 +62,23 @@ sealed interface DomSelfTestGateResult {
     data class Failed(val missingKeys: List<String>) : DomSelfTestGateResult
 }
 
+data class AgentDecisionNotification(
+    val action: MidGameActionDto,
+    val modelUsed: String,
+    val requiresUserApproval: Boolean,
+    val note: String
+)
+
 /**
- * Live Strategy Engine Coordinator for TerBet (Phases 3–5).
+ * Live Strategy Engine Coordinator for TerBet (Phases 3–6D).
  *
  * Consumes real-time GeckoView telemetry from GeckoBridgeManager, enforces entry triggers,
  * Pre-Arm DOM Self-Test for REAL mode, TabHeartbeatWatchdog 15s stall recovery, Natural Break Rule,
  * 1.00x instant-crash skips, loss cooldowns, rolling volatility meta-filters, and the
  * BalanceDesyncGuard, writes in_flight_bet_journal PENDING rows BEFORE dispatching real
  * DOM PLACE_BET commands, supports zero-DOM-click PAPER dry-run mode (₦50,000 virtual
- * bankroll), and settles rounds atomically in Room via settleRoundAtomically().
+ * bankroll), computes zero-token local tab temperature metrics, emits discrete Ably state
+ * events, and settles rounds atomically in Room via settleRoundAtomically().
  */
 class StrategyEngineManager(
     private val database: TerBetDatabase,
@@ -71,12 +93,17 @@ class StrategyEngineManager(
     private val targetPortfolioManager: TargetPortfolioManager,
     private val crashRecoveryReconciler: CrashRecoveryReconciler,
     private val cloudRepository: CloudRepository,
-    private val externalScope: CoroutineScope
+    private val externalScope: CoroutineScope,
+    private val realtimeManager: TerBetRealtimeManager? = null,
+    private val gameTemperatureScorer: GameTemperatureScorer = GameTemperatureScorer(),
+    private val agentDecisionScheduler: AgentDecisionScheduler = AgentDecisionScheduler(),
+    private val localHardRiskValidator: LocalHardRiskValidator = LocalHardRiskValidator()
 ) {
     private val tabMutexes = ConcurrentHashMap<String, Mutex>()
     private val lastPhaseByTab = ConcurrentHashMap<String, String>()
     private val lastCrashByTab = ConcurrentHashMap<String, BigDecimal>()
     private val winStreakByTab = ConcurrentHashMap<String, Int>()
+    private val lossStreakByTab = ConcurrentHashMap<String, Int>()
     private val paperBalanceByTab = ConcurrentHashMap<String, BigDecimal>()
     private val rollingHistoryByTab = ConcurrentHashMap<String, MutableList<BigDecimal>>()
     private val dispatchedThisRound = ConcurrentHashMap<String, Boolean>()
@@ -91,6 +118,12 @@ class StrategyEngineManager(
 
     private val _liveTelemetry = MutableStateFlow<Map<String, LiveTabTelemetry>>(emptyMap())
     val liveTelemetry: StateFlow<Map<String, LiveTabTelemetry>> = _liveTelemetry.asStateFlow()
+
+    private val _tabTemperatures = MutableStateFlow<Map<String, TabTemperatureMetrics>>(emptyMap())
+    val tabTemperatures: StateFlow<Map<String, TabTemperatureMetrics>> = _tabTemperatures.asStateFlow()
+
+    private val _agentDecisionEvents = MutableSharedFlow<AgentDecisionNotification>(extraBufferCapacity = 16)
+    val agentDecisionEvents: SharedFlow<AgentDecisionNotification> = _agentDecisionEvents.asSharedFlow()
 
     init {
         externalScope.launch {
@@ -215,6 +248,20 @@ class StrategyEngineManager(
             is GameEvent.Heartbeat -> {
                 heartbeatWatchdog.recordTelemetryHeartbeat(event.tabId)
                 watchdogPausedTabs.remove(event.tabId)
+            }
+
+            is GameEvent.FingerprintTapResult -> {
+                val msg = if (event.found) {
+                    "DOM shortcut matched (${event.selector.orEmpty()})"
+                } else {
+                    "DOM shortcut missed — escalating to AI Vision"
+                }
+                logEvent(event.tabId, now, msg, isError = !event.found)
+            }
+
+            is GameEvent.VisionFingerprintCaptured -> {
+                val label = event.textMatch.ifBlank { event.cssSelector }.take(40)
+                logEvent(event.tabId, now, "AI Vision tapped '$label' (${event.xNorm},${event.yNorm})", isError = false)
             }
         }
     }
@@ -428,6 +475,17 @@ class StrategyEngineManager(
             database.workspaceDao().upsertRuntimeState(pausedRuntime)
             val msg = "DESYNC GUARD • Expected ${MoneyMath.formatNaira(desyncResult.expectedBalance)}, saw ${MoneyMath.formatNaira(desyncResult.actualBalance)} (Δ ${MoneyMath.formatNaira(desyncResult.discrepancy)}). Bot paused."
             logEvent(tabId, nowMs, msg, isError = true)
+            realtimeManager?.emitStateEvent(
+                eventType = "DESYNC_PAUSED",
+                status = "PAUSED",
+                providerId = runtime.providerId,
+                gameId = runtime.gameId,
+                strategyName = strategy.name,
+                executionMode = mode.name,
+                liveBalance = desyncResult.actualBalance.toPlainString(),
+                sessionProfit = pausedRuntime.sessionProfit.toPlainString(),
+                message = msg
+            )
             publishSnapshot(
                 tabId = tabId,
                 runtime = pausedRuntime,
@@ -561,6 +619,17 @@ class StrategyEngineManager(
             }
             val msg = "REAL Entry (Step ${runtime.currentStep}) • $desc"
             logEvent(tabId, nowMs, msg, isError = false)
+            realtimeManager?.emitStateEvent(
+                eventType = "BET_PLACED",
+                status = "RUNNING",
+                providerId = runtime.providerId,
+                gameId = runtime.gameId,
+                strategyName = strategy.name,
+                executionMode = mode.name,
+                liveBalance = activeBalance.toPlainString(),
+                sessionProfit = runtime.sessionProfit.toPlainString(),
+                message = msg
+            )
             publishSnapshot(tabId, runtime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
         } else {
             // PAPER Mode: ZERO DOM clicks — simulate cleanly against live GeckoView crash outcome
@@ -804,9 +873,233 @@ class StrategyEngineManager(
             statusLog = summaryMsg,
             nowMs = nowMs
         )
+
+        // Update zero-token GameTemperatureScorer metrics & discrete Ably events
+        val consecutiveLosses = if (roundNetWon) 0 else (lossStreakByTab[tabId] ?: 0) + 1
+        lossStreakByTab[tabId] = consecutiveLosses
+        updateLocalTabTemperature(tabId, historyBuffer, finalRuntimeAfterPortfolio.triggerStreakCount, strategy)
+        agentDecisionScheduler.recordRoundCompleted()
+
+        val discreteEventType = when (portfolioEval) {
+            is PortfolioEvaluation.GlobalStopLossTripped -> "STOP_LOSS_HIT"
+            is PortfolioEvaluation.GlobalDailyTargetHit -> "TARGET_HIT"
+            is PortfolioEvaluation.SplitTargetHit -> "TARGET_HIT"
+            PortfolioEvaluation.Continue -> if (hitStopLoss) "STOP_LOSS_HIT" else "BET_SETTLED"
+        }
+        realtimeManager?.emitStateEvent(
+            eventType = discreteEventType,
+            status = if (finalRuntimeAfterPortfolio.isRunning == 1) "RUNNING" else "PAUSED",
+            providerId = runtime.providerId,
+            gameId = runtime.gameId,
+            strategyName = strategy.name,
+            executionMode = mode.name,
+            liveBalance = runningBalance.toPlainString(),
+            sessionProfit = finalRuntimeAfterPortfolio.sessionProfit.toPlainString(),
+            message = summaryMsg
+        )
+
+        // Event-driven AI Agent wake-up check (runs asynchronously; never blocks local crash engine)
+        val activeSplitCompleted = portfolioEval is PortfolioEvaluation.SplitTargetHit
+        maybeEvaluateAgentWakeUp(
+            activeTabId = tabId,
+            consecutiveLosses = consecutiveLosses,
+            activeSplitCompleted = activeSplitCompleted
+        )
     }
 
-    // --- Public Lifecycle & Control Hooks (called by TerBetViewModel) ---
+    private fun updateLocalTabTemperature(
+        tabId: String,
+        historyBuffer: List<BigDecimal>,
+        triggerStreak: Int,
+        strategy: StrategyEntity?
+    ) {
+        val newestFirst = historyBuffer.asReversed().map { it.toDouble() }
+        val scored = gameTemperatureScorer.score(
+            tabId = tabId,
+            recentMultipliers = newestFirst,
+            currentTriggerStreak = triggerStreak,
+            strategy = strategy
+        )
+        _tabTemperatures.update { it + (tabId to scored) }
+    }
+
+    private fun maybeEvaluateAgentWakeUp(
+        activeTabId: String,
+        consecutiveLosses: Int,
+        activeSplitCompleted: Boolean
+    ) {
+        externalScope.launch {
+            val prefs = preferencesRepository.getSnapshot()
+            if (prefs.orchestratorMode != com.terbet.core.model.OrchestratorMode.LLM_AGENT) return@launch
+
+            val allTemps = _tabTemperatures.value
+            val activeTemp = allTemps[activeTabId]
+            val passiveTemps = allTemps.values.filter { it.tabId != activeTabId }
+            val decision = agentDecisionScheduler.evaluateWakeUp(
+                activeTabMetrics = activeTemp,
+                passiveTabMetrics = passiveTemps,
+                consecutiveLossesOnActiveTab = consecutiveLosses,
+                activeSplitJustCompleted = activeSplitCompleted
+            )
+            if (!decision.shouldWakeAgent) return@launch
+
+            agentDecisionScheduler.markAgentCalled()
+            val worldSnapshot = buildWorldStateSnapshot(
+                autonomyMode = prefs.autonomyMode,
+                martingaleSwitchPolicy = prefs.martingaleSwitchPolicy,
+                userSteeringNote = decision.triggerReason
+            ) ?: return@launch
+
+            val decideResp = cloudRepository.requestAgentDecide(worldSnapshot).getOrNull() ?: return@launch
+            val rawAction = decideResp.action
+            val fromTabId = rawAction.fromTabId ?: rawAction.tabId ?: activeTabId
+            val fromRuntime = database.workspaceDao().getRuntimeState(fromTabId)
+            val fromHasPending = database.workspaceDao().getPendingBetsForTab(fromTabId).isNotEmpty()
+
+            val verdict = localHardRiskValidator.validate(
+                action = rawAction,
+                context = LocalRiskValidationContext(
+                    autonomyMode = AutonomyMode.fromRaw(prefs.autonomyMode),
+                    martingaleSwitchPolicy = prefs.martingaleSwitchPolicy,
+                    fromTabHasInFlightBet = fromHasPending,
+                    fromTabCurrentStep = fromRuntime?.currentStep ?: 1,
+                    knownOpenTabIds = tabManager.getOpenTabIds(),
+                    knownStrategyIds = emptySet()
+                )
+            )
+
+            when (verdict) {
+                is LocalRiskVerdict.Rejected -> {
+                    logEvent(activeTabId, System.currentTimeMillis(), "AI Action Blocked: ${verdict.reason}", isError = true)
+                }
+                is LocalRiskVerdict.RequireUserApproval -> {
+                    _agentDecisionEvents.tryEmit(
+                        AgentDecisionNotification(
+                            action = verdict.sanitizedAction,
+                            modelUsed = decideResp.modelUsed,
+                            requiresUserApproval = true,
+                            note = verdict.reason
+                        )
+                    )
+                }
+                is LocalRiskVerdict.ExecuteAuto -> {
+                    executeValidatedMidGameAction(verdict.sanitizedAction)
+                    _agentDecisionEvents.tryEmit(
+                        AgentDecisionNotification(
+                            action = verdict.sanitizedAction,
+                            modelUsed = decideResp.modelUsed,
+                            requiresUserApproval = false,
+                            note = verdict.note
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun executeValidatedMidGameAction(action: MidGameActionDto) {
+        val now = System.currentTimeMillis()
+        when (action.command.uppercase()) {
+            "SWITCH_TAB" -> {
+                val fromId = action.fromTabId
+                val toId = action.toTabId ?: return
+                if (!fromId.isNullOrBlank() && fromId != toId) {
+                    database.workspaceDao().disarmTabBot(fromId, now)
+                    onBotPaused(fromId, "AI Agent rotated away: ${action.reason}")
+                }
+                database.workspaceDao().setActiveTab(toId)
+                refreshSnapshotFromDb(toId, statusOverride = "AI Agent switched focus here")
+            }
+            "PAUSE_TAB" -> {
+                val targetId = action.tabId ?: return
+                database.workspaceDao().disarmTabBot(targetId, now)
+                onBotPaused(targetId, "AI Agent paused tab: ${action.reason}")
+            }
+            "RESUME_TAB" -> {
+                val targetId = action.tabId ?: return
+                database.workspaceDao().armTabBot(targetId, now)
+                onBotArmed(targetId, "AI Agent resumed tab: ${action.reason}")
+            }
+            "ADJUST_PARAMS" -> {
+                val targetId = action.tabId ?: return
+                val runtime = database.workspaceDao().getRuntimeState(targetId) ?: return
+                val strategy = database.strategyDao().getById(runtime.strategyId) ?: return
+                val updated = strategy.copy(
+                    targetOdds = action.targetOdds?.let { MoneyMath.ngn(it) } ?: strategy.targetOdds,
+                    consecutiveRounds = action.waitBelowRounds ?: strategy.consecutiveRounds,
+                    lossCooldownRounds = action.lossCooldownRounds ?: action.cooldownRounds ?: strategy.lossCooldownRounds,
+                    syncedToCloud = 0,
+                    updatedAt = now
+                )
+                database.strategyDao().upsert(updated)
+                logEvent(targetId, now, "AI Agent tuned params: ${action.reason}", isError = false)
+                refreshSnapshotFromDb(targetId, statusOverride = "AI Agent tuned strategy bounds")
+            }
+            else -> Unit
+        }
+    }
+
+    suspend fun buildWorldStateSnapshot(
+        autonomyMode: String,
+        martingaleSwitchPolicy: String,
+        userSteeringNote: String? = null
+    ): WorldStateSnapshotDto? {
+        val dailyTarget = database.targetDao().getActiveTargetForTimeframe(TargetTimeframe.DAILY.name)
+        val runningStates = database.workspaceDao().getRunningStates()
+        val openTabIds = (tabManager.getOpenTabIds() + runningStates.map { it.tabId }).distinct()
+        val tabDtos = openTabIds.mapNotNull { tabId ->
+            val tab = database.workspaceDao().getTabById(tabId) ?: return@mapNotNull null
+            val rt = database.workspaceDao().getRuntimeState(tabId)
+            val strat = rt?.let { database.strategyDao().getById(it.strategyId) }
+            val split = rt?.targetSplitId?.let { database.targetDao().getSplitById(it) }
+            val pending = database.workspaceDao().getPendingBetsForTab(tabId).isNotEmpty()
+            val temp = _tabTemperatures.value[tabId]
+            val recent = rollingHistoryByTab[tabId]?.takeLast(15)?.asReversed()?.map { it.toDouble() }.orEmpty()
+            TabScoutStateDto(
+                tabId = tabId,
+                providerId = tab.providerId,
+                gameId = tab.gameId,
+                isActiveStaking = tab.isActiveTab == 1,
+                isRunning = rt?.isRunning == 1,
+                hasInFlightBet = pending,
+                currentStep = rt?.currentStep ?: 1,
+                maxSteps = strat?.maxSteps ?: 6,
+                liveBalanceNgn = (_snapshots.value[tabId]?.activeBalance ?: rt?.lastKnownBalance ?: MoneyMath.ZERO).toDouble(),
+                splitRemainingNgn = split?.let { it.allocatedAmount.subtract(it.currentAmount).max(MoneyMath.ZERO).toDouble() } ?: 0.0,
+                assignedStrategyId = rt?.strategyId.orEmpty(),
+                recentMultipliers = recent,
+                cold1xCountLast10 = temp?.cold1xCountLast10 ?: 0,
+                triggerProximityScore = temp?.triggerProximityScore ?: 0f
+            )
+        }
+        return WorldStateSnapshotDto(
+            autonomyMode = autonomyMode,
+            dailyTargetNgn = (dailyTarget?.targetAmount ?: MoneyMath.ngn(10000)).toDouble(),
+            dailyCurrentPnlNgn = (dailyTarget?.currentAmount ?: MoneyMath.ZERO).toDouble(),
+            globalDailyStopLossNgn = (dailyTarget?.globalStopLoss ?: MoneyMath.ngn(5000)).toDouble(),
+            martingaleSwitchPolicy = martingaleSwitchPolicy,
+            openTabs = tabDtos,
+            availableStrategyIds = listOf(
+                "strat_triggered_martingale",
+                "strat_recovery_ladder",
+                "strat_paroli",
+                "strat_dalembert",
+                "strat_fibonacci",
+                "strat_dual_hedge",
+                "strat_flat_sniping",
+                "strat_volatility_pause"
+            ),
+            userSteeringNote = userSteeringNote
+        )
+    }
+
+    // --- Public Lifecycle & Control Hooks (called by TerBetViewModel & RemoteCommandExecutor) ---
+
+    suspend fun pushActiveOtaSelectorsToAllTabs() {
+        tabManager.getOpenTabIds().forEach { tabId ->
+            pushActiveOtaSelectorsToTab(tabId)
+        }
+    }
 
     suspend fun pushActiveOtaSelectorsToTab(tabId: String) {
         val tab = database.workspaceDao().getTabById(tabId)
@@ -855,13 +1148,21 @@ class StrategyEngineManager(
 
     private suspend fun reportDomBreak(tabId: String, missingKeys: List<String>) {
         val tab = database.workspaceDao().getTabById(tabId)
+        val details = "Pre-Arm DOM Self-Test failed. Missing selectors: ${missingKeys.joinToString(", ")}"
+        realtimeManager?.emitStateEvent(
+            eventType = "DOM_BREAK",
+            status = "PAUSED",
+            providerId = tab?.providerId.orEmpty(),
+            gameId = tab?.gameId.orEmpty(),
+            message = details
+        )
         externalScope.launch {
             runCatching {
                 cloudRepository.reportException(
                     errorType = "DOM_BREAK",
                     providerId = tab?.providerId,
                     gameId = tab?.gameId,
-                    details = "Pre-Arm DOM Self-Test failed. Missing selectors: ${missingKeys.joinToString(", ")}"
+                    details = details
                 )
             }
         }
@@ -875,6 +1176,19 @@ class StrategyEngineManager(
         logEvent(tabId, now, message, isError = false)
         externalScope.launch {
             refreshSnapshotFromDb(tabId, statusOverride = message)
+            val tab = database.workspaceDao().getTabById(tabId)
+            val snap = _snapshots.value[tabId]
+            realtimeManager?.emitStateEvent(
+                eventType = "SESSION_STARTED",
+                status = "RUNNING",
+                providerId = tab?.providerId.orEmpty(),
+                gameId = tab?.gameId.orEmpty(),
+                strategyName = snap?.strategyName.orEmpty(),
+                executionMode = tab?.executionMode,
+                liveBalance = snap?.activeBalance?.toPlainString(),
+                sessionProfit = snap?.sessionProfit?.toPlainString(),
+                message = message
+            )
         }
     }
 
@@ -916,6 +1230,11 @@ class StrategyEngineManager(
                 current + (tabId to prev.copy(isRunning = false, statusLog = message, updatedAtMs = now))
             }
         }
+        realtimeManager?.emitStateEvent(
+            eventType = "EMERGENCY_STOP",
+            status = "STOPPED",
+            message = message
+        )
     }
 
     fun onExecutionModeChanged(tabId: String, mode: ExecutionMode, message: String) {

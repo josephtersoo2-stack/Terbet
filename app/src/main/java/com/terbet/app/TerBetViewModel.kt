@@ -36,21 +36,36 @@ import com.terbet.core.model.browser.LiveTabTelemetry
 import com.terbet.core.model.browser.TabNavigationSnapshot
 import android.content.Intent
 import android.net.Uri
+import com.terbet.core.browser.vision.VisionNavBannerState
+import com.terbet.core.browser.vision.VisionNavResult
+import com.terbet.core.network.AgentChatRequestDto
+import com.terbet.core.network.AgentQuotaDto
 import com.terbet.core.network.ApkDownloadOutcome
 import com.terbet.core.network.CloudRestoreOutcome
 import com.terbet.core.network.CloudSyncOutcome
+import com.terbet.core.network.GoalPlanRequestDto
+import com.terbet.core.network.LoginOutcome
+import com.terbet.core.realtime.RealtimeConnectionState
+import com.terbet.core.security.AuthState
 import com.terbet.core.security.BiometricAvailability
+import com.terbet.core.security.EntitlementCheckResult
 import com.terbet.core.security.LockState
 import com.terbet.core.security.PinVerifyResult
+import com.terbet.feature.agent.AgentFeedItem
+import com.terbet.feature.agent.ProposalDecisionStatus
 import com.terbet.feature.targets.export.LedgerExporter
 import com.terbet.strategy.PaperModeSimulator
 import com.terbet.strategy.PaperSimulationSummary
+import com.terbet.strategy.autopilot.AutonomyMode
 import com.terbet.strategy.autopilot.AutopilotSnapshot
 import com.terbet.strategy.autopilot.GameMarketSummary
 import com.terbet.strategy.autopilot.HardRiskValidator
+import com.terbet.strategy.autopilot.LocalRiskValidationContext
+import com.terbet.strategy.autopilot.LocalRiskVerdict
 import com.terbet.strategy.engine.DomSelfTestGateResult
 import com.terbet.strategy.model.ExtraStrategyConfig
 import com.terbet.strategy.model.TabRuntimeSnapshot
+import com.terbet.strategy.scout.TabTemperatureMetrics
 import com.terbet.strategy.target.SplitAllocationInput
 import com.terbet.strategy.target.TargetTimeframeHelper
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +74,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.math.BigDecimal
@@ -70,6 +86,16 @@ import java.util.UUID
 data class TerBetUiState(
     val preferences: AppPreferences = AppPreferences(),
     val lockState: LockState = LockState.UNLOCKED,
+    val authState: AuthState = AuthState.Unauthenticated,
+    val loginLoading: Boolean = false,
+    val loginError: String? = null,
+    val realtimeState: RealtimeConnectionState = RealtimeConnectionState.Disconnected,
+    val agentQuota: AgentQuotaDto? = null,
+    val agentFeed: List<AgentFeedItem> = emptyList(),
+    val agentSending: Boolean = false,
+    val visionBanner: VisionNavBannerState? = null,
+    val tabTemperatures: Map<String, TabTemperatureMetrics> = emptyMap(),
+    val uploadingCloudCsv: Boolean = false,
     val serviceSnapshot: ServiceRuntimeSnapshot = ServiceRuntimeSnapshot(),
     val health: SystemHealthSnapshot = SystemHealthSnapshot(),
     val strategies: List<StrategyConfig> = emptyList(),
@@ -115,6 +141,12 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private val _health = MutableStateFlow(container.systemHealthManager.checkHealth())
     private val _updateDownloadProgress = MutableStateFlow<Int?>(null)
     private val _selectedTargetByTab = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val _loginLoading = MutableStateFlow(false)
+    private val _loginError = MutableStateFlow<String?>(null)
+    private val _agentQuota = MutableStateFlow<AgentQuotaDto?>(null)
+    private val _agentFeed = MutableStateFlow<List<AgentFeedItem>>(emptyList())
+    private val _agentSending = MutableStateFlow(false)
+    private val _uploadingCloudCsv = MutableStateFlow(false)
 
     private val db = container.database
     private val engine = container.strategyEngineManager
@@ -159,13 +191,42 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         BrowserBridgeBundle(extConnected, telemetry, snapshots, nav, updatePct)
     }
 
+    private val authRealtimeFlow = combine(
+        container.tokenVault.authState,
+        _loginLoading,
+        _loginError,
+        container.realtimeManager.connectionState,
+        _agentQuota
+    ) { authState, loginLoading, loginError, realtimeState, quota ->
+        AuthRealtimeBundle(authState, loginLoading, loginError, realtimeState, quota)
+    }
+
+    private val agentVisionFlow = combine(
+        _agentFeed,
+        _agentSending,
+        container.hybridLobbyNavigator.bannerState,
+        engine.tabTemperatures,
+        _uploadingCloudCsv
+    ) { feed, sending, banner, temps, uploadingCsv ->
+        AgentVisionBundle(feed, sending, banner, temps, uploadingCsv)
+    }
+
+    private val phase6dCombinedFlow = combine(
+        authRealtimeFlow,
+        agentVisionFlow,
+        _selectedTargetByTab
+    ) { authRt, agentVis, selectedTargets ->
+        Triple(authRt, agentVis, selectedTargets)
+    }
+
     val uiState: StateFlow<TerBetUiState> = combine(
         coreDataFlow,
         secondaryDataFlow,
         overlayFlow,
         browserBridgeFlow,
-        _selectedTargetByTab
-    ) { core, sec, overlay, bridge, selectedTargets ->
+        phase6dCombinedFlow
+    ) { core, sec, overlay, bridge, phase6d ->
+        val (authRt, agentVis, selectedTargets) = phase6d
         val domainStrategies = core.strategies.map { it.toDomain() }
         val domainTargets = core.targets.map { it.toDomain() }
         val metrics = computeMetrics(sec.ledger, core.runtime)
@@ -176,6 +237,16 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         TerBetUiState(
             preferences = sec.prefs,
             lockState = sec.lockState,
+            authState = authRt.authState,
+            loginLoading = authRt.loginLoading,
+            loginError = authRt.loginError,
+            realtimeState = authRt.realtimeState,
+            agentQuota = authRt.agentQuota,
+            agentFeed = agentVis.agentFeed,
+            agentSending = agentVis.agentSending,
+            visionBanner = agentVis.visionBanner,
+            tabTemperatures = agentVis.tabTemperatures,
+            uploadingCloudCsv = agentVis.uploadingCloudCsv,
             serviceSnapshot = overlay.service,
             health = overlay.health,
             strategies = domainStrategies,
@@ -205,6 +276,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = TerBetUiState(
             preferences = AppPreferences(themeMode = container.initialThemeMode),
+            authState = container.tokenVault.authState.value,
             health = container.systemHealthManager.checkHealth(),
             currentMonthLabel = SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(Calendar.getInstance().time),
             biometricAvailability = container.biometricAuthManager.checkAvailability()
@@ -224,6 +296,43 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             db.targetDao().observeActiveTargetForTimeframe(TargetTimeframe.DAILY.name).collect { rel ->
                 val target = rel?.target ?: return@collect
                 BotServiceStateHolder.updateTodayProgress(target.currentAmount, target.targetAmount)
+            }
+        }
+
+        // Sync active & up to 3 passive scout tabs in TabManager
+        viewModelScope.launch(Dispatchers.IO) {
+            db.workspaceDao().observeTabs().collect { tabs ->
+                val activeId = tabs.firstOrNull { it.isActiveTab == 1 }?.tabId ?: tabs.firstOrNull()?.tabId
+                container.tabManager.updateActiveAndScoutTabs(activeId, tabs.map { it.tabId })
+            }
+        }
+
+        // Surface autonomous mid-game agent decisions & Co-Pilot approval cards into the Mission Feed
+        viewModelScope.launch {
+            engine.agentDecisionEvents.collect { notif ->
+                val entry: AgentFeedItem = if (notif.requiresUserApproval) {
+                    AgentFeedItem.CoPilotActionCard(
+                        id = "act_${UUID.randomUUID().toString().take(8)}",
+                        action = notif.action,
+                        modelUsed = notif.modelUsed,
+                        gateReason = notif.note
+                    )
+                } else {
+                    AgentFeedItem.AgentMessage(
+                        id = "auto_${UUID.randomUUID().toString().take(8)}",
+                        text = notif.action.reason.ifBlank { notif.note.ifBlank { "Executed ${notif.action.command}" } },
+                        modelUsed = notif.modelUsed,
+                        actionBadge = notif.action.command
+                    )
+                }
+                _agentFeed.update { it + entry }
+            }
+        }
+
+        // Refresh AI quota on startup when authenticated
+        viewModelScope.launch(Dispatchers.IO) {
+            if (container.tokenVault.authState.value is AuthState.Authenticated) {
+                container.cloudRepository.fetchAgentQuota().onSuccess { _agentQuota.value = it }
             }
         }
     }
@@ -738,6 +847,15 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             )
             engine.onBotPaused(activeTab.tabId, "Paused ${activeTab.title} bot")
         } else {
+            // Phase 6D Entitlement Guard: Verify active subscription or 24h offline grace before arming
+            when (val entitlement = container.entitlementGuard.checkBotArmEntitlement()) {
+                is EntitlementCheckResult.Allowed -> Unit
+                is EntitlementCheckResult.Blocked -> {
+                    _syncFeedback.value = entitlement.message
+                    return@launch
+                }
+            }
+
             // Phase 5 Pre-Arm DOM Self-Test Gate: Mandatory in REAL mode before arming
             if (activeTab.executionMode == ExecutionMode.REAL.name) {
                 when (val selfTest = engine.verifyDomBeforeRealArm(activeTab.tabId)) {
@@ -1230,6 +1348,347 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         return LedgerExporter.buildCsvString(uiState.value.ledger)
     }
 
+    // --- Phase 6D: Multi-User JWT Auth, Cloud CSV Backup, Vision Navigator & AI Agent Console ---
+
+    fun signIn(identifier: String, password: String, customBaseUrl: String?) = viewModelScope.launch {
+        _loginLoading.value = true
+        _loginError.value = null
+        if (!customBaseUrl.isNullOrBlank()) {
+            val currentKey = uiState.value.preferences.provisioningKey
+            container.preferencesRepository.setCloudConfig(customBaseUrl, currentKey)
+        }
+        when (val outcome = container.cloudRepository.login(identifier, password)) {
+            is LoginOutcome.Success -> {
+                _loginLoading.value = false
+                _loginError.value = null
+                container.realtimeManager.connectIfAuthenticated()
+                container.cloudRepository.fetchAgentQuota().onSuccess { _agentQuota.value = it }
+                CloudSyncWorker.enqueueImmediate(app)
+                _syncFeedback.value = "Welcome back, ${outcome.session.username}"
+            }
+            is LoginOutcome.DeviceLimitBlocked -> {
+                _loginLoading.value = false
+                _loginError.value = outcome.detail
+            }
+            is LoginOutcome.SubscriptionRequired -> {
+                _loginLoading.value = false
+                _loginError.value = outcome.detail
+            }
+            is LoginOutcome.InvalidCredentials -> {
+                _loginLoading.value = false
+                _loginError.value = outcome.detail
+            }
+            is LoginOutcome.NetworkError -> {
+                _loginLoading.value = false
+                _loginError.value = outcome.detail
+            }
+        }
+    }
+
+    fun clearDeviceLimitState() {
+        container.tokenVault.clearSession()
+        _loginError.value = null
+    }
+
+    fun signOut() = viewModelScope.launch {
+        pauseAllBots()
+        container.realtimeManager.disconnect()
+        container.tokenVault.clearSession()
+        _agentFeed.value = emptyList()
+        _agentQuota.value = null
+        _syncFeedback.value = "Signed out of TerBet Cloud"
+    }
+
+    fun setAutonomyMode(mode: AutonomyMode) = viewModelScope.launch {
+        container.preferencesRepository.setAutonomyMode(mode.name)
+        _syncFeedback.value = "Autonomy Mode set to ${mode.name.replace("_", " ")}"
+    }
+
+    fun backupCsvToCloud() = viewModelScope.launch {
+        if (_uploadingCloudCsv.value) return@launch
+        _uploadingCloudCsv.value = true
+        val csvContent = withContext(Dispatchers.IO) {
+            LedgerExporter.buildCsvString(db.ledgerDao().getAllLedgerSnapshot())
+        }
+        val filename = LedgerExporter.suggestedFilename("csv")
+        val result = container.cloudRepository.uploadPrivateFile(
+            filename = filename,
+            mimeType = "text/csv",
+            category = "CSV_EXPORT",
+            bytes = csvContent.toByteArray(Charsets.UTF_8)
+        )
+        _uploadingCloudCsv.value = false
+        _syncFeedback.value = result.fold(
+            onSuccess = { dto -> "Backed up ${dto.originalFilename} to TerBet Cloud Vault" },
+            onFailure = { err -> "Cloud backup failed: ${err.message ?: "Unable to upload"}" }
+        )
+    }
+
+    fun launchHybridVisionForActiveTab() = viewModelScope.launch {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull() ?: return@launch
+        val result = container.hybridLobbyNavigator.navigateToGame(
+            tabId = activeTab.tabId,
+            providerId = activeTab.providerId,
+            gameId = activeTab.gameId,
+            lobbyUrl = activeTab.currentUrl
+        )
+        when (result) {
+            is VisionNavResult.Success -> {
+                _syncFeedback.value = if (result.usedVision) {
+                    "AI Vision located ${activeTab.title} and cached DOM shortcut"
+                } else {
+                    "Instant DOM shortcut attached ${activeTab.title}"
+                }
+            }
+            is VisionNavResult.NeedsUserIntervention -> {
+                _syncFeedback.value = "Action Required (${result.blocker}): ${result.reason}"
+            }
+            is VisionNavResult.Failed -> {
+                _syncFeedback.value = result.reason
+            }
+        }
+    }
+
+    fun dismissVisionBanner() {
+        container.hybridLobbyNavigator.dismissBanner()
+    }
+
+    fun sendAgentMessage(rawPrompt: String) = viewModelScope.launch {
+        val prompt = rawPrompt.trim()
+        if (prompt.isEmpty() || _agentSending.value) return@launch
+
+        _agentFeed.update {
+            it + AgentFeedItem.UserMessage(
+                id = "usr_${UUID.randomUUID().toString().take(8)}",
+                text = prompt
+            )
+        }
+        _agentSending.value = true
+
+        val autonomyMode = AutonomyMode.fromRaw(uiState.value.preferences.autonomyMode)
+        val isGoalPlanningPrompt = looksLikeGoalPlanPrompt(prompt)
+
+        if (isGoalPlanningPrompt) {
+            val walletBalances = uiState.value.tabs.associate { tab ->
+                val bal = uiState.value.engineSnapshots[tab.tabId]?.activeBalance
+                    ?: uiState.value.tabTelemetry[tab.tabId]?.liveBalance
+                    ?: MoneyMath.ZERO
+                tab.providerId to bal.toDouble()
+            }
+            val planResult = container.cloudRepository.requestAgentPlan(
+                GoalPlanRequestDto(
+                    prompt = prompt,
+                    walletBalances = walletBalances,
+                    autoApply = false,
+                    autonomyMode = autonomyMode.name
+                )
+            )
+            _agentSending.value = false
+            planResult.fold(
+                onSuccess = { resp ->
+                    resp.quota?.let { _agentQuota.value = it }
+                    val cardId = "plan_${UUID.randomUUID().toString().take(8)}"
+                    val autoLaunch = autonomyMode == AutonomyMode.FULL_AUTOPILOT
+                    _agentFeed.update {
+                        it + AgentFeedItem.TargetPlanCard(
+                            id = cardId,
+                            proposal = resp.proposal,
+                            wasAdjustedByRisk = resp.wasAdjustedByRiskPolicy,
+                            riskAdjustmentReason = resp.riskAdjustmentReason,
+                            modelUsed = resp.modelUsed,
+                            status = if (autoLaunch) ProposalDecisionStatus.APPROVED else ProposalDecisionStatus.PENDING
+                        )
+                    }
+                    if (autoLaunch) {
+                        applyTargetPlanProposalToRoom(resp.proposal)
+                    }
+                },
+                onFailure = { err ->
+                    _agentFeed.update {
+                        it + AgentFeedItem.AgentMessage(
+                            id = "err_${UUID.randomUUID().toString().take(8)}",
+                            text = err.message ?: "Unable to reach TerBet AI Agent",
+                            isError = true
+                        )
+                    }
+                }
+            )
+        } else {
+            val activeTabId = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }?.tabId
+            val chatResult = container.cloudRepository.requestAgentChat(
+                AgentChatRequestDto(
+                    message = prompt,
+                    tabId = activeTabId,
+                    autonomyMode = autonomyMode.name
+                )
+            )
+            _agentSending.value = false
+            chatResult.fold(
+                onSuccess = { resp ->
+                    resp.quota?.let { _agentQuota.value = it }
+                    _agentFeed.update {
+                        it + AgentFeedItem.AgentMessage(
+                            id = "rep_${UUID.randomUUID().toString().take(8)}",
+                            text = resp.reply,
+                            modelUsed = resp.modelUsed,
+                            actionBadge = resp.suggestedAction?.command?.takeIf { c -> c != "HOLD" }
+                        )
+                    }
+                    val suggested = resp.suggestedAction
+                    if (suggested != null && !suggested.command.equals("HOLD", ignoreCase = true)) {
+                        handleSuggestedChatAction(suggested, resp.modelUsed, autonomyMode)
+                    }
+                },
+                onFailure = { err ->
+                    _agentFeed.update {
+                        it + AgentFeedItem.AgentMessage(
+                            id = "err_${UUID.randomUUID().toString().take(8)}",
+                            text = err.message ?: "Unable to reach TerBet AI Agent",
+                            isError = true
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    private suspend fun handleSuggestedChatAction(
+        action: com.terbet.core.network.MidGameActionDto,
+        modelUsed: String,
+        autonomyMode: AutonomyMode
+    ) {
+        val fromTabId = action.fromTabId ?: action.tabId
+        val fromRt = fromTabId?.let { db.workspaceDao().getRuntimeState(it) }
+        val fromPending = fromTabId?.let { db.workspaceDao().getPendingBetsForTab(it).isNotEmpty() } ?: false
+
+        when (
+            val verdict = container.localHardRiskValidator.validate(
+                action = action,
+                context = LocalRiskValidationContext(
+                    autonomyMode = autonomyMode,
+                    martingaleSwitchPolicy = uiState.value.preferences.martingaleSwitchPolicy,
+                    fromTabHasInFlightBet = fromPending,
+                    fromTabCurrentStep = fromRt?.currentStep ?: 1,
+                    knownOpenTabIds = uiState.value.tabs.map { it.tabId }.toSet()
+                )
+            )
+        ) {
+            is LocalRiskVerdict.Rejected -> {
+                _agentFeed.update {
+                    it + AgentFeedItem.AgentMessage(
+                        id = "blk_${UUID.randomUUID().toString().take(8)}",
+                        text = verdict.reason,
+                        actionBadge = "BLOCKED",
+                        isError = true
+                    )
+                }
+            }
+            is LocalRiskVerdict.RequireUserApproval -> {
+                _agentFeed.update {
+                    it + AgentFeedItem.CoPilotActionCard(
+                        id = "cop_${UUID.randomUUID().toString().take(8)}",
+                        action = verdict.sanitizedAction,
+                        modelUsed = modelUsed,
+                        gateReason = verdict.reason
+                    )
+                }
+            }
+            is LocalRiskVerdict.ExecuteAuto -> {
+                engine.executeValidatedMidGameAction(verdict.sanitizedAction)
+            }
+        }
+    }
+
+    fun approveTargetPlanProposal(cardId: String) = viewModelScope.launch {
+        val card = _agentFeed.value.filterIsInstance<AgentFeedItem.TargetPlanCard>()
+            .firstOrNull { it.id == cardId && it.status == ProposalDecisionStatus.PENDING } ?: return@launch
+        applyTargetPlanProposalToRoom(card.proposal)
+        _agentFeed.update { list ->
+            list.map { item ->
+                if (item is AgentFeedItem.TargetPlanCard && item.id == cardId) {
+                    item.copy(status = ProposalDecisionStatus.APPROVED)
+                } else {
+                    item
+                }
+            }
+        }
+    }
+
+    fun rejectTargetPlanProposal(cardId: String) {
+        _agentFeed.update { list ->
+            list.map { item ->
+                if (item is AgentFeedItem.TargetPlanCard && item.id == cardId) {
+                    item.copy(status = ProposalDecisionStatus.REJECTED)
+                } else {
+                    item
+                }
+            }
+        }
+    }
+
+    fun approveCoPilotAction(cardId: String) = viewModelScope.launch {
+        val card = _agentFeed.value.filterIsInstance<AgentFeedItem.CoPilotActionCard>()
+            .firstOrNull { it.id == cardId && it.status == ProposalDecisionStatus.PENDING } ?: return@launch
+        engine.executeValidatedMidGameAction(card.action)
+        _agentFeed.update { list ->
+            list.map { item ->
+                if (item is AgentFeedItem.CoPilotActionCard && item.id == cardId) {
+                    item.copy(status = ProposalDecisionStatus.APPROVED)
+                } else {
+                    item
+                }
+            }
+        }
+        _syncFeedback.value = "Executed ${card.action.command}"
+    }
+
+    fun dismissCoPilotAction(cardId: String) {
+        _agentFeed.update { list ->
+            list.map { item ->
+                if (item is AgentFeedItem.CoPilotActionCard && item.id == cardId) {
+                    item.copy(status = ProposalDecisionStatus.REJECTED)
+                } else {
+                    item
+                }
+            }
+        }
+    }
+
+    private suspend fun applyTargetPlanProposalToRoom(proposal: com.terbet.core.network.TargetPlanProposalDto) {
+        val splitInputs = proposal.splits.map { sp ->
+            SplitAllocationInput(
+                providerId = sp.providerId,
+                gameId = sp.gameId,
+                allocatedAmount = MoneyMath.ngn(sp.allocatedAmountNgn),
+                strategyId = sp.strategyId
+            )
+        }
+        val timeframe = when {
+            proposal.days <= 1 -> TargetTimeframe.DAILY
+            proposal.days <= 7 -> TargetTimeframe.WEEKLY
+            else -> TargetTimeframe.MONTHLY
+        }
+        container.targetPortfolioManager.createTargetWithSplits(
+            timeframe = timeframe,
+            targetAmount = MoneyMath.ngn(proposal.dailyTargetNgn),
+            globalStopLoss = MoneyMath.ngn(proposal.recommendedDailyStopLossNgn),
+            splits = splitInputs,
+            title = "AI Plan (${MoneyMath.formatCompactNaira(MoneyMath.ngn(proposal.totalTargetNgn))})",
+            strategyId = proposal.splits.firstOrNull()?.strategyId,
+            archivePrevious = false
+        )
+        CloudSyncWorker.enqueueImmediate(app)
+        _syncFeedback.value = "AI Target Plan applied (${splitInputs.size} game split(s))"
+    }
+
+    private fun looksLikeGoalPlanPrompt(prompt: String): Boolean {
+        val lower = prompt.lowercase()
+        val hasMoneyOrDay = lower.contains("₦") || lower.contains("ngn") || lower.contains("naira") ||
+            lower.contains("day") || lower.contains("week") || lower.contains("target") || lower.contains("make ")
+        return hasMoneyOrDay && (lower.contains("make") || lower.contains("plan") || lower.contains("target") || lower.contains("goal") || lower.contains("days"))
+    }
+
     // --- Cloud Sync Configuration & Restore ---
     fun saveCloudSettings(baseUrl: String, provisioningKey: String) = viewModelScope.launch {
         container.preferencesRepository.setCloudConfig(baseUrl, provisioningKey)
@@ -1524,6 +1983,22 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val engineSnapshots: Map<String, TabRuntimeSnapshot>,
         val tabNavigation: Map<String, TabNavigationSnapshot>,
         val updateDownloadProgress: Int?
+    )
+
+    private data class AuthRealtimeBundle(
+        val authState: AuthState,
+        val loginLoading: Boolean,
+        val loginError: String?,
+        val realtimeState: RealtimeConnectionState,
+        val agentQuota: AgentQuotaDto?
+    )
+
+    private data class AgentVisionBundle(
+        val agentFeed: List<AgentFeedItem>,
+        val agentSending: Boolean,
+        val visionBanner: VisionNavBannerState?,
+        val tabTemperatures: Map<String, TabTemperatureMetrics>,
+        val uploadingCloudCsv: Boolean
     )
 }
 
