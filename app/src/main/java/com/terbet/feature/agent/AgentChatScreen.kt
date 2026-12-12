@@ -30,7 +30,10 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.StopCircle
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -68,13 +71,16 @@ import com.terbet.core.designsystem.TerBetThemeTokens
 import com.terbet.core.model.MoneyMath
 import com.terbet.core.network.AgentQuotaDto
 import com.terbet.core.security.AuthState
+import com.terbet.strategy.autopilot.AutonomousMissionExecutor
+import com.terbet.strategy.autopilot.AutonomousMissionState
 import com.terbet.strategy.autopilot.AutonomyMode
+import com.terbet.strategy.autopilot.MissionStepStatus
 
 private val QUICK_GOAL_CHIPS = listOf(
-    "Make ₦10,000 in 3 days",
-    "Conservative Today",
-    "Scout Hotter Game",
-    "Pause After Win"
+    "Profit ₦500 today on Football.com",
+    "Make ₦5,000 in 3 days safely",
+    "Scan crash games & start",
+    "Pause all bots"
 )
 
 @Composable
@@ -86,7 +92,12 @@ fun AgentChatScreen(
     onApproveTargetPlan: (String) -> Unit,
     onRejectTargetPlan: (String) -> Unit,
     onApproveCoPilotAction: (String) -> Unit,
-    onDismissCoPilotAction: (String) -> Unit
+    onDismissCoPilotAction: (String) -> Unit,
+    onApproveMission: (String) -> Unit = {},
+    onRejectMission: (String) -> Unit = {},
+    onResumeMission: () -> Unit = {},
+    onCancelMission: () -> Unit = {},
+    onWatchInBrowser: () -> Unit = {}
 ) {
     val ext = TerBetThemeTokens.colors
     var promptInput by remember { mutableStateOf("") }
@@ -275,6 +286,15 @@ fun AgentChatScreen(
                             item = item,
                             onApprove = { onApproveCoPilotAction(item.id) },
                             onDismiss = { onDismissCoPilotAction(item.id) }
+                        )
+                        is AgentFeedItem.AutonomousMissionCard -> AutonomousMissionProposalCard(
+                            item = item,
+                            liveMission = state.activeMission?.takeIf { it.missionId == item.missionId },
+                            onApprove = { onApproveMission(item.id) },
+                            onReject = { onRejectMission(item.id) },
+                            onResume = onResumeMission,
+                            onCancel = onCancelMission,
+                            onWatchInBrowser = onWatchInBrowser
                         )
                     }
                 }
@@ -652,6 +672,235 @@ private fun CoPilotDecisionCard(
                         .testTag("agent_approve_action_button")
                 ) {
                     Text("Approve", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutonomousMissionProposalCard(
+    item: AgentFeedItem.AutonomousMissionCard,
+    liveMission: AutonomousMissionState?,
+    onApprove: () -> Unit,
+    onReject: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit,
+    onWatchInBrowser: () -> Unit
+) {
+    val ext = TerBetThemeTokens.colors
+    val isRunning = liveMission?.isRunning == true
+    val isPausedForUser = liveMission?.isPausedForUser == true
+    val hasFailed = liveMission?.steps?.any { it.status == MissionStepStatus.FAILED } == true
+    val isCompleted = liveMission != null && liveMission.isFinished && !hasFailed && !isPausedForUser
+
+    val pillText = when {
+        item.status == ProposalDecisionStatus.REJECTED -> "Dismissed"
+        item.status == ProposalDecisionStatus.PENDING -> "Ready to Execute"
+        isPausedForUser -> "Needs Login"
+        isRunning -> "Executing Live"
+        hasFailed -> "Halted"
+        isCompleted -> "Completed"
+        else -> "Launched"
+    }
+    val pillTone = when {
+        item.status == ProposalDecisionStatus.REJECTED -> PillTone.NEUTRAL
+        item.status == ProposalDecisionStatus.PENDING -> PillTone.AMBER
+        isPausedForUser || hasFailed -> PillTone.CRIMSON
+        else -> PillTone.EMERALD
+    }
+
+    TerBetCard(
+        borderColor = if (isPausedForUser || hasFailed) {
+            ext.dangerCrimson.copy(alpha = 0.65f)
+        } else {
+            ext.profitEmerald.copy(alpha = 0.6f)
+        },
+        contentPadding = PaddingValues(14.dp),
+        modifier = Modifier.testTag("agent_autonomous_mission_card")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "AUTONOMOUS EXECUTION PLAN",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                color = ext.profitEmerald
+            )
+            StatusPill(text = pillText, tone = pillTone, showDot = isRunning)
+        }
+
+        if (item.wasAdjustedByRisk && item.riskAdjustmentReason.isNotBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Risk Guard: ${item.riskAdjustmentReason}",
+                style = MaterialTheme.typography.labelSmall,
+                color = ext.warningAmber
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+        HorizontalDivider(color = ext.borderSubtle.copy(alpha = 0.55f))
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            item.steps.forEachIndexed { idx, step ->
+                val progress = liveMission?.steps?.getOrNull(idx)
+                val stepStatus = progress?.status ?: MissionStepStatus.PENDING
+                val label = progress?.label ?: AutonomousMissionExecutor.formatStepLabel(step)
+                val detail = progress?.detail?.ifBlank { step.reason } ?: step.reason
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .size(18.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        when (stepStatus) {
+                            MissionStepStatus.RUNNING -> CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = ext.profitEmerald
+                            )
+                            MissionStepStatus.COMPLETED -> Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = "Completed",
+                                tint = ext.profitEmerald,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            MissionStepStatus.PAUSED_NEEDS_USER,
+                            MissionStepStatus.FAILED -> Icon(
+                                imageVector = Icons.Filled.Warning,
+                                contentDescription = "Attention required",
+                                tint = ext.dangerCrimson,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            else -> Text(
+                                text = "${idx + 1}.",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = ext.textSecondary
+                            )
+                        }
+                    }
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = ext.textPrimary
+                        )
+                        if (detail.isNotBlank()) {
+                            Text(
+                                text = detail,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (stepStatus == MissionStepStatus.FAILED || stepStatus == MissionStepStatus.PAUSED_NEEDS_USER) {
+                                    ext.dangerCrimson
+                                } else {
+                                    ext.textSecondary
+                                },
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (item.status == ProposalDecisionStatus.PENDING) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onReject,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ext.borderSubtle),
+                    modifier = Modifier
+                        .weight(0.38f)
+                        .height(48.dp)
+                        .testTag("agent_reject_mission_button")
+                ) {
+                    Text("Dismiss")
+                }
+                Button(
+                    onClick = onApprove,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ext.profitEmerald,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(0.62f)
+                        .height(48.dp)
+                        .testTag("agent_execute_mission_button")
+                ) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Execute Mission", fontWeight = FontWeight.Bold)
+                }
+            }
+        } else if (item.status == ProposalDecisionStatus.APPROVED) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isPausedForUser) {
+                    Button(
+                        onClick = onResume,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ext.profitEmerald,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("agent_resume_mission_button")
+                    ) {
+                        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Resume Mission", fontWeight = FontWeight.Bold)
+                    }
+                } else if (isRunning) {
+                    OutlinedButton(
+                        onClick = onCancel,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ext.dangerCrimson.copy(alpha = 0.6f)),
+                        modifier = Modifier
+                            .weight(0.45f)
+                            .height(48.dp)
+                            .testTag("agent_cancel_mission_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.StopCircle,
+                            contentDescription = null,
+                            tint = ext.dangerCrimson,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Stop", color = ext.dangerCrimson)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onWatchInBrowser,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .weight(0.55f)
+                        .height(48.dp)
+                        .testTag("agent_watch_browser_button")
+                ) {
+                    Text("Open Browser", color = ext.profitEmerald, fontWeight = FontWeight.SemiBold)
                 }
             }
         }

@@ -1,5 +1,6 @@
 package com.terbet.feature.agent
 
+import com.terbet.core.network.AutonomousStepDto
 import com.terbet.core.network.MidGameActionDto
 import com.terbet.core.network.TargetPlanProposalDto
 
@@ -43,6 +44,18 @@ sealed interface AgentFeedItem {
         val action: MidGameActionDto,
         val modelUsed: String = "",
         val gateReason: String = "",
+        val status: ProposalDecisionStatus = ProposalDecisionStatus.PENDING,
+        override val timestampMs: Long = System.currentTimeMillis()
+    ) : AgentFeedItem
+
+    data class AutonomousMissionCard(
+        override val id: String,
+        val missionId: String,
+        val title: String,
+        val steps: List<AutonomousStepDto>,
+        val modelUsed: String = "",
+        val wasAdjustedByRisk: Boolean = false,
+        val riskAdjustmentReason: String = "",
         val status: ProposalDecisionStatus = ProposalDecisionStatus.PENDING,
         override val timestampMs: Long = System.currentTimeMillis()
     ) : AgentFeedItem

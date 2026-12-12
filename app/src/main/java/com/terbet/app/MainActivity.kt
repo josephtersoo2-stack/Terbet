@@ -401,6 +401,16 @@ private fun TerBetRootHost(
         pendingMemberDestination = null
     }
 
+    LaunchedEffect(viewModel) {
+        viewModel.navigationRequests.collect { dest ->
+            if (dest == "agent_chat") {
+                navController.navigate(RouteAgentChat)
+            } else {
+                navigateToTab(dest)
+            }
+        }
+    }
+
     val isAgentChatRoute = currentRouteName.contains("RouteAgentChat")
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -485,7 +495,10 @@ private fun TerBetRootHost(
                         onActivateOledDim = { viewModel.setOledDimOverlayActive(true) },
                         onEmergencyStop = viewModel::triggerEmergencyStop,
                         onLaunchVisionNavigator = viewModel::launchHybridVisionForActiveTab,
-                        onDismissVisionBanner = viewModel::dismissVisionBanner
+                        onDismissVisionBanner = viewModel::dismissVisionBanner,
+                        onResumeMission = viewModel::resumeAutonomousMission,
+                        onCancelMission = viewModel::cancelAutonomousMission,
+                        onDismissMissionBanner = viewModel::dismissMissionBanner
                     )
                 }
 
@@ -581,7 +594,12 @@ private fun TerBetRootHost(
                         onApproveTargetPlan = viewModel::approveTargetPlanProposal,
                         onRejectTargetPlan = viewModel::rejectTargetPlanProposal,
                         onApproveCoPilotAction = viewModel::approveCoPilotAction,
-                        onDismissCoPilotAction = viewModel::dismissCoPilotAction
+                        onDismissCoPilotAction = viewModel::dismissCoPilotAction,
+                        onApproveMission = viewModel::approveAutonomousMission,
+                        onRejectMission = viewModel::rejectAutonomousMission,
+                        onResumeMission = viewModel::resumeAutonomousMission,
+                        onCancelMission = viewModel::cancelAutonomousMission,
+                        onWatchInBrowser = { navigateToTab("browser") }
                     )
                 }
             }

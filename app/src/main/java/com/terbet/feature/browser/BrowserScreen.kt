@@ -121,7 +121,10 @@ fun BrowserScreen(
     onActivateOledDim: () -> Unit,
     onEmergencyStop: () -> Unit,
     onLaunchVisionNavigator: () -> Unit = {},
-    onDismissVisionBanner: () -> Unit = {}
+    onDismissVisionBanner: () -> Unit = {},
+    onResumeMission: () -> Unit = {},
+    onCancelMission: () -> Unit = {},
+    onDismissMissionBanner: () -> Unit = {}
 ) {
     val ext = TerBetThemeTokens.colors
     val focusManager = LocalFocusManager.current
@@ -567,66 +570,188 @@ fun BrowserScreen(
                         .testTag("geckoview_host")
                 )
 
-                // 3b. Hybrid Vision Navigator status / human-intervention overlay banner
-                val visionBanner = state.visionBanner
-                if (visionBanner != null) {
-                    val isBlocker = visionBanner.needsUserIntervention
-                    Surface(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
-                            .testTag("browser_vision_banner"),
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (isBlocker) ext.dangerCrimson.copy(alpha = 0.94f) else MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
-                        border = BorderStroke(
-                            1.dp,
-                            if (isBlocker) ext.dangerCrimson else ext.profitEmerald.copy(alpha = 0.65f)
-                        )
-                    ) {
-                        Row(
+                // 3b. Live Autonomous Mission & Hybrid Vision Navigator overlay stack
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val activeMission = state.activeMission
+                    if (activeMission != null) {
+                        val currentStep = activeMission.steps.firstOrNull {
+                            it.status == com.terbet.strategy.autopilot.MissionStepStatus.RUNNING ||
+                                it.status == com.terbet.strategy.autopilot.MissionStepStatus.PAUSED_NEEDS_USER ||
+                                it.status == com.terbet.strategy.autopilot.MissionStepStatus.FAILED
+                        } ?: activeMission.steps.lastOrNull()
+                        val completedCount = activeMission.steps.count {
+                            it.status == com.terbet.strategy.autopilot.MissionStepStatus.COMPLETED
+                        }
+                        val totalSteps = activeMission.steps.size.coerceAtLeast(1)
+                        val isAttention = activeMission.isPausedForUser ||
+                            activeMission.steps.any { it.status == com.terbet.strategy.autopilot.MissionStepStatus.FAILED }
+
+                        Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (isBlocker) Icons.Filled.Warning else Icons.Filled.AutoAwesome,
-                                contentDescription = if (isBlocker) "User action required" else "Vision navigator active",
-                                tint = if (isBlocker) Color.White else ext.profitEmerald,
-                                modifier = Modifier.size(18.dp)
+                                .testTag("browser_autonomous_mission_banner"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isAttention) {
+                                ext.dangerCrimson.copy(alpha = 0.94f)
+                            } else {
+                                MaterialTheme.colorScheme.surface.copy(alpha = 0.96f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (isAttention) ext.dangerCrimson else ext.profitEmerald.copy(alpha = 0.7f)
                             )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (isBlocker) {
-                                        "Action Required: ${visionBanner.blocker ?: "Complete Login / CAPTCHA"}"
-                                    } else {
-                                        "Hybrid Vision Navigator"
-                                    },
-                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                    color = if (isBlocker) Color.White else ext.textPrimary
-                                )
-                                if (visionBanner.message.isNotBlank()) {
-                                    Text(
-                                        text = visionBanner.message,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (isBlocker) Color.White.copy(alpha = 0.92f) else ext.textSecondary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                            IconButton(
-                                onClick = onDismissVisionBanner,
-                                modifier = Modifier.size(32.dp).testTag("browser_vision_banner_dismiss")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = "Dismiss Vision banner",
-                                    tint = if (isBlocker) Color.White else ext.textSecondary,
-                                    modifier = Modifier.size(16.dp)
+                                    imageVector = if (isAttention) Icons.Filled.Warning else Icons.Filled.SmartToy,
+                                    contentDescription = "Autonomous mission status",
+                                    tint = if (isAttention) Color.White else ext.profitEmerald,
+                                    modifier = Modifier.size(18.dp)
                                 )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = when {
+                                            activeMission.isPausedForUser -> "AI Mission Paused • Action Needed"
+                                            activeMission.isRunning -> "AI Mission ($completedCount/$totalSteps) • ${currentStep?.label ?: "Running"}"
+                                            activeMission.isFinished -> "AI Mission ($completedCount/$totalSteps) • Finished"
+                                            else -> "AI Mission ($completedCount/$totalSteps)"
+                                        },
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                        color = if (isAttention) Color.White else ext.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val sub = activeMission.blockerMessage?.takeIf { it.isNotBlank() }
+                                        ?: currentStep?.detail?.takeIf { it.isNotBlank() }
+                                        ?: activeMission.title
+                                    if (sub.isNotBlank()) {
+                                        Text(
+                                            text = sub,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (isAttention) Color.White.copy(alpha = 0.92f) else ext.textSecondary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                if (activeMission.isPausedForUser) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = Color.White,
+                                        modifier = Modifier
+                                            .clickable(onClick = onResumeMission)
+                                            .testTag("browser_mission_resume_button")
+                                    ) {
+                                        Text(
+                                            text = "Resume",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = ext.dangerCrimson,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                } else if (activeMission.isRunning) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = ext.dangerCrimson.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, ext.dangerCrimson.copy(alpha = 0.55f)),
+                                        modifier = Modifier
+                                            .clickable(onClick = onCancelMission)
+                                            .testTag("browser_mission_stop_button")
+                                    ) {
+                                        Text(
+                                            text = "Stop",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = ext.dangerCrimson,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                } else {
+                                    IconButton(
+                                        onClick = onDismissMissionBanner,
+                                        modifier = Modifier.size(32.dp).testTag("browser_mission_dismiss_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Close,
+                                            contentDescription = "Dismiss mission banner",
+                                            tint = if (isAttention) Color.White else ext.textSecondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    val visionBanner = state.visionBanner
+                    if (visionBanner != null) {
+                        val isBlocker = visionBanner.needsUserIntervention
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("browser_vision_banner"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isBlocker) ext.dangerCrimson.copy(alpha = 0.94f) else MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isBlocker) ext.dangerCrimson else ext.profitEmerald.copy(alpha = 0.65f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isBlocker) Icons.Filled.Warning else Icons.Filled.AutoAwesome,
+                                    contentDescription = if (isBlocker) "User action required" else "Vision navigator active",
+                                    tint = if (isBlocker) Color.White else ext.profitEmerald,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isBlocker) {
+                                            "Action Required: ${visionBanner.blocker ?: "Complete Login / CAPTCHA"}"
+                                        } else {
+                                            "Hybrid Vision Navigator"
+                                        },
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                        color = if (isBlocker) Color.White else ext.textPrimary
+                                    )
+                                    if (visionBanner.message.isNotBlank()) {
+                                        Text(
+                                            text = visionBanner.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (isBlocker) Color.White.copy(alpha = 0.92f) else ext.textSecondary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = onDismissVisionBanner,
+                                    modifier = Modifier.size(32.dp).testTag("browser_vision_banner_dismiss")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Close,
+                                        contentDescription = "Dismiss Vision banner",
+                                        tint = if (isBlocker) Color.White else ext.textSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                         }
                     }

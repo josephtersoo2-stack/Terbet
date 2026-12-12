@@ -41,6 +41,11 @@ import com.terbet.core.browser.vision.VisionNavResult
 import com.terbet.core.network.AgentChatRequestDto
 import com.terbet.core.network.AgentQuotaDto
 import com.terbet.core.network.ApkDownloadOutcome
+import com.terbet.core.network.AutonomousStepDto
+import com.terbet.core.network.ClientProviderContextDto
+import com.terbet.core.network.ClientStrategyContextDto
+import com.terbet.core.network.ClientTabContextDto
+import com.terbet.core.network.ClientTargetContextDto
 import com.terbet.core.network.CloudRestoreOutcome
 import com.terbet.core.network.CloudSyncOutcome
 import com.terbet.core.network.GoalPlanRequestDto
@@ -56,6 +61,8 @@ import com.terbet.feature.agent.ProposalDecisionStatus
 import com.terbet.feature.targets.export.LedgerExporter
 import com.terbet.strategy.PaperModeSimulator
 import com.terbet.strategy.PaperSimulationSummary
+import com.terbet.strategy.autopilot.AutonomousMissionExecutor
+import com.terbet.strategy.autopilot.AutonomousMissionState
 import com.terbet.strategy.autopilot.AutonomyMode
 import com.terbet.strategy.autopilot.AutopilotSnapshot
 import com.terbet.strategy.autopilot.GameMarketSummary
@@ -69,9 +76,12 @@ import com.terbet.strategy.scout.TabTemperatureMetrics
 import com.terbet.strategy.target.SplitAllocationInput
 import com.terbet.strategy.target.TargetTimeframeHelper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -93,6 +103,7 @@ data class TerBetUiState(
     val agentQuota: AgentQuotaDto? = null,
     val agentFeed: List<AgentFeedItem> = emptyList(),
     val agentSending: Boolean = false,
+    val activeMission: AutonomousMissionState? = null,
     val visionBanner: VisionNavBannerState? = null,
     val tabTemperatures: Map<String, TabTemperatureMetrics> = emptyMap(),
     val uploadingCloudCsv: Boolean = false,
@@ -147,9 +158,25 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private val _agentFeed = MutableStateFlow<List<AgentFeedItem>>(emptyList())
     private val _agentSending = MutableStateFlow(false)
     private val _uploadingCloudCsv = MutableStateFlow(false)
+    private val _navigationRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val navigationRequests: SharedFlow<String> = _navigationRequests.asSharedFlow()
 
     private val db = container.database
     private val engine = container.strategyEngineManager
+
+    private val autonomousMissionExecutor = AutonomousMissionExecutor(
+        database = db,
+        targetPortfolioManager = container.targetPortfolioManager,
+        tabManager = container.tabManager,
+        frameCapturer = container.geckoFrameCapturer,
+        hybridLobbyNavigator = container.hybridLobbyNavigator,
+        engine = engine,
+        localHardRiskValidator = container.localHardRiskValidator,
+        onOpenBrowser = { _navigationRequests.tryEmit("browser") },
+        onStartEngineService = { startEngineService() },
+        onEnqueueCloudSync = { CloudSyncWorker.enqueueImmediate(app) },
+        onFeedback = { msg -> _syncFeedback.value = msg }
+    )
 
     private val coreDataFlow = combine(
         db.strategyDao().observeAllStrategies(),
@@ -214,9 +241,10 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private val phase6dCombinedFlow = combine(
         authRealtimeFlow,
         agentVisionFlow,
-        _selectedTargetByTab
-    ) { authRt, agentVis, selectedTargets ->
-        Triple(authRt, agentVis, selectedTargets)
+        _selectedTargetByTab,
+        autonomousMissionExecutor.missionState
+    ) { authRt, agentVis, selectedTargets, activeMission ->
+        Phase6dBundle(authRt, agentVis, selectedTargets, activeMission)
     }
 
     val uiState: StateFlow<TerBetUiState> = combine(
@@ -226,7 +254,9 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         browserBridgeFlow,
         phase6dCombinedFlow
     ) { core, sec, overlay, bridge, phase6d ->
-        val (authRt, agentVis, selectedTargets) = phase6d
+        val authRt = phase6d.authRt
+        val agentVis = phase6d.agentVis
+        val selectedTargets = phase6d.selectedTargets
         val domainStrategies = core.strategies.map { it.toDomain() }
         val domainTargets = core.targets.map { it.toDomain() }
         val metrics = computeMetrics(sec.ledger, core.runtime)
@@ -244,6 +274,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             agentQuota = authRt.agentQuota,
             agentFeed = agentVis.agentFeed,
             agentSending = agentVis.agentSending,
+            activeMission = phase6d.activeMission,
             visionBanner = agentVis.visionBanner,
             tabTemperatures = agentVis.tabTemperatures,
             uploadingCloudCsv = agentVis.uploadingCloudCsv,
@@ -1511,91 +1542,209 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         }
         _agentSending.value = true
 
-        val autonomyMode = AutonomyMode.fromRaw(uiState.value.preferences.autonomyMode)
-        val isGoalPlanningPrompt = looksLikeGoalPlanPrompt(prompt)
+        val stateSnapshot = uiState.value
+        val autonomyMode = AutonomyMode.fromRaw(stateSnapshot.preferences.autonomyMode)
+        val activeTabId = stateSnapshot.tabs.firstOrNull { it.isActiveTab == 1 }?.tabId
+            ?: stateSnapshot.tabs.firstOrNull()?.tabId
 
-        if (isGoalPlanningPrompt) {
-            val walletBalances = uiState.value.tabs.associate { tab ->
-                val bal = uiState.value.engineSnapshots[tab.tabId]?.activeBalance
-                    ?: uiState.value.tabTelemetry[tab.tabId]?.liveBalance
-                    ?: MoneyMath.ZERO
-                tab.providerId to bal.toDouble()
-            }
-            val planResult = container.cloudRepository.requestAgentPlan(
-                GoalPlanRequestDto(
-                    prompt = prompt,
-                    walletBalances = walletBalances,
-                    autoApply = false,
-                    autonomyMode = autonomyMode.name
-                )
+        val clientStrategies = stateSnapshot.strategies.map { s ->
+            ClientStrategyContextDto(
+                id = s.id,
+                name = s.name,
+                type = s.type.name,
+                baseStakeNgn = s.baseStake.toDouble(),
+                targetOdds = s.targetOdds.toDouble(),
+                waitBelowOdds = s.waitBelowOdds.toDouble(),
+                consecutiveRounds = s.consecutiveRounds,
+                lossCooldownRounds = s.lossCooldownRounds,
+                maxSteps = s.maxSteps,
+                lossMultiplier = s.lossMultiplier.toDouble(),
+                takeProfitNgn = s.takeProfit.toDouble(),
+                stopLossNgn = s.stopLoss.toDouble()
             )
-            _agentSending.value = false
-            planResult.fold(
-                onSuccess = { resp ->
-                    resp.quota?.let { _agentQuota.value = it }
-                    val cardId = "plan_${UUID.randomUUID().toString().take(8)}"
-                    val autoLaunch = autonomyMode == AutonomyMode.FULL_AUTOPILOT
+        }
+
+        val clientTabs = stateSnapshot.tabs.map { tab ->
+            val rt = stateSnapshot.runtimeStates.firstOrNull { it.tabId == tab.tabId }
+            val tel = stateSnapshot.tabTelemetry[tab.tabId]
+            val snap = stateSnapshot.engineSnapshots[tab.tabId]
+            val bal = snap?.activeBalance ?: tel?.liveBalance ?: rt?.lastKnownBalance ?: MoneyMath.ZERO
+            ClientTabContextDto(
+                tabId = tab.tabId,
+                providerId = tab.providerId,
+                gameId = tab.gameId,
+                title = tab.title,
+                currentUrl = stateSnapshot.tabNavigation[tab.tabId]?.currentUrl?.ifBlank { tab.currentUrl } ?: tab.currentUrl,
+                isActive = tab.isActiveTab == 1,
+                isRunning = rt?.isRunning == 1,
+                iframeConnected = tel?.iframeConnected == true || !tab.iframeUrl.isNullOrBlank(),
+                executionMode = tab.executionMode,
+                liveBalanceNgn = bal.toDouble(),
+                assignedStrategyId = rt?.strategyId.orEmpty()
+            )
+        }
+
+        val clientTargets = stateSnapshot.targets.map { t ->
+            ClientTargetContextDto(
+                id = t.id,
+                title = t.title,
+                timeframe = t.timeframe.name,
+                targetAmountNgn = t.targetAmount.toDouble(),
+                currentAmountNgn = t.currentAmount.toDouble(),
+                globalStopLossNgn = t.globalStopLoss.toDouble(),
+                strategyId = t.strategyId
+            )
+        }
+
+        // Prioritize Football.com as the primary supported provider
+        val orderedProviders = stateSnapshot.sportsbooks
+            .sortedBy { if (it.providerId.equals("FOOTBALL_COM", ignoreCase = true)) 0 else 1 }
+            .map { site ->
+                ClientProviderContextDto(
+                    providerId = site.providerId,
+                    displayName = site.displayName,
+                    baseUrl = site.baseUrl
+                )
+            }
+            .ifEmpty {
+                listOf(
+                    ClientProviderContextDto(
+                        providerId = "FOOTBALL_COM",
+                        displayName = "Football.com",
+                        baseUrl = "https://www.football.com/ng/games"
+                    )
+                )
+            }
+
+        val walletBalances = clientTabs.associate { it.providerId to it.liveBalanceNgn }
+
+        val chatResult = container.cloudRepository.requestAgentChat(
+            AgentChatRequestDto(
+                message = prompt,
+                tabId = activeTabId,
+                autonomyMode = autonomyMode.name,
+                clientStrategies = clientStrategies,
+                clientTabs = clientTabs,
+                clientTargets = clientTargets,
+                availableProviders = orderedProviders,
+                walletBalances = walletBalances
+            )
+        )
+        _agentSending.value = false
+        chatResult.fold(
+            onSuccess = { resp ->
+                resp.quota?.let { _agentQuota.value = it }
+                val executableSteps = resp.executionPlan.filterNot {
+                    it.command.equals("HOLD", ignoreCase = true)
+                }
+                val actionBadge = when {
+                    executableSteps.isNotEmpty() -> "${executableSteps.size} ACTIONS"
+                    else -> resp.suggestedAction?.command?.takeIf { c -> !c.equals("HOLD", ignoreCase = true) }
+                }
+                _agentFeed.update {
+                    it + AgentFeedItem.AgentMessage(
+                        id = "rep_${UUID.randomUUID().toString().take(8)}",
+                        text = resp.reply,
+                        modelUsed = resp.modelUsed,
+                        actionBadge = actionBadge
+                    )
+                }
+
+                if (executableSteps.isNotEmpty()) {
+                    val cardId = "msn_${UUID.randomUUID().toString().take(8)}"
+                    val missionId = "exec_${UUID.randomUUID().toString().take(8)}"
+                    val missionTitle = prompt.take(48)
+                    val autoExecute = autonomyMode == AutonomyMode.FULL_AUTOPILOT
                     _agentFeed.update {
-                        it + AgentFeedItem.TargetPlanCard(
+                        it + AgentFeedItem.AutonomousMissionCard(
                             id = cardId,
-                            proposal = resp.proposal,
+                            missionId = missionId,
+                            title = missionTitle,
+                            steps = executableSteps,
+                            modelUsed = resp.modelUsed,
                             wasAdjustedByRisk = resp.wasAdjustedByRiskPolicy,
                             riskAdjustmentReason = resp.riskAdjustmentReason,
-                            modelUsed = resp.modelUsed,
-                            status = if (autoLaunch) ProposalDecisionStatus.APPROVED else ProposalDecisionStatus.PENDING
+                            status = if (autoExecute) ProposalDecisionStatus.APPROVED else ProposalDecisionStatus.PENDING
                         )
                     }
-                    if (autoLaunch) {
-                        applyTargetPlanProposalToRoom(resp.proposal)
-                    }
-                },
-                onFailure = { err ->
-                    _agentFeed.update {
-                        it + AgentFeedItem.AgentMessage(
-                            id = "err_${UUID.randomUUID().toString().take(8)}",
-                            text = err.message ?: "Unable to reach TerBet AI Agent",
-                            isError = true
+                    if (autoExecute) {
+                        autonomousMissionExecutor.launchMission(
+                            scope = viewModelScope,
+                            missionId = missionId,
+                            title = missionTitle,
+                            steps = executableSteps,
+                            autonomyMode = autonomyMode,
+                            martingaleSwitchPolicy = stateSnapshot.preferences.martingaleSwitchPolicy,
+                            initialActiveTabId = activeTabId
                         )
                     }
-                }
-            )
-        } else {
-            val activeTabId = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }?.tabId
-            val chatResult = container.cloudRepository.requestAgentChat(
-                AgentChatRequestDto(
-                    message = prompt,
-                    tabId = activeTabId,
-                    autonomyMode = autonomyMode.name
-                )
-            )
-            _agentSending.value = false
-            chatResult.fold(
-                onSuccess = { resp ->
-                    resp.quota?.let { _agentQuota.value = it }
-                    _agentFeed.update {
-                        it + AgentFeedItem.AgentMessage(
-                            id = "rep_${UUID.randomUUID().toString().take(8)}",
-                            text = resp.reply,
-                            modelUsed = resp.modelUsed,
-                            actionBadge = resp.suggestedAction?.command?.takeIf { c -> c != "HOLD" }
-                        )
-                    }
+                } else {
                     val suggested = resp.suggestedAction
                     if (suggested != null && !suggested.command.equals("HOLD", ignoreCase = true)) {
                         handleSuggestedChatAction(suggested, resp.modelUsed, autonomyMode)
                     }
-                },
-                onFailure = { err ->
-                    _agentFeed.update {
-                        it + AgentFeedItem.AgentMessage(
-                            id = "err_${UUID.randomUUID().toString().take(8)}",
-                            text = err.message ?: "Unable to reach TerBet AI Agent",
-                            isError = true
-                        )
-                    }
                 }
-            )
+            },
+            onFailure = { err ->
+                _agentFeed.update {
+                    it + AgentFeedItem.AgentMessage(
+                        id = "err_${UUID.randomUUID().toString().take(8)}",
+                        text = err.message ?: "Unable to reach TerBet AI Agent",
+                        isError = true
+                    )
+                }
+            }
+        )
+    }
+
+    fun approveAutonomousMission(cardId: String) = viewModelScope.launch {
+        val card = _agentFeed.value.filterIsInstance<AgentFeedItem.AutonomousMissionCard>()
+            .firstOrNull { it.id == cardId && it.status == ProposalDecisionStatus.PENDING } ?: return@launch
+        val stateSnapshot = uiState.value
+        val activeTabId = stateSnapshot.tabs.firstOrNull { it.isActiveTab == 1 }?.tabId
+            ?: stateSnapshot.tabs.firstOrNull()?.tabId
+        _agentFeed.update { list ->
+            list.map { item ->
+                if (item is AgentFeedItem.AutonomousMissionCard && item.id == cardId) {
+                    item.copy(status = ProposalDecisionStatus.APPROVED)
+                } else {
+                    item
+                }
+            }
         }
+        autonomousMissionExecutor.launchMission(
+            scope = viewModelScope,
+            missionId = card.missionId,
+            title = card.title,
+            steps = card.steps,
+            autonomyMode = AutonomyMode.fromRaw(stateSnapshot.preferences.autonomyMode),
+            martingaleSwitchPolicy = stateSnapshot.preferences.martingaleSwitchPolicy,
+            initialActiveTabId = activeTabId
+        )
+    }
+
+    fun rejectAutonomousMission(cardId: String) {
+        _agentFeed.update { list ->
+            list.map { item ->
+                if (item is AgentFeedItem.AutonomousMissionCard && item.id == cardId) {
+                    item.copy(status = ProposalDecisionStatus.REJECTED)
+                } else {
+                    item
+                }
+            }
+        }
+    }
+
+    fun resumeAutonomousMission() {
+        autonomousMissionExecutor.resumePausedMission(viewModelScope)
+    }
+
+    fun cancelAutonomousMission() {
+        autonomousMissionExecutor.cancelMission()
+    }
+
+    fun dismissMissionBanner() {
+        autonomousMissionExecutor.dismissMissionBanner()
     }
 
     private suspend fun handleSuggestedChatAction(
@@ -2044,6 +2193,13 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val visionBanner: VisionNavBannerState?,
         val tabTemperatures: Map<String, TabTemperatureMetrics>,
         val uploadingCloudCsv: Boolean
+    )
+
+    private data class Phase6dBundle(
+        val authRt: AuthRealtimeBundle,
+        val agentVis: AgentVisionBundle,
+        val selectedTargets: Map<String, String>,
+        val activeMission: AutonomousMissionState?
     )
 }
 

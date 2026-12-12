@@ -43,6 +43,11 @@ class GeckoFrameCapturer : FrameCaptureProvider {
         }
     }
 
+    fun isAttached(): Boolean {
+        val view = viewRef?.get() ?: return false
+        return view.width > 0 && view.height > 0
+    }
+
     override suspend fun captureCompressedJpeg(
         maxWidthPx: Int,
         maxBytes: Int

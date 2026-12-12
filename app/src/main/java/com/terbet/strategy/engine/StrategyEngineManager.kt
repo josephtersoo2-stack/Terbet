@@ -1020,6 +1020,23 @@ class StrategyEngineManager(
                 database.workspaceDao().armTabBot(targetId, now)
                 onBotArmed(targetId, "AI Agent resumed tab: ${action.reason}")
             }
+            "ASSIGN_STRATEGY" -> {
+                val targetId = action.tabId ?: return
+                val strategyId = action.strategyId ?: return
+                val strategy = database.strategyDao().getById(strategyId) ?: return
+                val runtime = database.workspaceDao().getRuntimeState(targetId) ?: return
+                database.workspaceDao().upsertRuntimeState(
+                    runtime.copy(
+                        strategyId = strategy.id,
+                        currentStep = 1,
+                        currentStake = MoneyMath.clampStake(strategy.baseStake),
+                        triggerStreakCount = 0,
+                        cooldownRemaining = 0,
+                        updatedAt = now
+                    )
+                )
+                onStrategyAssigned(targetId, "AI Agent assigned ${strategy.name}: ${action.reason}")
+            }
             "ADJUST_PARAMS" -> {
                 val targetId = action.tabId ?: return
                 val runtime = database.workspaceDao().getRuntimeState(targetId) ?: return

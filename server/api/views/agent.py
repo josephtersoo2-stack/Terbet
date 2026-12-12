@@ -595,6 +595,44 @@ class AgentChatView(APIView):
             for s in BotLiveSession.objects.filter(user=request.user).order_by("-last_heartbeat_at")[:5]
         ]
 
+        # Merge client-sent local Room strategies with cloud DB strategies (client takes precedence for live params)
+        strategies_by_id: dict[str, dict] = {}
+        for cs in CloudStrategy.objects.filter(user=request.user, is_deleted=False).order_by("-updated_at")[:25]:
+            strategies_by_id[cs.id] = {
+                "id": cs.id,
+                "name": cs.name,
+                "strategy_type": cs.strategy_type,
+                "config": cs.config_json,
+            }
+        for local_s in payload.client_strategies[:25]:
+            sid = str(local_s.get("id") or "").strip()
+            if sid:
+                strategies_by_id[sid] = local_s
+        merged_strategies = list(strategies_by_id.values())
+        available_strategy_ids = list(strategies_by_id.keys())
+
+        active_targets = list(payload.client_targets[:10])
+        if not active_targets:
+            active_targets = [
+                {
+                    "id": t.id,
+                    "timeframe": t.timeframe,
+                    "target_amount_ngn": float(t.target_amount),
+                    "current_amount_ngn": float(t.current_amount),
+                    "global_stop_loss_ngn": float(t.global_stop_loss),
+                    "status": t.status,
+                }
+                for t in CloudTarget.objects.filter(user=request.user, status="ACTIVE").order_by("-updated_at")[:5]
+            ]
+
+        available_providers = list(payload.available_providers[:10]) or [
+            {
+                "provider_id": "FOOTBALL_COM",
+                "display_name": "Football.com",
+                "base_url": "https://www.football.com/ng/games",
+            }
+        ]
+
         try:
             outcome = run_agent_chat(
                 message=payload.message,
@@ -603,13 +641,29 @@ class AgentChatView(APIView):
                 recent_decisions=recent_decisions,
                 episodic_memories=recent_memories,
                 live_sessions=live_sessions,
+                strategies=merged_strategies,
+                open_tabs=payload.client_tabs[:10],
+                active_targets=active_targets,
+                available_providers=available_providers,
+                wallet_balances=payload.wallet_balances,
                 config=cfg,
             )
         except Exception as exc:
             return _provider_error_response(exc)
 
-        chat_response = outcome.output
-        chat_dict = chat_response.model_dump(mode="json")
+        raw_chat_response = outcome.output
+        sanitized_steps, was_adjusted, adjust_reason = HardRiskValidator.sanitize_execution_plan(
+            raw_chat_response.execution_plan,
+            available_strategy_ids=available_strategy_ids,
+            wallet_balances=payload.wallet_balances,
+            default_provider_id="FOOTBALL_COM",
+            config=cfg,
+        )
+        final_chat_response = raw_chat_response.model_copy(
+            update={"execution_plan": sanitized_steps}
+        )
+        raw_chat_dict = raw_chat_response.model_dump(mode="json")
+        chat_dict = final_chat_response.model_dump(mode="json")
 
         log_entry = AiDecisionLog.objects.create(
             user=request.user,
@@ -619,11 +673,14 @@ class AgentChatView(APIView):
                 "message": payload.message[:300],
                 "tab_id": payload.tab_id,
                 "autonomy_mode": payload.autonomy_mode,
+                "open_tabs_count": len(payload.client_tabs),
+                "strategy_count": len(available_strategy_ids),
+                "plan_steps_count": len(sanitized_steps),
             },
-            raw_action_json=chat_dict,
+            raw_action_json=raw_chat_dict,
             final_action_json=chat_dict,
-            was_blocked_by_risk_policy=False,
-            risk_block_reason="",
+            was_blocked_by_risk_policy=was_adjusted,
+            risk_block_reason=adjust_reason[:255],
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             estimated_cost_usd=outcome.estimated_cost_usd,
@@ -634,6 +691,8 @@ class AgentChatView(APIView):
         return Response(
             {
                 **chat_dict,
+                "was_adjusted_by_risk_policy": was_adjusted,
+                "risk_adjustment_reason": adjust_reason,
                 "decision_log_id": str(log_entry.id),
                 "model_used": outcome.model_used,
                 "latency_ms": outcome.latency_ms,

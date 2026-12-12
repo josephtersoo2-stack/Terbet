@@ -251,13 +251,39 @@ def run_vision_navigator(
     from pydantic_ai import BinaryContent
 
     cfg = config or get_active_prompt_config()
+    normalized_target = (target_game or "AUTO_CRASH").strip()
+    is_auto_crash = normalized_target.upper() in (
+        "AUTO_CRASH",
+        "AUTO",
+        "CRASH",
+        "BEST_CRASH_GAME",
+        "LOBBY",
+    )
+    if is_auto_crash:
+        goal_instruction = (
+            "Target Game Mode: AUTO_CRASH (autonomous crash-game discovery).\n"
+            "1. If a crash game play interface (live multiplier curve, stake input, or Bet/Cashout button) is ALREADY visible on screen, return GAME_READY and set selected_game_name to the game title.\n"
+            "2. If a promotional popup or modal covers the lobby, return TAP on its close/dismiss button with detected_blocker='PROMO_POPUP'.\n"
+            "3. If a login form, deposit lock, or CAPTCHA blocks game entry, return ABORT_NEEDS_USER with detected_blocker='LOGIN_REQUIRED' or 'CAPTCHA'.\n"
+            "4. If you see a sportsbook games lobby (such as Football.com Games), look for crash games (Aviator, Super Hero, JetX, Crash, Spaceman, Rocket, Aero, High Flyer, etc.). "
+            "If a 'Crash' or 'Instant' category tab is visible and crash games are not yet shown, TAP that category tab or SCROLL DOWN. "
+            "Once crash game tiles are visible, pick the best liquid crash game (preferring Aviator or Super Hero if present, otherwise any clear Crash game), "
+            "set selected_game_name to its exact visible title, and return TAP with its center coordinates [0..1000]."
+        )
+    else:
+        goal_instruction = (
+            f"Target Game: {normalized_target}\n"
+            "Inspect the attached lobby screenshot and return the single safest VisionAction "
+            "with normalized coordinates in [0..1000]. Dismiss promo popups first (PROMO_POPUP). "
+            "If the target game play screen is already open, return GAME_READY. "
+            "Set selected_game_name when tapping or confirming the game. "
+            "If a login wall or CAPTCHA is visible, return ABORT_NEEDS_USER."
+        )
+
     instruction_prompt = (
         f"Provider: {provider_id}\n"
-        f"Target Game: {target_game}\n"
         f"Navigation Step Index: {step_index}\n"
-        "Inspect the attached lobby screenshot and return the single safest VisionAction "
-        "with normalized coordinates in [0..1000]. If a login wall or CAPTCHA is visible, "
-        "return ABORT_NEEDS_USER."
+        f"{goal_instruction}"
     )
     user_payload = [
         instruction_prompt,
@@ -283,23 +309,75 @@ def run_agent_chat(
     recent_decisions: list[dict[str, Any]],
     episodic_memories: list[dict[str, Any]],
     live_sessions: list[dict[str, Any]],
+    strategies: Optional[list[dict[str, Any]]] = None,
+    open_tabs: Optional[list[dict[str, Any]]] = None,
+    active_targets: Optional[list[dict[str, Any]]] = None,
+    available_providers: Optional[list[dict[str, Any]]] = None,
+    wallet_balances: Optional[dict[str, float]] = None,
     config: Optional[AiPromptConfig] = None,
     model_override: Optional[Any] = None,
 ) -> AgentRunOutcome:
-    """Run ChatAgent (Flash tier + TokenRouter free fallback) for natural-language steering."""
+    """Run Autonomous Chat & Mission Execution Agent for natural-language commands and end-to-end execution."""
     cfg = config or get_active_prompt_config()
     chat_system_prompt = (
-        f"{cfg.decision_system_prompt}\n"
-        "You are answering the subscriber directly in concise, clear English. "
-        "Explain recent decisions accurately from the provided logs, extract any "
-        "user steering preference into `steering_note`, and optionally propose a "
-        "safe `suggested_action` when the user explicitly requests a pause, resume, or adjustment."
+        f"{cfg.decision_system_prompt}\n\n"
+        "=== AUTONOMOUS EXECUTION CAPABILITIES ===\n"
+        "You are TerBet's Autonomous Execution Agent running directly on the subscriber's Android app.\n"
+        "You DO NOT merely give advice or ask the user to manually set up targets, strategies, tabs, or games.\n"
+        "Instead, whenever the user states a profit goal, asks to start/run/trade, asks to open a provider/game, "
+        "asks to tune or pick a strategy, or tells you they opened a tab, you MUST populate `execution_plan` with "
+        "an ordered list of concrete `AutonomousStep` commands that Android executes automatically:\n"
+        "1. `CREATE_TARGET`: Create/activate a profit target (set `target_amount_ngn`, `days` [default 1 for today], "
+        "`stop_loss_ngn` [conservative 40%-60% of target or within wallet risk cap], `target_title`, `provider_id`, "
+        "`game_id` [use 'AUTO_CRASH' unless user named a specific game], `strategy_id`).\n"
+        "2. `CONFIGURE_STRATEGY`: Select an existing strategy from `available_strategies` by exact `strategy_id` and "
+        "optionally modify its parameters (`base_stake_ngn`, `target_odds`, `wait_below_odds`, `consecutive_rounds`, "
+        "`loss_cooldown_rounds`, `max_steps`, `loss_multiplier`, `take_profit_ngn`, `stop_loss_ngn`) to fit the "
+        "profit target safely (e.g. for a small ₦500 daily target, use smaller `base_stake_ngn` like ₦50-₦100 and "
+        "disciplined `target_odds` like 1.40-1.60, `take_profit_ngn=500`). Set `assign_to_active_tab=true`.\n"
+        "3. `OPEN_PROVIDER`: Open/focus a sportsbook browser tab automatically. Default `provider_id` is `'FOOTBALL_COM'` "
+        "(Football.com) unless the user explicitly asks for another provider. Pass `strategy_id` and `game_id`.\n"
+        "4. `LAUNCH_GAME_VISION`: Automatically switch to the browser, capture a live screenshot of the provider's "
+        "crash games lobby, visually inspect all available crash games, pick the best one (`target_game='AUTO_CRASH'` "
+        "unless user named a specific game like `'AVIATOR'` or `'SUPER_HERO'`), and tap to enter the game.\n"
+        "5. `START_AUTOPILOT`: Arm and start live automated monitoring/staking on the active/opened tab with the chosen strategy.\n"
+        "6. `STOP_AUTOPILOT`: Pause active bot(s) immediately (omit `tab_id` to pause all).\n"
+        "7. Mid-game controls: `SWITCH_TAB`, `ASSIGN_STRATEGY`, `ADJUST_PARAMS`, `PAUSE_TAB`, `RESUME_TAB`.\n\n"
+        "CRITICAL RULES:\n"
+        "- NEVER tell the user 'please open a tab', 'please start a session', 'please create a target', or 'please select a game' "
+        "when you can emit `CREATE_TARGET`, `CONFIGURE_STRATEGY`, `OPEN_PROVIDER`, `LAUNCH_GAME_VISION`, and `START_AUTOPILOT` in `execution_plan`!\n"
+        "- Example: If user says 'I need a profit of 500 today' and no game iframe is attached yet, emit the full 5-step sequence:\n"
+        "  [CREATE_TARGET(target_amount_ngn=500, days=1, stop_loss_ngn=300, provider_id='FOOTBALL_COM', game_id='AUTO_CRASH', strategy_id=...), "
+        "CONFIGURE_STRATEGY(strategy_id=..., base_stake_ngn=50, target_odds=1.5, take_profit_ngn=500, stop_loss_ngn=300), "
+        "OPEN_PROVIDER(provider_id='FOOTBALL_COM', game_id='AUTO_CRASH', strategy_id=...), "
+        "LAUNCH_GAME_VISION(provider_id='FOOTBALL_COM', target_game='AUTO_CRASH'), "
+        "START_AUTOPILOT(provider_id='FOOTBALL_COM', strategy_id=...)].\n"
+        "- Example: If user says 'I have opened one tab' and a tab exists in `open_tabs` with `iframe_connected=false`, emit "
+        "[LAUNCH_GAME_VISION(provider_id=tab.provider_id, target_game='AUTO_CRASH', tab_id=tab.tab_id), START_AUTOPILOT(tab_id=tab.tab_id)] "
+        "(plus CREATE_TARGET / CONFIGURE_STRATEGY if none are configured yet).\n"
+        "- Always pick `strategy_id` strictly from `available_strategies`.\n"
+        "- Currently prioritize `FOOTBALL_COM` (Football.com) as the primary provider.\n"
+        "- Write a concise, decisive `reply`: in `FULL_AUTOPILOT`, state clearly what actions you are executing right now; "
+        "in `SUPERVISED` or `COPILOT`, summarize the execution plan ready for 1-tap approval. "
+        "Keep `suggested_action` populated only for single mid-game steering actions if relevant; put full multi-step pipelines in `execution_plan`."
     )
     payload_text = json.dumps(
         {
             "user_message": message,
             "autonomy_mode": autonomy_mode,
             "focus_tab_id": tab_id,
+            "primary_provider_default": "FOOTBALL_COM",
+            "available_providers": available_providers or [
+                {
+                    "provider_id": "FOOTBALL_COM",
+                    "display_name": "Football.com",
+                    "base_url": "https://www.football.com/ng/games",
+                }
+            ],
+            "available_strategies": strategies or [],
+            "open_tabs": open_tabs or [],
+            "active_targets": active_targets or [],
+            "wallet_balances_ngn": wallet_balances or {},
             "recent_decisions": recent_decisions,
             "recent_episodic_memories": episodic_memories,
             "live_sessions": live_sessions,

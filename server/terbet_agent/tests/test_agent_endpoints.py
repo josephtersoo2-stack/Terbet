@@ -338,3 +338,133 @@ def test_agent_models_endpoint_lists_tokenrouter_and_free_models(api_client, mak
     assert "tokenrouter:deepseek/deepseek-v4.1-flash-1017-free" in free_specs
     assert "openrouter:openrouter/free" in free_specs
 
+
+@pytest.mark.django_db
+def test_agent_chat_returns_sanitized_autonomous_execution_plan(api_client, make_subscriber):
+    user, _ = make_subscriber("autonomous_exec_user")
+    api_client.force_authenticate(user=user)
+
+    chat_model = TestModel(
+        custom_output_args={
+            "reply": "Launching your ₦500 daily profit mission on Football.com now.",
+            "steering_note": "Target ₦500 today on Football.com",
+            "execution_plan": [
+                {
+                    "command": "CREATE_TARGET",
+                    "target_amount_ngn": 500.0,
+                    "days": 1,
+                    "stop_loss_ngn": 5000.0,  # Exceeds 30% of 10,000 wallet -> clamped to 3,000
+                    "provider_id": "",  # Defaults to FOOTBALL_COM
+                    "game_id": "AUTO_CRASH",
+                    "strategy_id": "nonexistent_strat",  # Mapped to strat_triggered_martingale
+                    "reason": "Create ₦500 daily target",
+                },
+                {
+                    "command": "CONFIGURE_STRATEGY",
+                    "strategy_id": "strat_triggered_martingale",
+                    "base_stake_ngn": 50.0,
+                    "target_odds": 1.5,
+                    "take_profit_ngn": 500.0,
+                    "stop_loss_ngn": 300.0,
+                    "reason": "Tune stake for ₦500 target",
+                },
+                {
+                    "command": "OPEN_PROVIDER",
+                    "provider_id": "FOOTBALL_COM",
+                    "game_id": "AUTO_CRASH",
+                    "strategy_id": "strat_triggered_martingale",
+                    "reason": "Open Football.com lobby",
+                },
+                {
+                    "command": "LAUNCH_GAME_VISION",
+                    "provider_id": "FOOTBALL_COM",
+                    "target_game": "AUTO_CRASH",
+                    "reason": "Scan crash games and enter best game",
+                },
+                {
+                    "command": "START_AUTOPILOT",
+                    "provider_id": "FOOTBALL_COM",
+                    "strategy_id": "strat_triggered_martingale",
+                    "reason": "Start live automated strategy",
+                },
+            ],
+        }
+    )
+
+    with override_agent_model(chat_model):
+        resp = api_client.post(
+            "/terbet-api/v1/agent/chat/",
+            {
+                "message": "I need a profit of 500 today",
+                "autonomy_mode": "FULL_AUTOPILOT",
+                "wallet_balances": {"FOOTBALL_COM": 10000.0},
+                "client_strategies": [
+                    {
+                        "id": "strat_triggered_martingale",
+                        "name": "Triggered Martingale",
+                        "type": "MARTINGALE",
+                        "base_stake_ngn": 100.0,
+                        "target_odds": 1.5,
+                    }
+                ],
+                "available_providers": [
+                    {
+                        "provider_id": "FOOTBALL_COM",
+                        "display_name": "Football.com",
+                        "base_url": "https://www.football.com/ng/games",
+                    }
+                ],
+            },
+            format="json",
+        )
+
+    assert resp.status_code == 200
+    assert resp.data["was_adjusted_by_risk_policy"] is True
+    plan = resp.data["execution_plan"]
+    assert len(plan) == 5
+    assert plan[0]["command"] == "CREATE_TARGET"
+    assert plan[0]["provider_id"] == "FOOTBALL_COM"
+    assert plan[0]["strategy_id"] == "strat_triggered_martingale"
+    assert plan[0]["stop_loss_ngn"] == 3000.0
+    assert plan[3]["command"] == "LAUNCH_GAME_VISION"
+    assert plan[3]["target_game"] == "AUTO_CRASH"
+
+
+@pytest.mark.django_db
+def test_agent_vision_auto_crash_returns_selected_game_name(api_client, make_subscriber):
+    user, _ = make_subscriber("vision_autocrash_user")
+    api_client.force_authenticate(user=user)
+
+    valid_jpeg = SimpleUploadedFile(
+        "lobby.jpg",
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9",
+        content_type="image/jpeg",
+    )
+    vision_model = TestModel(
+        custom_output_args={
+            "action": "TAP",
+            "x_norm": 480,
+            "y_norm": 620,
+            "detected_blocker": "NONE",
+            "selected_game_name": "Aviator",
+            "reason": "Detected Aviator crash game tile on Football.com lobby.",
+        }
+    )
+
+    with override_agent_model(vision_model):
+        resp = api_client.post(
+            "/terbet-api/v1/agent/vision/",
+            {
+                "screenshot": valid_jpeg,
+                "target_game": "AUTO_CRASH",
+                "provider_id": "FOOTBALL_COM",
+                "step_index": "0",
+            },
+            format="multipart",
+        )
+
+    assert resp.status_code == 200
+    assert resp.data["vision_action"]["action"] == "TAP"
+    assert resp.data["vision_action"]["selected_game_name"] == "Aviator"
+
+

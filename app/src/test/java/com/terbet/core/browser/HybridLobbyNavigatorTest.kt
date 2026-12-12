@@ -255,4 +255,93 @@ class HybridLobbyNavigatorTest {
         assertTrue(navigator.bannerState.value?.needsUserIntervention == true)
         assertEquals("CAPTCHA", navigator.bannerState.value?.blocker)
     }
+
+    @Test
+    fun autoCrashDiscovery_bypassesCacheSelectsGameViaVisionAndCachesUnderDiscoveredGameId() = runTest {
+        val store = FakeFingerprintStore()
+        // Pre-populate a bogus cache under AUTO_CRASH to verify auto-discovery bypasses it
+        store.upsert(
+            DomLobbyFingerprintEntity(
+                providerId = "FOOTBALL_COM",
+                gameId = "AUTO_CRASH",
+                lobbyUrlPattern = "https://www.football.com/ng/games",
+                cssSelector = "div.stale-card",
+                textMatch = "Stale",
+                successCount = 5,
+                lastVerifiedAt = 1000L
+            )
+        )
+
+        var visionCalls = 0
+        val bridge = FakeBridgeClient { cmd, events ->
+            if (cmd.command == "VISION_POINT_ACTION" && cmd.visionAction == "TAP") {
+                launch {
+                    events.emit(
+                        GameEvent.VisionFingerprintCaptured(
+                            tabId = cmd.tabId,
+                            cssSelector = "a.game-tile[data-game='aviator']",
+                            textMatch = "Aviator",
+                            xNorm = 420,
+                            yNorm = 390
+                        )
+                    )
+                    events.emit(
+                        GameEvent.IframeDetected(
+                            tabId = cmd.tabId,
+                            iframeUrl = "https://launch.spribegaming.com/aviator"
+                        )
+                    )
+                }
+            }
+        }
+        val visionClient = object : VisionApiClient {
+            override suspend fun requestVisionStep(
+                screenshotJpeg: ByteArray,
+                targetGame: String,
+                providerId: String,
+                stepIndex: Int
+            ): Result<VisionActionDto> {
+                visionCalls++
+                return Result.success(
+                    VisionActionDto(
+                        action = "TAP",
+                        xNorm = 420,
+                        yNorm = 390,
+                        selectedGameName = "Aviator",
+                        reason = "Picked Aviator from Football.com crash lobby"
+                    )
+                )
+            }
+        }
+
+        val navigator = HybridLobbyNavigator(
+            fingerprintStore = store,
+            bridgeClient = bridge,
+            visionApiClient = visionClient,
+            frameCapturer = fakeFrameCapturer(byteArrayOf(7, 8, 9)),
+            localCacheWaitMs = 200L,
+            stepSettleDelayMs = 300L,
+            nowProvider = { 88_000L }
+        )
+
+        val result = navigator.navigateToGame(
+            tabId = "tab-auto-1",
+            providerId = "FOOTBALL_COM",
+            gameId = "AUTO_CRASH",
+            lobbyUrl = "https://www.football.com/ng/games"
+        )
+
+        assertTrue(result is VisionNavResult.Success)
+        val success = result as VisionNavResult.Success
+        assertTrue(success.usedVision)
+        assertEquals(1, visionCalls)
+        assertEquals("Aviator", success.selectedGameName)
+        assertEquals("https://launch.spribegaming.com/aviator", success.iframeUrl)
+
+        val savedUnderDiscovered = store.getFingerprint("FOOTBALL_COM", "AVIATOR")
+        assertNotNull(savedUnderDiscovered)
+        assertEquals("a.game-tile[data-game='aviator']", savedUnderDiscovered?.cssSelector)
+        assertEquals(1, savedUnderDiscovered?.successCount)
+    }
 }
+

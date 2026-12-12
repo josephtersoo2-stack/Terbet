@@ -1,4 +1,4 @@
-from typing import Annotated, Literal, Optional, Union
+from typing import Annotated, Any, Literal, Optional, Union
 
 from pydantic import BaseModel, Field
 
@@ -139,17 +139,84 @@ class VisionAction(BaseModel):
     detected_blocker: Optional[
         Literal["NONE", "PROMO_POPUP", "LOGIN_REQUIRED", "CAPTCHA"]
     ] = "NONE"
+    selected_game_name: Optional[str] = Field(
+        default=None,
+        description="Name of the crash game identified and selected from the lobby (e.g. Aviator, Super Hero, JetX, Crash).",
+    )
     reason: str
 
 
-# --- 4. NATURAL-LANGUAGE AGENT CHAT STEERING ---
+# --- 4. AUTONOMOUS AGENT CHAT & END-TO-END EXECUTION PLAN ---
+AutonomousCommandLiteral = Literal[
+    "CREATE_TARGET",
+    "CONFIGURE_STRATEGY",
+    "OPEN_PROVIDER",
+    "LAUNCH_GAME_VISION",
+    "START_AUTOPILOT",
+    "STOP_AUTOPILOT",
+    "SWITCH_TAB",
+    "ASSIGN_STRATEGY",
+    "ADJUST_PARAMS",
+    "PAUSE_TAB",
+    "RESUME_TAB",
+    "HOLD",
+]
+
+
+class AutonomousStep(BaseModel):
+    """
+    Flat, provider-portable executable command emitted by the TerBet Autonomous Agent.
+    Avoids nested union schemas so Gemini Flash/Lite, OpenRouter, and TokenRouter models
+    consistently return valid executable pipelines.
+    """
+
+    command: AutonomousCommandLiteral
+    reason: str = ""
+
+    # Target creation fields (CREATE_TARGET)
+    target_amount_ngn: Optional[float] = Field(default=None, gt=0)
+    days: Optional[int] = Field(default=None, ge=1, le=31)
+    stop_loss_ngn: Optional[float] = Field(default=None, gt=0)
+    target_title: Optional[str] = None
+
+    # Provider / game / tab targeting fields (OPEN_PROVIDER, LAUNCH_GAME_VISION, START_AUTOPILOT, SWITCH_TAB, etc.)
+    provider_id: Optional[str] = None
+    game_id: Optional[str] = None
+    target_game: Optional[str] = None
+    url: Optional[str] = None
+    tab_id: Optional[str] = None
+    from_tab_id: Optional[str] = None
+    to_tab_id: Optional[str] = None
+    execution_mode: Optional[Literal["PAPER", "REAL"]] = None
+
+    # Strategy selection & parameter tuning fields (CONFIGURE_STRATEGY, ASSIGN_STRATEGY, ADJUST_PARAMS)
+    strategy_id: Optional[str] = None
+    base_stake_ngn: Optional[float] = Field(default=None, ge=10.0, le=50000.0)
+    target_odds: Optional[float] = Field(default=None, ge=1.05, le=10.0)
+    wait_below_odds: Optional[float] = Field(default=None, ge=1.05, le=5.0)
+    consecutive_rounds: Optional[int] = Field(default=None, ge=0, le=10)
+    wait_below_rounds: Optional[int] = Field(default=None, ge=0, le=10)
+    loss_cooldown_rounds: Optional[int] = Field(default=None, ge=0, le=5)
+    cooldown_rounds: Optional[int] = Field(default=None, ge=0, le=20)
+    max_steps: Optional[int] = Field(default=None, ge=1, le=10)
+    loss_multiplier: Optional[float] = Field(default=None, ge=1.0, le=3.5)
+    take_profit_ngn: Optional[float] = Field(default=None, gt=0)
+    assign_to_active_tab: Optional[bool] = True
+
+
 class AgentChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=1500)
     tab_id: Optional[str] = Field(default=None, max_length=64)
     autonomy_mode: Literal["COPILOT", "SUPERVISED", "FULL_AUTOPILOT"] = "COPILOT"
+    client_strategies: list[dict[str, Any]] = Field(default_factory=list)
+    client_tabs: list[dict[str, Any]] = Field(default_factory=list)
+    client_targets: list[dict[str, Any]] = Field(default_factory=list)
+    available_providers: list[dict[str, Any]] = Field(default_factory=list)
+    wallet_balances: dict[str, float] = Field(default_factory=dict)
 
 
 class AgentChatResponse(BaseModel):
     reply: str
     steering_note: Optional[str] = None
     suggested_action: Optional[DiscriminatedMidGameAction] = None
+    execution_plan: list[AutonomousStep] = Field(default_factory=list)

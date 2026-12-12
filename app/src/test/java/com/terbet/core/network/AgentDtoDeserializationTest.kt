@@ -87,4 +87,97 @@ class AgentDtoDeserializationTest {
         assertEquals("0.2500", parsed.dailySpendCapUsd)
         assertEquals("0.245800", parsed.remainingSpendUsd)
     }
+
+    @Test
+    fun agentChatResponse_parsesAutonomousExecutionPlanAndRiskFlags() {
+        val payload = """
+            {
+              "reply": "Executing ₦500 daily target on Football.com with Vision crash discovery.",
+              "execution_plan": [
+                {
+                  "command": "CREATE_TARGET",
+                  "target_title": "₦500 Daily Profit",
+                  "target_amount_ngn": 500.0,
+                  "days": 1,
+                  "stop_loss_ngn": 1000.0,
+                  "reason": "Lock in ₦500 daily profit target"
+                },
+                {
+                  "command": "CONFIGURE_STRATEGY",
+                  "strategy_id": "low_odds_grinder",
+                  "base_stake_ngn": 100.0,
+                  "target_odds": 1.35,
+                  "max_steps": 4,
+                  "loss_multiplier": 1.5,
+                  "take_profit_ngn": 500.0,
+                  "reason": "Tune stake for ₦500 target"
+                },
+                {
+                  "command": "OPEN_PROVIDER",
+                  "provider_id": "FOOTBALL_COM",
+                  "reason": "Open Football.com crash games"
+                },
+                {
+                  "command": "LAUNCH_GAME_VISION",
+                  "provider_id": "FOOTBALL_COM",
+                  "game_id": "AUTO_CRASH",
+                  "target_game": "AUTO_CRASH",
+                  "reason": "Inspect lobby screenshot and pick best crash game"
+                },
+                {
+                  "command": "START_AUTOPILOT",
+                  "provider_id": "FOOTBALL_COM",
+                  "strategy_id": "low_odds_grinder",
+                  "execution_mode": "PAPER",
+                  "reason": "Arm live autopilot engine"
+                }
+              ],
+              "was_adjusted_by_risk_policy": true,
+              "risk_adjustment_reason": "base_stake_ngn clamped to wallet risk ceiling.",
+              "model_used": "gemini-2.5-flash-lite",
+              "usage": {
+                "prompt_tokens": 340,
+                "completion_tokens": 180,
+                "estimated_cost_usd": "0.001200"
+              }
+            }
+        """.trimIndent()
+
+        val parsed = json.decodeFromString<AgentChatResponseDto>(payload)
+        assertEquals(5, parsed.executionPlan.size)
+        assertEquals("CREATE_TARGET", parsed.executionPlan[0].command)
+        assertEquals(500.0, parsed.executionPlan[0].targetAmountNgn ?: 0.0, 0.001)
+        assertEquals(1, parsed.executionPlan[0].days)
+        assertEquals("CONFIGURE_STRATEGY", parsed.executionPlan[1].command)
+        assertEquals("low_odds_grinder", parsed.executionPlan[1].strategyId)
+        assertEquals(1.35, parsed.executionPlan[1].targetOdds ?: 0.0, 0.001)
+        assertEquals("OPEN_PROVIDER", parsed.executionPlan[2].command)
+        assertEquals("FOOTBALL_COM", parsed.executionPlan[2].providerId)
+        assertEquals("LAUNCH_GAME_VISION", parsed.executionPlan[3].command)
+        assertEquals("AUTO_CRASH", parsed.executionPlan[3].gameId)
+        assertEquals("START_AUTOPILOT", parsed.executionPlan[4].command)
+        assertEquals("PAPER", parsed.executionPlan[4].executionMode)
+        assertTrue(parsed.wasAdjustedByRiskPolicy)
+        assertEquals("gemini-2.5-flash-lite", parsed.modelUsed)
+    }
+
+    @Test
+    fun visionActionResponse_parsesSelectedGameName() {
+        val payload = """
+            {
+              "action": "TAP",
+              "x_norm": 480,
+              "y_norm": 360,
+              "selected_game_name": "Aviator",
+              "reason": "Selected Aviator from Football.com crash lobby"
+            }
+        """.trimIndent()
+
+        val parsed = json.decodeFromString<VisionActionDto>(payload)
+        assertEquals("TAP", parsed.action)
+        assertEquals(480, parsed.xNorm)
+        assertEquals(360, parsed.yNorm)
+        assertEquals("Aviator", parsed.selectedGameName)
+    }
 }
+

@@ -280,6 +280,7 @@ data class VisionActionDto(
     @SerialName("scroll_direction") val scrollDirection: String? = null,
     @SerialName("text_to_type") val textToType: String? = null,
     @SerialName("detected_blocker") val detectedBlocker: String? = "NONE",
+    @SerialName("selected_game_name") val selectedGameName: String? = null,
     val reason: String = ""
 )
 
@@ -294,10 +295,94 @@ data class AgentVisionResponseDto(
 )
 
 @Serializable
+data class ClientStrategyContextDto(
+    val id: String,
+    val name: String,
+    val type: String,
+    @SerialName("base_stake_ngn") val baseStakeNgn: Double = 100.0,
+    @SerialName("target_odds") val targetOdds: Double = 1.5,
+    @SerialName("wait_below_odds") val waitBelowOdds: Double = 1.5,
+    @SerialName("consecutive_rounds") val consecutiveRounds: Int = 2,
+    @SerialName("loss_cooldown_rounds") val lossCooldownRounds: Int = 1,
+    @SerialName("max_steps") val maxSteps: Int = 6,
+    @SerialName("loss_multiplier") val lossMultiplier: Double = 2.0,
+    @SerialName("take_profit_ngn") val takeProfitNgn: Double = 3000.0,
+    @SerialName("stop_loss_ngn") val stopLossNgn: Double = 2000.0
+)
+
+@Serializable
+data class ClientTabContextDto(
+    @SerialName("tab_id") val tabId: String,
+    @SerialName("provider_id") val providerId: String,
+    @SerialName("game_id") val gameId: String,
+    val title: String = "",
+    @SerialName("current_url") val currentUrl: String = "",
+    @SerialName("is_active") val isActive: Boolean = false,
+    @SerialName("is_running") val isRunning: Boolean = false,
+    @SerialName("iframe_connected") val iframeConnected: Boolean = false,
+    @SerialName("execution_mode") val executionMode: String = "PAPER",
+    @SerialName("live_balance_ngn") val liveBalanceNgn: Double = 0.0,
+    @SerialName("assigned_strategy_id") val assignedStrategyId: String = ""
+)
+
+@Serializable
+data class ClientTargetContextDto(
+    val id: String,
+    val title: String = "",
+    val timeframe: String = "DAILY",
+    @SerialName("target_amount_ngn") val targetAmountNgn: Double = 0.0,
+    @SerialName("current_amount_ngn") val currentAmountNgn: Double = 0.0,
+    @SerialName("global_stop_loss_ngn") val globalStopLossNgn: Double = 0.0,
+    @SerialName("strategy_id") val strategyId: String? = null
+)
+
+@Serializable
+data class ClientProviderContextDto(
+    @SerialName("provider_id") val providerId: String,
+    @SerialName("display_name") val displayName: String,
+    @SerialName("base_url") val baseUrl: String
+)
+
+@Serializable
+data class AutonomousStepDto(
+    val command: String = "HOLD",
+    val reason: String = "",
+    @SerialName("target_amount_ngn") val targetAmountNgn: Double? = null,
+    val days: Int? = null,
+    @SerialName("stop_loss_ngn") val stopLossNgn: Double? = null,
+    @SerialName("target_title") val targetTitle: String? = null,
+    @SerialName("provider_id") val providerId: String? = null,
+    @SerialName("game_id") val gameId: String? = null,
+    @SerialName("target_game") val targetGame: String? = null,
+    val url: String? = null,
+    @SerialName("tab_id") val tabId: String? = null,
+    @SerialName("from_tab_id") val fromTabId: String? = null,
+    @SerialName("to_tab_id") val toTabId: String? = null,
+    @SerialName("execution_mode") val executionMode: String? = null,
+    @SerialName("strategy_id") val strategyId: String? = null,
+    @SerialName("base_stake_ngn") val baseStakeNgn: Double? = null,
+    @SerialName("target_odds") val targetOdds: Double? = null,
+    @SerialName("wait_below_odds") val waitBelowOdds: Double? = null,
+    @SerialName("consecutive_rounds") val consecutiveRounds: Int? = null,
+    @SerialName("wait_below_rounds") val waitBelowRounds: Int? = null,
+    @SerialName("loss_cooldown_rounds") val lossCooldownRounds: Int? = null,
+    @SerialName("cooldown_rounds") val cooldownRounds: Int? = null,
+    @SerialName("max_steps") val maxSteps: Int? = null,
+    @SerialName("loss_multiplier") val lossMultiplier: Double? = null,
+    @SerialName("take_profit_ngn") val takeProfitNgn: Double? = null,
+    @SerialName("assign_to_active_tab") val assignToActiveTab: Boolean? = true
+)
+
+@Serializable
 data class AgentChatRequestDto(
     val message: String,
     @SerialName("tab_id") val tabId: String? = null,
-    @SerialName("autonomy_mode") val autonomyMode: String = "SUPERVISED"
+    @SerialName("autonomy_mode") val autonomyMode: String = "SUPERVISED",
+    @SerialName("client_strategies") val clientStrategies: List<ClientStrategyContextDto> = emptyList(),
+    @SerialName("client_tabs") val clientTabs: List<ClientTabContextDto> = emptyList(),
+    @SerialName("client_targets") val clientTargets: List<ClientTargetContextDto> = emptyList(),
+    @SerialName("available_providers") val availableProviders: List<ClientProviderContextDto> = emptyList(),
+    @SerialName("wallet_balances") val walletBalances: Map<String, Double> = emptyMap()
 )
 
 @Serializable
@@ -305,6 +390,9 @@ data class AgentChatResponseDto(
     val reply: String,
     @SerialName("steering_note") val steeringNote: String? = null,
     @SerialName("suggested_action") val suggestedAction: MidGameActionDto? = null,
+    @SerialName("execution_plan") val executionPlan: List<AutonomousStepDto> = emptyList(),
+    @SerialName("was_adjusted_by_risk_policy") val wasAdjustedByRiskPolicy: Boolean = false,
+    @SerialName("risk_adjustment_reason") val riskAdjustmentReason: String = "",
     @SerialName("decision_log_id") val decisionLogId: String = "",
     @SerialName("model_used") val modelUsed: String = "",
     @SerialName("latency_ms") val latencyMs: Int = 0,

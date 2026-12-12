@@ -62,7 +62,7 @@ class TargetPortfolioManager(
         nowMs: Long = System.currentTimeMillis()
     ): TargetEntity {
         val bounds = TargetTimeframeHelper.boundsFor(timeframe, nowMs)
-        val cleanGoal = targetAmount.max(MoneyMath.ngn(500)).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+        val cleanGoal = targetAmount.max(MoneyMath.ngn(100)).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
         val cleanStopLoss = globalStopLoss.max(MoneyMath.ngn(100)).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
         val cleanTitle = title.trim().ifBlank { "${timeframe.label} Profit Target" }
         val targetId = "target_${timeframe.name.lowercase()}_${UUID.randomUUID().toString().take(8)}"

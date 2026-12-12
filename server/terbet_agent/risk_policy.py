@@ -235,6 +235,132 @@ class HardRiskValidator:
         )
         return updated, True, " ".join(reasons)[:255]
 
+    @classmethod
+    def sanitize_execution_plan(
+        cls,
+        steps: list[Any],
+        *,
+        available_strategy_ids: list[str],
+        wallet_balances: dict[str, float],
+        default_provider_id: str = "FOOTBALL_COM",
+        config: Optional[Any] = None,
+    ) -> tuple[list[Any], bool, str]:
+        """
+        Deterministically clamp and validate every AutonomousStep in an agent execution_plan
+        before returning it to Android. Enforces bankroll risk caps, strategy whitelists,
+        safe parameter bounds, and a 8-step ceiling.
+        """
+        if not steps:
+            return [], False, ""
+
+        max_risk_pct = int(
+            getattr(config, "max_wallet_risk_percent", DEFAULT_MAX_WALLET_RISK_PERCENT)
+            if config is not None
+            else DEFAULT_MAX_WALLET_RISK_PERCENT
+        )
+        max_risk_pct = max(1, min(100, max_risk_pct))
+        total_wallet_ngn = sum(
+            max(0.0, float(v)) for v in (wallet_balances or {}).values()
+        )
+        fallback_strategy = available_strategy_ids[0] if available_strategy_ids else None
+
+        sanitized: list[Any] = []
+        reasons: list[str] = []
+        adjusted = False
+
+        capped_steps = steps[:8]
+        if len(steps) > 8:
+            adjusted = True
+            reasons.append("Capped execution_plan to 8 steps.")
+
+        for step in capped_steps:
+            updates: dict[str, Any] = {}
+            cmd = getattr(step, "command", "HOLD")
+
+            # Normalize provider_id for provider/game/target steps
+            if cmd in ("CREATE_TARGET", "OPEN_PROVIDER", "LAUNCH_GAME_VISION", "START_AUTOPILOT"):
+                pid = (getattr(step, "provider_id", None) or "").strip().upper()
+                if not pid:
+                    updates["provider_id"] = default_provider_id
+
+            # Strategy whitelist mapping
+            strat_id = getattr(step, "strategy_id", None)
+            if strat_id and available_strategy_ids and strat_id not in available_strategy_ids:
+                # Try case-insensitive match first before falling back
+                matched = next(
+                    (s for s in available_strategy_ids if s.lower() == strat_id.lower()),
+                    fallback_strategy,
+                )
+                if matched:
+                    updates["strategy_id"] = matched
+                    adjusted = True
+                    reasons.append(f"Mapped strategy '{strat_id}' to '{matched}'.")
+            elif cmd == "CONFIGURE_STRATEGY" and not strat_id and fallback_strategy:
+                updates["strategy_id"] = fallback_strategy
+
+            # Clamp target stop-loss against wallet risk ceiling
+            if cmd == "CREATE_TARGET":
+                target_amt = getattr(step, "target_amount_ngn", None)
+                stop_loss = getattr(step, "stop_loss_ngn", None)
+                if target_amt is not None and stop_loss is None:
+                    stop_loss = round(max(100.0, float(target_amt) * 0.6), 2)
+                    updates["stop_loss_ngn"] = stop_loss
+                if stop_loss is not None and total_wallet_ngn > 0:
+                    max_sl = round(total_wallet_ngn * (max_risk_pct / 100.0), 2)
+                    if max_sl > 0 and stop_loss > max_sl:
+                        updates["stop_loss_ngn"] = max_sl
+                        adjusted = True
+                        reasons.append(
+                            f"Clamped target stop-loss to {max_risk_pct}% of wallet (₦{max_sl:,.2f})."
+                        )
+                if not getattr(step, "days", None):
+                    updates["days"] = 1
+                if not (getattr(step, "game_id", None) or "").strip():
+                    updates["game_id"] = "AUTO_CRASH"
+
+            # Clamp strategy parameter overrides safely
+            if cmd in ("CONFIGURE_STRATEGY", "ADJUST_PARAMS"):
+                raw_stake = getattr(step, "base_stake_ngn", None)
+                if raw_stake is not None:
+                    clamped_stake = round(max(10.0, min(50000.0, float(raw_stake))), 2)
+                    if total_wallet_ngn > 0:
+                        max_base = round(max(10.0, total_wallet_ngn * 0.10), 2)
+                        clamped_stake = min(clamped_stake, max_base)
+                    if clamped_stake != raw_stake:
+                        updates["base_stake_ngn"] = clamped_stake
+                        adjusted = True
+                        reasons.append(f"Clamped base_stake to ₦{clamped_stake:,.2f}.")
+
+                raw_odds = getattr(step, "target_odds", None)
+                if raw_odds is not None:
+                    clamped_odds = round(max(1.05, min(10.0, float(raw_odds))), 2)
+                    if clamped_odds != raw_odds:
+                        updates["target_odds"] = clamped_odds
+                        adjusted = True
+
+                raw_steps = getattr(step, "max_steps", None)
+                if raw_steps is not None:
+                    clamped_steps = max(1, min(10, int(raw_steps)))
+                    if clamped_steps != raw_steps:
+                        updates["max_steps"] = clamped_steps
+                        adjusted = True
+
+                raw_mult = getattr(step, "loss_multiplier", None)
+                if raw_mult is not None:
+                    clamped_mult = round(max(1.0, min(3.5, float(raw_mult))), 2)
+                    if clamped_mult != raw_mult:
+                        updates["loss_multiplier"] = clamped_mult
+                        adjusted = True
+
+            if cmd == "LAUNCH_GAME_VISION":
+                tg = (getattr(step, "target_game", None) or getattr(step, "game_id", None) or "").strip()
+                if not tg:
+                    updates["target_game"] = "AUTO_CRASH"
+
+            sanitized.append(step.model_copy(update=updates) if updates else step)
+
+        return sanitized, adjusted, " ".join(reasons)[:255]
+
 
 def validate_mid_game_action(
     snapshot: WorldStateSnapshot,
