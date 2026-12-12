@@ -1,0 +1,354 @@
+from datetime import timedelta
+
+from django.contrib import admin, messages
+from django.core.cache import cache
+from django.utils import timezone
+from unfold.admin import ModelAdmin
+
+from api.models import (
+    OTA_SELECTOR_CACHE_KEY,
+    AppRelease,
+    CloudBetLedger,
+    CloudSportsbook,
+    CloudStrategy,
+    CloudTarget,
+    CloudTargetSplit,
+    OtaSelector,
+    SubscriptionPlan,
+    SystemException,
+    UserDevice,
+    UserPrivateFile,
+    UserProfile,
+    UserSubscription,
+)
+from api.services.entitlement import (
+    ENTITLED_STATUSES,
+    SeatCapExceededError,
+    activate_or_extend_subscription,
+    enforce_seat_cap,
+)
+
+
+@admin.register(UserProfile)
+class UserProfileAdmin(ModelAdmin):
+    list_display = (
+        "user",
+        "phone_number",
+        "ai_calls_used_today",
+        "ai_calls_reset_date",
+        "updated_at",
+    )
+    search_fields = ("user__username", "user__email", "phone_number")
+    readonly_fields = ("created_at", "updated_at")
+
+
+@admin.register(SubscriptionPlan)
+class SubscriptionPlanAdmin(ModelAdmin):
+    list_display = (
+        "name",
+        "monthly_price_ngn",
+        "max_devices",
+        "ai_daily_call_limit",
+        "daily_usd_cap_per_user",
+        "is_active",
+    )
+    list_filter = ("is_active",)
+    search_fields = ("name",)
+
+
+@admin.register(UserSubscription)
+class UserSubscriptionAdmin(ModelAdmin):
+    list_display = (
+        "user",
+        "plan",
+        "status",
+        "current_period_start",
+        "current_period_end",
+        "is_entitled_badge",
+        "updated_at",
+    )
+    list_filter = ("status", "plan")
+    search_fields = (
+        "user__username",
+        "user__email",
+        "paystack_customer_code",
+        "paystack_subscription_code",
+    )
+    readonly_fields = ("updated_at",)
+    actions = ["extend_30_days_activate", "suspend_accounts", "mark_grace_period"]
+
+    @admin.display(boolean=True, description="Entitled")
+    def is_entitled_badge(self, obj: UserSubscription) -> bool:
+        return obj.is_entitled
+
+    def save_model(self, request, obj: UserSubscription, form, change):
+        if obj.status in ENTITLED_STATUSES:
+            try:
+                enforce_seat_cap(excluding_subscription_id=obj.pk if change else None)
+            except SeatCapExceededError as exc:
+                messages.error(request, str(exc))
+                return
+        super().save_model(request, obj, form, change)
+
+    @admin.action(description="Extend +30 Days (Activate)")
+    def extend_30_days_activate(self, request, queryset):
+        activated = 0
+        blocked = 0
+        for sub in queryset.select_related("user", "plan"):
+            try:
+                activate_or_extend_subscription(sub, days=30)
+                activated += 1
+            except SeatCapExceededError:
+                blocked += 1
+        if activated:
+            self.message_user(
+                request,
+                f"Activated / extended {activated} subscription(s) by 30 days.",
+                level=messages.SUCCESS,
+            )
+        if blocked:
+            self.message_user(
+                request,
+                f"Skipped {blocked} subscription(s): 100-seat active subscriber cap reached.",
+                level=messages.ERROR,
+            )
+
+    @admin.action(description="Suspend Account")
+    def suspend_accounts(self, request, queryset):
+        updated = queryset.update(status="SUSPENDED", updated_at=timezone.now())
+        self.message_user(
+            request,
+            f"Suspended {updated} subscription(s).",
+            level=messages.WARNING,
+        )
+
+    @admin.action(description="Mark Grace Period")
+    def mark_grace_period(self, request, queryset):
+        updated = 0
+        blocked = 0
+        now = timezone.now()
+        grace_end = now + timedelta(days=3)
+        for sub in queryset:
+            if sub.status not in ENTITLED_STATUSES:
+                try:
+                    enforce_seat_cap(excluding_subscription_id=sub.pk)
+                except SeatCapExceededError:
+                    blocked += 1
+                    continue
+            sub.status = "GRACE_PERIOD"
+            if not sub.current_period_end or sub.current_period_end < now:
+                sub.current_period_end = grace_end
+            sub.save(update_fields=["status", "current_period_end", "updated_at"])
+            updated += 1
+        if updated:
+            self.message_user(
+                request,
+                f"Moved {updated} subscription(s) to GRACE_PERIOD.",
+                level=messages.INFO,
+            )
+        if blocked:
+            self.message_user(
+                request,
+                f"Skipped {blocked} subscription(s): active subscriber seat cap reached.",
+                level=messages.ERROR,
+            )
+
+
+@admin.register(UserDevice)
+class UserDeviceAdmin(ModelAdmin):
+    list_display = (
+        "user",
+        "device_uuid",
+        "device_model",
+        "android_version",
+        "app_version_code",
+        "is_active",
+        "last_active_at",
+    )
+    list_filter = ("is_active",)
+    search_fields = ("user__username", "device_uuid", "device_model")
+    readonly_fields = ("created_at", "last_active_at")
+    actions = ["reset_unbind_devices"]
+
+    @admin.action(description="Reset / Unbind Device")
+    def reset_unbind_devices(self, request, queryset):
+        updated = queryset.update(is_active=False)
+        self.message_user(
+            request,
+            f"Unbound {updated} device(s). Subscriber(s) can now log in from a new phone.",
+            level=messages.SUCCESS,
+        )
+
+
+@admin.register(OtaSelector)
+class OtaSelectorAdmin(ModelAdmin):
+    list_display = (
+        "config_version",
+        "min_app_version_code",
+        "is_active",
+        "short_sha256",
+        "updated_at",
+    )
+    list_filter = ("is_active",)
+    search_fields = ("config_version", "notes", "sha256")
+    readonly_fields = ("sha256", "updated_at")
+    actions = ["activate_selected_selector"]
+
+    @admin.display(description="SHA-256")
+    def short_sha256(self, obj: OtaSelector) -> str:
+        return f"{obj.sha256[:12]}…" if obj.sha256 else "—"
+
+    @admin.action(description="Activate Selected Selector")
+    def activate_selected_selector(self, request, queryset):
+        if queryset.count() != 1:
+            self.message_user(
+                request,
+                "Please select exactly ONE OTA selector bundle to activate.",
+                level=messages.ERROR,
+            )
+            return
+        selector = queryset.first()
+        OtaSelector.objects.exclude(pk=selector.pk).filter(is_active=True).update(
+            is_active=False
+        )
+        selector.is_active = True
+        selector.save()
+        cache.delete(OTA_SELECTOR_CACHE_KEY)
+        self.message_user(
+            request,
+            f"Activated OTA selector {selector.config_version} and cleared Redis cache.",
+            level=messages.SUCCESS,
+        )
+
+
+@admin.register(AppRelease)
+class AppReleaseAdmin(ModelAdmin):
+    list_display = (
+        "version_code",
+        "version_name",
+        "is_mandatory",
+        "is_active",
+        "created_at",
+    )
+    list_filter = ("is_active", "is_mandatory")
+    search_fields = ("version_name", "apk_sha256", "changelog")
+    readonly_fields = ("created_at",)
+
+
+@admin.register(SystemException)
+class SystemExceptionAdmin(ModelAdmin):
+    list_display = (
+        "error_type",
+        "provider_id",
+        "game_id",
+        "user",
+        "device_uuid",
+        "app_version",
+        "created_at",
+    )
+    list_filter = ("error_type", "provider_id", "game_id")
+    search_fields = ("device_uuid", "provider_id", "game_id", "message", "user__username")
+    readonly_fields = ("id", "created_at")
+
+
+@admin.register(CloudBetLedger)
+class CloudBetLedgerAdmin(ModelAdmin):
+    list_display = (
+        "id",
+        "user",
+        "execution_mode",
+        "provider_id",
+        "game_id",
+        "strategy_name",
+        "stake",
+        "target_odds",
+        "crash_multiplier",
+        "result",
+        "pnl",
+        "balance_after",
+        "timestamp",
+    )
+    list_filter = ("execution_mode", "result", "provider_id", "game_id")
+    search_fields = (
+        "user__username",
+        "provider_id",
+        "game_id",
+        "execution_mode",
+        "strategy_name",
+        "id",
+    )
+    readonly_fields = [field.name for field in CloudBetLedger._meta.fields]
+
+    def has_add_permission(self, request) -> bool:
+        return False
+
+    def has_change_permission(self, request, obj=None) -> bool:
+        return False
+
+
+@admin.register(CloudSportsbook)
+class CloudSportsbookAdmin(ModelAdmin):
+    list_display = ("id", "user", "provider_id", "name", "is_custom", "updated_at")
+    list_filter = ("is_custom", "provider_id")
+    search_fields = ("user__username", "provider_id", "name", "base_url")
+
+
+@admin.register(CloudStrategy)
+class CloudStrategyAdmin(ModelAdmin):
+    list_display = ("id", "user", "name", "strategy_type", "is_deleted", "updated_at")
+    list_filter = ("strategy_type", "is_deleted")
+    search_fields = ("user__username", "name", "strategy_type")
+
+
+@admin.register(CloudTarget)
+class CloudTargetAdmin(ModelAdmin):
+    list_display = (
+        "id",
+        "user",
+        "timeframe",
+        "target_amount",
+        "current_amount",
+        "global_stop_loss",
+        "status",
+        "updated_at",
+    )
+    list_filter = ("timeframe", "status")
+    search_fields = ("user__username", "id")
+
+
+@admin.register(CloudTargetSplit)
+class CloudTargetSplitAdmin(ModelAdmin):
+    list_display = (
+        "id",
+        "user",
+        "target",
+        "provider_id",
+        "game_id",
+        "allocated_amount",
+        "current_amount",
+        "status",
+    )
+    list_filter = ("status", "provider_id", "game_id")
+    search_fields = ("user__username", "provider_id", "game_id", "strategy_id")
+
+
+@admin.register(UserPrivateFile)
+class UserPrivateFileAdmin(ModelAdmin):
+    list_display = (
+        "original_filename",
+        "user",
+        "category",
+        "mime_type",
+        "size_bytes",
+        "created_at",
+    )
+    list_filter = ("category", "mime_type")
+    search_fields = ("user__username", "original_filename", "sha256")
+    readonly_fields = (
+        "id",
+        "relative_path",
+        "mime_type",
+        "size_bytes",
+        "sha256",
+        "created_at",
+    )

@@ -1,0 +1,72 @@
+name: Deploy TerBet Django Backend to cPanel
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "server/**"
+      - ".github/workflows/deploy-cpanel.yml"
+  workflow_dispatch:
+
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12 (Run Automated Tests Before Deploy)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "server/requirements.txt"
+
+      - name: Install Dependencies & Run Django Checks + Pytest
+        working-directory: ./server
+        run: |
+          pip install -r requirements.txt --quiet
+          python manage.py check
+          python manage.py makemigrations --check --dry-run
+          pytest -v
+
+      - name: Setup SSH Key for cPanel
+        run: |
+          if [ -z "${{ secrets.CPANEL_HOST }}" ] || [ -z "${{ secrets.CPANEL_SSH_KEY }}" ]; then
+            echo "cPanel SSH secrets are not configured yet. Skipping deployment step."
+            echo "SKIP_DEPLOY=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.CPANEL_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${{ secrets.CPANEL_SSH_PORT }}" "${{ secrets.CPANEL_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Sync server/ to cPanel ~/terbet-api/ (Preserve .env & staticfiles)
+        if: env.SKIP_DEPLOY != 'true'
+        run: |
+          rsync -avz --delete \
+            -e "ssh -i ~/.ssh/deploy_key -p ${{ secrets.CPANEL_SSH_PORT }}" \
+            --exclude='.env' \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
+            --exclude='db.sqlite3' \
+            --exclude='staticfiles/' \
+            --exclude='private_media/' \
+            --exclude='tmp/' \
+            ./server/ "${{ secrets.CPANEL_USER }}@${{ secrets.CPANEL_HOST }}:${{ secrets.CPANEL_APP_DIR }}/"
+
+      - name: Install Packages, Migrate DB, Collect Static & Restart Passenger
+        if: env.SKIP_DEPLOY != 'true'
+        run: |
+          ssh -i ~/.ssh/deploy_key -p "${{ secrets.CPANEL_SSH_PORT }}" "${{ secrets.CPANEL_USER }}@${{ secrets.CPANEL_HOST }}" "
+            set -e
+            cd '${{ secrets.CPANEL_APP_DIR }}' &&
+            source '${{ secrets.CPANEL_VENV_ACTIVATE }}' &&
+            pip install -r requirements.txt --quiet &&
+            python manage.py migrate --noinput &&
+            python manage.py collectstatic --noinput &&
+            mkdir -p tmp &&
+            touch tmp/restart.txt
+          "

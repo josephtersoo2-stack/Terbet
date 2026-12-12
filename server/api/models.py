@@ -1,0 +1,322 @@
+from decimal import Decimal
+import hashlib
+import json
+import uuid
+
+from django.conf import settings
+from django.core.cache import cache
+from django.db import models
+from django.utils import timezone
+
+OTA_SELECTOR_CACHE_KEY = "ota_selector_latest"
+
+
+class UserProfile(models.Model):
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="profile",
+    )
+    phone_number = models.CharField(max_length=32, blank=True, default="")
+    ai_calls_used_today = models.PositiveIntegerField(default=0)
+    ai_calls_reset_date = models.DateField(default=timezone.localdate)
+    notes = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def remaining_daily_ai_quota(self, daily_limit: int) -> int:
+        today = timezone.localdate()
+        used = self.ai_calls_used_today if self.ai_calls_reset_date == today else 0
+        return max(0, daily_limit - used)
+
+    def __str__(self) -> str:
+        return f"Profile({self.user.username})"
+
+
+class SubscriptionPlan(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=64, unique=True)
+    monthly_price_ngn = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    max_devices = models.PositiveSmallIntegerField(default=1)
+    ai_daily_call_limit = models.PositiveIntegerField(default=100)
+    daily_usd_cap_per_user = models.DecimalField(
+        max_digits=6,
+        decimal_places=4,
+        default=Decimal("0.5000"),
+    )
+    is_active = models.BooleanField(default=True)
+
+    def __str__(self) -> str:
+        return f"{self.name} (₦{self.monthly_price_ngn}/mo)"
+
+
+class UserSubscription(models.Model):
+    STATUS_CHOICES = [
+        ("ACTIVE", "Active"),
+        ("GRACE_PERIOD", "Grace Period"),
+        ("EXPIRED", "Expired"),
+        ("SUSPENDED", "Suspended"),
+    ]
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="subscription",
+    )
+    plan = models.ForeignKey(SubscriptionPlan, on_delete=models.PROTECT)
+    status = models.CharField(
+        max_length=16,
+        choices=STATUS_CHOICES,
+        default="ACTIVE",
+        db_index=True,
+    )
+    current_period_start = models.DateTimeField(default=timezone.now)
+    current_period_end = models.DateTimeField(db_index=True)
+    paystack_customer_code = models.CharField(max_length=64, blank=True, default="")
+    paystack_subscription_code = models.CharField(max_length=64, blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    @property
+    def is_entitled(self) -> bool:
+        return (
+            self.status in ("ACTIVE", "GRACE_PERIOD")
+            and self.current_period_end >= timezone.now()
+        )
+
+    def __str__(self) -> str:
+        return f"{self.user.username} — {self.status}"
+
+
+class UserDevice(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="devices",
+    )
+    device_uuid = models.CharField(max_length=64, db_index=True)
+    device_model = models.CharField(max_length=128, blank=True, default="")
+    android_version = models.CharField(max_length=32, blank=True, default="")
+    app_version_code = models.PositiveIntegerField(default=1)
+    is_active = models.BooleanField(default=True)
+    last_active_at = models.DateTimeField(auto_now=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("user", "device_uuid")
+
+    def __str__(self) -> str:
+        state = "active" if self.is_active else "inactive"
+        return f"{self.user.username} • {self.device_uuid} ({state})"
+
+
+class CloudSportsbook(models.Model):
+    id = models.CharField(max_length=64, primary_key=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="sportsbooks",
+    )
+    provider_id = models.CharField(max_length=64)
+    name = models.CharField(max_length=128)
+    base_url = models.URLField(max_length=512)
+    is_custom = models.BooleanField(default=False)
+    updated_at = models.BigIntegerField()
+
+    def __str__(self) -> str:
+        return f"{self.user.username}: {self.name} ({self.provider_id})"
+
+
+class CloudStrategy(models.Model):
+    id = models.CharField(max_length=64, primary_key=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="strategies",
+    )
+    name = models.CharField(max_length=128)
+    strategy_type = models.CharField(max_length=32)
+    config_json = models.JSONField()
+    is_deleted = models.BooleanField(default=False)
+    updated_at = models.BigIntegerField(db_index=True)
+
+    def __str__(self) -> str:
+        return f"{self.user.username}: {self.name} ({self.strategy_type})"
+
+
+class CloudTarget(models.Model):
+    id = models.CharField(max_length=64, primary_key=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="targets",
+    )
+    timeframe = models.CharField(max_length=16, db_index=True)
+    target_amount = models.DecimalField(max_digits=14, decimal_places=2)
+    current_amount = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    global_stop_loss = models.DecimalField(max_digits=14, decimal_places=2)
+    start_time = models.BigIntegerField()
+    end_time = models.BigIntegerField()
+    status = models.CharField(max_length=16, default="ACTIVE")
+    updated_at = models.BigIntegerField(db_index=True)
+
+    def __str__(self) -> str:
+        return f"{self.user.username}: {self.timeframe} ({self.status})"
+
+
+class CloudTargetSplit(models.Model):
+    id = models.CharField(max_length=64, primary_key=True)
+    target = models.ForeignKey(
+        CloudTarget,
+        on_delete=models.CASCADE,
+        related_name="splits",
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="target_splits",
+    )
+    provider_id = models.CharField(max_length=64)
+    game_id = models.CharField(max_length=64)
+    allocated_amount = models.DecimalField(max_digits=14, decimal_places=2)
+    current_amount = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    strategy_id = models.CharField(max_length=64)
+    status = models.CharField(max_length=16, default="WAITING")
+    auto_lock_on_hit = models.BooleanField(default=True)
+    updated_at = models.BigIntegerField()
+
+    def __str__(self) -> str:
+        return f"{self.provider_id}/{self.game_id} ({self.status})"
+
+
+class CloudBetLedger(models.Model):
+    id = models.CharField(max_length=64, primary_key=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="bet_ledger",
+    )
+    tab_id = models.CharField(max_length=64)
+    provider_id = models.CharField(max_length=64, db_index=True)
+    game_id = models.CharField(max_length=64, db_index=True)
+    strategy_id = models.CharField(max_length=64)
+    strategy_name = models.CharField(max_length=128)
+    target_split_id = models.CharField(max_length=64, null=True, blank=True)
+    execution_mode = models.CharField(max_length=8, db_index=True)
+    timestamp = models.BigIntegerField(db_index=True)
+    stake = models.DecimalField(max_digits=14, decimal_places=2)
+    target_odds = models.DecimalField(max_digits=10, decimal_places=2)
+    crash_multiplier = models.DecimalField(max_digits=10, decimal_places=2)
+    result = models.CharField(max_length=8)
+    pnl = models.DecimalField(max_digits=14, decimal_places=2)
+    balance_after = models.DecimalField(max_digits=14, decimal_places=2)
+    martingale_step = models.PositiveSmallIntegerField(default=1)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["user", "execution_mode", "timestamp"],
+                name="idx_ledger_user_mode_ts",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.user.username} {self.execution_mode} {self.result} ({self.pnl})"
+
+
+class UserPrivateFile(models.Model):
+    CATEGORY_CHOICES = [
+        ("CSV_EXPORT", "CSV Ledger Export"),
+        ("STRATEGY_BACKUP", "Encrypted Strategy Backup"),
+        ("DOM_DUMP", "DOM / Crash Diagnostic Dump"),
+    ]
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="private_files",
+    )
+    category = models.CharField(max_length=32, choices=CATEGORY_CHOICES, db_index=True)
+    original_filename = models.CharField(max_length=255)
+    relative_path = models.CharField(max_length=512, unique=True)
+    mime_type = models.CharField(max_length=128)
+    size_bytes = models.PositiveBigIntegerField()
+    sha256 = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self) -> str:
+        return f"{self.user.username}: {self.original_filename} ({self.category})"
+
+
+class OtaSelector(models.Model):
+    config_version = models.CharField(max_length=32, unique=True)
+    min_app_version_code = models.PositiveIntegerField(default=1)
+    payload_json = models.JSONField()
+    sha256 = models.CharField(max_length=64, editable=False)
+    is_active = models.BooleanField(default=False, db_index=True)
+    notes = models.TextField(blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def save(self, *args, **kwargs):
+        canonical = json.dumps(
+            self.payload_json,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self.sha256 = hashlib.sha256(canonical).hexdigest()
+        if self.is_active:
+            OtaSelector.objects.exclude(pk=self.pk).filter(is_active=True).update(
+                is_active=False
+            )
+        super().save(*args, **kwargs)
+        cache.delete(OTA_SELECTOR_CACHE_KEY)
+
+    def __str__(self) -> str:
+        badge = "ACTIVE" if self.is_active else "INACTIVE"
+        return f"OTA {self.config_version} [{badge}]"
+
+
+class AppRelease(models.Model):
+    version_code = models.PositiveIntegerField(unique=True)
+    version_name = models.CharField(max_length=32)
+    apk_download_url = models.URLField(max_length=512)
+    apk_sha256 = models.CharField(max_length=64)
+    is_mandatory = models.BooleanField(default=False)
+    changelog = models.TextField(blank=True, default="")
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self) -> str:
+        return f"v{self.version_name} ({self.version_code})"
+
+
+class SystemException(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+    )
+    device_uuid = models.CharField(max_length=64, db_index=True)
+    error_type = models.CharField(max_length=32, db_index=True)
+    provider_id = models.CharField(max_length=64, blank=True, default="")
+    game_id = models.CharField(max_length=64, blank=True, default="")
+    app_version = models.CharField(max_length=32, blank=True, default="")
+    message = models.TextField()
+    diagnostic_json = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    def __str__(self) -> str:
+        return f"[{self.error_type}] {self.provider_id}/{self.game_id} ({self.device_uuid})"
