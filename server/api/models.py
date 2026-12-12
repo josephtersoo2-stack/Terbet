@@ -143,6 +143,9 @@ class CloudStrategy(models.Model):
     is_deleted = models.BooleanField(default=False)
     updated_at = models.BigIntegerField(db_index=True)
 
+    class Meta:
+        verbose_name_plural = "Cloud strategies"
+
     def __str__(self) -> str:
         return f"{self.user.username}: {self.name} ({self.strategy_type})"
 
@@ -320,3 +323,85 @@ class SystemException(models.Model):
 
     def __str__(self) -> str:
         return f"[{self.error_type}] {self.provider_id}/{self.game_id} ({self.device_uuid})"
+
+
+class BotLiveSession(models.Model):
+    """Stores the latest real-time snapshot per user device for instant dashboard hydration."""
+
+    STATUS_CHOICES = [
+        ("ONLINE_IDLE", "Online (Idle)"),
+        ("RUNNING", "Running"),
+        ("PAUSED", "Paused"),
+        ("DESYNC_HOLD", "Desync Hold"),
+        ("ERROR", "Error"),
+        ("OFFLINE", "Offline"),
+    ]
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="live_sessions",
+    )
+    device = models.OneToOneField(
+        UserDevice,
+        on_delete=models.CASCADE,
+        related_name="live_session",
+    )
+    status = models.CharField(
+        max_length=16,
+        choices=STATUS_CHOICES,
+        default="OFFLINE",
+        db_index=True,
+    )
+    provider_id = models.CharField(max_length=64, blank=True, default="")
+    game_id = models.CharField(max_length=64, blank=True, default="")
+    strategy_name = models.CharField(max_length=128, blank=True, default="")
+    execution_mode = models.CharField(max_length=8, default="PAPER")
+    current_step = models.PositiveSmallIntegerField(default=1)
+    max_steps = models.PositiveSmallIntegerField(default=6)
+    live_balance = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    session_profit = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    open_tabs_count = models.PositiveSmallIntegerField(default=0)
+    last_event_text = models.CharField(max_length=255, blank=True, default="")
+    last_heartbeat_at = models.DateTimeField(auto_now=True, db_index=True)
+
+    def __str__(self) -> str:
+        return f"{self.user.username} • {self.device.device_uuid} [{self.status}]"
+
+
+class RemoteCommandLog(models.Model):
+    """Audit trail of every 2-way remote command sent from Admin Dashboard to a subscriber device."""
+
+    COMMAND_CHOICES = [
+        ("REMOTE_PAUSE", "Remote Pause"),
+        ("REMOTE_EMERGENCY_STOP", "Remote Emergency Stop"),
+        ("PUSH_OTA_SELECTOR", "Push OTA Selector"),
+        ("FORCE_LOGOUT", "Force Logout"),
+    ]
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    issued_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="issued_commands",
+    )
+    target_device = models.ForeignKey(
+        UserDevice,
+        on_delete=models.CASCADE,
+        related_name="remote_commands",
+    )
+    command = models.CharField(max_length=32, choices=COMMAND_CHOICES)
+    payload_json = models.JSONField(default=dict, blank=True)
+    acknowledged = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self) -> str:
+        return f"{self.command} -> {self.target_device.device_uuid}"

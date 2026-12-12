@@ -1,5 +1,13 @@
 from django.urls import path
 
+from api.views.admin_api import (
+    AdminAnalyticsCsvExportView,
+    AdminAnalyticsOverviewView,
+    AdminDeviceCommandView,
+    AdminFleetListView,
+    AdminLoginView,
+    AdminUserDetailView,
+)
 from api.views.auth import LoginView, MeView, RefreshView
 from api.views.files import (
     UserPrivateFileDownloadDeleteView,
@@ -7,6 +15,11 @@ from api.views.files import (
 )
 from api.views.health import HealthCheckView
 from api.views.ota import AppVersionCheckView, LatestOtaSelectorView
+from api.views.realtime import (
+    RealtimeEventView,
+    RealtimeHeartbeatView,
+    RealtimeTokenView,
+)
 from api.views.sync import SyncBatchView, SyncRestoreView
 from api.views.telemetry import ExceptionIngestView
 
@@ -25,5 +38,36 @@ urlpatterns = [
         "files/<uuid:file_id>/download/",
         UserPrivateFileDownloadDeleteView.as_view(),
         name="files-download-delete",
+    ),
+    # Phase 6B: Real-time relay endpoints
+    path("realtime/token/", RealtimeTokenView.as_view(), name="realtime-token"),
+    path(
+        "realtime/heartbeat/",
+        RealtimeHeartbeatView.as_view(),
+        name="realtime-heartbeat",
+    ),
+    path("realtime/event/", RealtimeEventView.as_view(), name="realtime-event"),
+    # Phase 6B: Staff-only Admin Dashboard APIs
+    path("admin-api/auth/login/", AdminLoginView.as_view(), name="admin-auth-login"),
+    path("admin-api/fleet/", AdminFleetListView.as_view(), name="admin-fleet"),
+    path(
+        "admin-api/users/<int:user_id>/detail/",
+        AdminUserDetailView.as_view(),
+        name="admin-user-detail",
+    ),
+    path(
+        "admin-api/devices/<str:device_uuid>/command/",
+        AdminDeviceCommandView.as_view(),
+        name="admin-device-command",
+    ),
+    path(
+        "admin-api/analytics/overview/",
+        AdminAnalyticsOverviewView.as_view(),
+        name="admin-analytics-overview",
+    ),
+    path(
+        "admin-api/analytics/export.csv",
+        AdminAnalyticsCsvExportView.as_view(),
+        name="admin-analytics-export-csv",
     ),
 ]

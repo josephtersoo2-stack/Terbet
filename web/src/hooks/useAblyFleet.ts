@@ -1,0 +1,205 @@
+import { useEffect, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import Ably from 'ably';
+
+import { fetchRealtimeTokenRequest } from '../api/endpoints';
+import type { BotLiveSession, BotStatus, FleetResponse } from '../api/types';
+
+export type RelayConnectionState =
+  | 'connected'
+  | 'connecting'
+  | 'disconnected'
+  | 'standby';
+
+export interface LiveEventNotification {
+  id: string;
+  username: string;
+  eventType: string;
+  message: string;
+  timestamp: string;
+}
+
+function recalculateSummary(
+  prevSummary: FleetResponse['summary'],
+  sessions: BotLiveSession[]
+): FleetResponse['summary'] {
+  const counts: Record<BotStatus, number> = {
+    RUNNING: 0,
+    ONLINE_IDLE: 0,
+    PAUSED: 0,
+    DESYNC_HOLD: 0,
+    ERROR: 0,
+    OFFLINE: 0,
+  };
+  let totalProfit = 0;
+
+  for (const s of sessions) {
+    const st = (s.effective_status || s.status) as BotStatus;
+    counts[st] = (counts[st] || 0) + 1;
+    totalProfit += Number.parseFloat(s.session_profit || '0') || 0;
+  }
+
+  return {
+    ...prevSummary,
+    total_sessions: sessions.length,
+    running: counts.RUNNING,
+    online_idle: counts.ONLINE_IDLE,
+    paused: counts.PAUSED,
+    desync_hold: counts.DESYNC_HOLD,
+    error: counts.ERROR,
+    offline: counts.OFFLINE,
+    fleet_session_profit: totalProfit.toFixed(2),
+  };
+}
+
+export function useAblyFleet(enabled: boolean) {
+  const queryClient = useQueryClient();
+  const [connectionState, setConnectionState] =
+    useState<RelayConnectionState>('disconnected');
+  const [lastEvent, setLastEvent] = useState<LiveEventNotification | null>(null);
+
+  useEffect(() => {
+    if (!enabled) {
+      setConnectionState('disconnected');
+      return;
+    }
+
+    let cancelled = false;
+    let client: Ably.Realtime | null = null;
+
+    setConnectionState('connecting');
+
+    const realtime = new Ably.Realtime({
+      autoConnect: true,
+      authCallback: async (_tokenParams, callback) => {
+        try {
+          const tokenRequest = await fetchRealtimeTokenRequest();
+          if (tokenRequest && (tokenRequest as { mock?: boolean }).mock) {
+            if (!cancelled) setConnectionState('standby');
+            callback('Ably API key not configured on server (standby polling mode).', null);
+            return;
+          }
+          callback(null, tokenRequest as unknown as Ably.TokenRequest);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unable to fetch Ably token';
+          callback(msg, null);
+        }
+      },
+    });
+    client = realtime;
+
+    realtime.connection.on('connected', () => {
+      if (!cancelled) setConnectionState('connected');
+    });
+    realtime.connection.on('connecting', () => {
+      if (!cancelled) setConnectionState('connecting');
+    });
+    realtime.connection.on(['disconnected', 'suspended', 'failed'], () => {
+      if (!cancelled) {
+        setConnectionState((prev) => (prev === 'standby' ? 'standby' : 'disconnected'));
+      }
+    });
+
+    const channel = realtime.channels.get('admin:fleet');
+
+    const mergeIntoFleetCache = (incoming: Partial<BotLiveSession> & { event_type?: string; message?: string; timestamp?: string }) => {
+      const deviceUuid = incoming.device_uuid;
+      if (!deviceUuid) return;
+
+      queryClient.setQueryData<FleetResponse>(['fleet'], (old) => {
+        if (!old) return old;
+        const idx = old.sessions.findIndex(
+          (item) => item.device_uuid === deviceUuid
+        );
+        const nowIso = incoming.last_heartbeat_at || incoming.timestamp || new Date().toISOString();
+        let nextSessions: BotLiveSession[];
+
+        if (idx >= 0) {
+          const updated: BotLiveSession = {
+            ...old.sessions[idx],
+            ...incoming,
+            device_uuid: deviceUuid,
+            effective_status: (incoming.status || old.sessions[idx].status) as BotStatus,
+            is_stale: false,
+            last_heartbeat_at: nowIso,
+          };
+          nextSessions = [...old.sessions];
+          nextSessions[idx] = updated;
+        } else if (incoming.user_id && incoming.username) {
+          const created: BotLiveSession = {
+            id: incoming.id || Date.now(),
+            user_id: incoming.user_id,
+            username: incoming.username,
+            email: incoming.email || '',
+            device_uuid: deviceUuid,
+            device_model: incoming.device_model || 'Android Device',
+            android_version: incoming.android_version || '',
+            app_version_code: incoming.app_version_code || 1,
+            subscription_status: incoming.subscription_status || 'ACTIVE',
+            plan_name: incoming.plan_name || 'Pro Monthly',
+            status: (incoming.status || 'RUNNING') as BotStatus,
+            effective_status: (incoming.status || 'RUNNING') as BotStatus,
+            is_stale: false,
+            provider_id: incoming.provider_id || '',
+            game_id: incoming.game_id || '',
+            strategy_name: incoming.strategy_name || '',
+            execution_mode: incoming.execution_mode || 'PAPER',
+            current_step: incoming.current_step ?? 1,
+            max_steps: incoming.max_steps ?? 6,
+            live_balance: incoming.live_balance || '0.00',
+            session_profit: incoming.session_profit || '0.00',
+            open_tabs_count: incoming.open_tabs_count ?? 1,
+            last_event_text: incoming.last_event_text || incoming.message || '',
+            last_heartbeat_at: nowIso,
+          };
+          nextSessions = [created, ...old.sessions];
+        } else {
+          return old;
+        }
+
+        return {
+          ...old,
+          sessions: nextSessions,
+          summary: recalculateSummary(old.summary, nextSessions),
+          server_time: nowIso,
+        };
+      });
+
+      if (incoming.event_type && incoming.username && !cancelled) {
+        setLastEvent({
+          id: `${incoming.device_uuid}-${Date.now()}`,
+          username: incoming.username,
+          eventType: incoming.event_type,
+          message: incoming.message || incoming.last_event_text || incoming.event_type,
+          timestamp: incoming.timestamp || new Date().toISOString(),
+        });
+      }
+    };
+
+    channel.subscribe('HEARTBEAT', (msg) => {
+      if (msg.data && typeof msg.data === 'object') {
+        mergeIntoFleetCache(msg.data as Partial<BotLiveSession>);
+      }
+    });
+
+    channel.subscribe('STATE_EVENT', (msg) => {
+      if (msg.data && typeof msg.data === 'object') {
+        mergeIntoFleetCache(
+          msg.data as Partial<BotLiveSession> & {
+            event_type?: string;
+            message?: string;
+            timestamp?: string;
+          }
+        );
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      channel.unsubscribe();
+      client?.close();
+    };
+  }, [enabled, queryClient]);
+
+  return { connectionState, lastEvent };
+}

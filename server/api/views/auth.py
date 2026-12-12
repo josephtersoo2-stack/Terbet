@@ -40,6 +40,8 @@ def _build_user_me_payload(user) -> dict:
         "username": user.username,
         "email": user.email or "",
         "phone_number": profile.phone_number,
+        "is_staff": bool(user.is_staff),
+        "is_superuser": bool(user.is_superuser),
         "subscription": (
             SubscriptionSummarySerializer(subscription).data if subscription else None
         ),
@@ -159,7 +161,8 @@ class RefreshView(APIView):
             )
 
         subscription = getattr(user, "subscription", None)
-        if subscription is None or not subscription.is_entitled:
+        is_admin = bool(user.is_staff or user.is_superuser)
+        if not is_admin and (subscription is None or not subscription.is_entitled):
             return Response(
                 {
                     "code": "SUBSCRIPTION_REQUIRED",
@@ -168,9 +171,14 @@ class RefreshView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
+        offline_token = (
+            issue_offline_grace_token(user, subscription)
+            if subscription is not None and subscription.is_entitled
+            else ""
+        )
         response_payload = {
             "access": validated["access"],
-            "offline_entitlement_token": issue_offline_grace_token(user, subscription),
+            "offline_entitlement_token": offline_token,
         }
         if "refresh" in validated:
             response_payload["refresh"] = validated["refresh"]

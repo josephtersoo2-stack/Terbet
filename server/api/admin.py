@@ -8,12 +8,14 @@ from unfold.admin import ModelAdmin
 from api.models import (
     OTA_SELECTOR_CACHE_KEY,
     AppRelease,
+    BotLiveSession,
     CloudBetLedger,
     CloudSportsbook,
     CloudStrategy,
     CloudTarget,
     CloudTargetSplit,
     OtaSelector,
+    RemoteCommandLog,
     SubscriptionPlan,
     SystemException,
     UserDevice,
@@ -352,3 +354,37 @@ class UserPrivateFileAdmin(ModelAdmin):
         "sha256",
         "created_at",
     )
+
+
+@admin.register(BotLiveSession)
+class BotLiveSessionAdmin(ModelAdmin):
+    list_display = (
+        "user",
+        "device",
+        "status",
+        "execution_mode",
+        "provider_id",
+        "game_id",
+        "strategy_name",
+        "current_step",
+        "live_balance",
+        "session_profit",
+        "last_heartbeat_at",
+    )
+    list_filter = ("status", "execution_mode", "provider_id", "game_id")
+    search_fields = ("user__username", "device__device_uuid", "provider_id", "game_id", "strategy_name")
+    readonly_fields = ("last_heartbeat_at",)
+
+
+@admin.register(RemoteCommandLog)
+class RemoteCommandLogAdmin(ModelAdmin):
+    list_display = (
+        "command",
+        "target_device",
+        "issued_by",
+        "acknowledged",
+        "created_at",
+    )
+    list_filter = ("command", "acknowledged")
+    search_fields = ("target_device__device_uuid", "target_device__user__username", "issued_by__username")
+    readonly_fields = ("id", "created_at")

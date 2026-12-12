@@ -1,0 +1,100 @@
+import { apiDownloadBlob, apiRequest } from './client';
+import type {
+  AdminLoginResponse,
+  AdminUser,
+  AnalyticsOverviewResponse,
+  FleetResponse,
+  RemoteCommandLog,
+  RemoteCommandType,
+  UserDetailResponse,
+} from './types';
+
+export function adminLogin(usernameOrEmail: string, password: string): Promise<AdminLoginResponse> {
+  const isEmail = usernameOrEmail.includes('@');
+  return apiRequest<AdminLoginResponse>('/admin-api/auth/login/', {
+    method: 'POST',
+    skipAuth: true,
+    body: JSON.stringify(
+      isEmail
+        ? { email: usernameOrEmail, password }
+        : { username: usernameOrEmail, password }
+    ),
+  });
+}
+
+export function fetchMe(): Promise<AdminUser> {
+  return apiRequest<AdminUser>('/auth/me/');
+}
+
+export function fetchFleet(): Promise<FleetResponse> {
+  return apiRequest<FleetResponse>('/admin-api/fleet/');
+}
+
+export function fetchUserDetail(userId: number | string): Promise<UserDetailResponse> {
+  return apiRequest<UserDetailResponse>(`/admin-api/users/${userId}/detail/`);
+}
+
+export function sendDeviceCommand(
+  deviceUuid: string,
+  command: RemoteCommandType,
+  payloadJson: Record<string, unknown> = {}
+): Promise<RemoteCommandLog> {
+  return apiRequest<RemoteCommandLog>(
+    `/admin-api/devices/${encodeURIComponent(deviceUuid)}/command/`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        command,
+        payload_json: payloadJson,
+      }),
+    }
+  );
+}
+
+export function fetchAnalyticsOverview(params: {
+  executionMode: 'ALL' | 'REAL' | 'PAPER';
+  days: number;
+}): Promise<AnalyticsOverviewResponse> {
+  const qs = new URLSearchParams({
+    execution_mode: params.executionMode,
+    days: String(params.days),
+  });
+  return apiRequest<AnalyticsOverviewResponse>(
+    `/admin-api/analytics/overview/?${qs.toString()}`
+  );
+}
+
+export function downloadAnalyticsCsv(params: {
+  executionMode?: 'ALL' | 'REAL' | 'PAPER';
+  days?: number;
+  providerId?: string;
+  userId?: number;
+}): Promise<void> {
+  const qs = new URLSearchParams();
+  if (params.executionMode && params.executionMode !== 'ALL') {
+    qs.set('execution_mode', params.executionMode);
+  }
+  if (params.days) qs.set('days', String(params.days));
+  if (params.providerId) qs.set('provider_id', params.providerId);
+  if (params.userId) qs.set('user_id', String(params.userId));
+  const query = qs.toString();
+  const suffix = query ? `?${query}` : '';
+  return apiDownloadBlob(
+    `/admin-api/analytics/export.csv${suffix}`,
+    `terbet_ledger_${new Date().toISOString().slice(0, 10)}.csv`
+  );
+}
+
+export function downloadPrivateFile(
+  downloadUrl: string,
+  originalFilename: string
+): Promise<void> {
+  return apiDownloadBlob(downloadUrl, originalFilename);
+}
+
+export function fetchRealtimeTokenRequest(): Promise<Record<string, unknown>> {
+  return apiRequest<Record<string, unknown>>('/realtime/token/', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}

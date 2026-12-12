@@ -1,11 +1,13 @@
 from rest_framework import serializers
 
 from api.models import (
+    BotLiveSession,
     CloudBetLedger,
     CloudSportsbook,
     CloudStrategy,
     CloudTarget,
     CloudTargetSplit,
+    RemoteCommandLog,
     SystemException,
     UserDevice,
     UserPrivateFile,
@@ -89,6 +91,8 @@ class UserMeResponseSerializer(serializers.Serializer):
     username = serializers.CharField()
     email = serializers.EmailField(allow_blank=True)
     phone_number = serializers.CharField(allow_blank=True)
+    is_staff = serializers.BooleanField(default=False)
+    is_superuser = serializers.BooleanField(default=False)
     subscription = SubscriptionSummarySerializer(allow_null=True)
     devices = UserDeviceSerializer(many=True)
     ai_daily_call_limit = serializers.IntegerField()
@@ -320,3 +324,166 @@ class UserPrivateFileSerializer(serializers.ModelSerializer):
 class UserPrivateFileUploadSerializer(serializers.Serializer):
     file = serializers.FileField()
     category = serializers.ChoiceField(choices=UserPrivateFile.CATEGORY_CHOICES)
+
+
+# --- Phase 6B: Real-Time Relay & Admin Dashboard Serializers ---
+
+REALTIME_EVENT_TYPES = [
+    "SESSION_STARTED",
+    "TRIGGER_MET",
+    "BET_PLACED",
+    "BET_SETTLED",
+    "TARGET_HIT",
+    "STOP_LOSS_HIT",
+    "DESYNC_PAUSED",
+    "DOM_BREAK",
+    "EMERGENCY_STOP",
+]
+
+
+class AdminLoginRequestSerializer(serializers.Serializer):
+    username = serializers.CharField(max_length=150, required=False, allow_blank=True)
+    email = serializers.EmailField(required=False, allow_blank=True)
+    password = serializers.CharField(write_only=True, trim_whitespace=False)
+
+    def validate(self, attrs):
+        username = (attrs.get("username") or "").strip()
+        email = (attrs.get("email") or "").strip()
+        if not username and not email:
+            raise serializers.ValidationError(
+                {"username": "Either username or email is required."}
+            )
+        attrs["username"] = username
+        attrs["email"] = email
+        return attrs
+
+
+class AdminLoginResponseSerializer(serializers.Serializer):
+    access = serializers.CharField()
+    refresh = serializers.CharField()
+    user = UserMeResponseSerializer()
+
+
+class RealtimeTokenRequestSerializer(serializers.Serializer):
+    device_uuid = serializers.CharField(max_length=64, required=False, allow_blank=True)
+
+
+class RealtimeHeartbeatRequestSerializer(serializers.Serializer):
+    device_uuid = serializers.CharField(max_length=64)
+    status = serializers.ChoiceField(
+        choices=[c[0] for c in BotLiveSession.STATUS_CHOICES],
+        required=False,
+        default="RUNNING",
+    )
+    provider_id = serializers.CharField(max_length=64, required=False, allow_blank=True, default="")
+    game_id = serializers.CharField(max_length=64, required=False, allow_blank=True, default="")
+    strategy_name = serializers.CharField(max_length=128, required=False, allow_blank=True, default="")
+    execution_mode = serializers.ChoiceField(
+        choices=["REAL", "PAPER"],
+        required=False,
+        default="PAPER",
+    )
+    current_step = serializers.IntegerField(min_value=0, max_value=100, required=False, default=1)
+    max_steps = serializers.IntegerField(min_value=1, max_value=100, required=False, default=6)
+    live_balance = serializers.DecimalField(max_digits=14, decimal_places=2, required=False, default=0)
+    session_profit = serializers.DecimalField(max_digits=14, decimal_places=2, required=False, default=0)
+    open_tabs_count = serializers.IntegerField(min_value=0, max_value=50, required=False, default=0)
+    active_tab_title = serializers.CharField(max_length=128, required=False, allow_blank=True, default="")
+    is_running = serializers.BooleanField(required=False)
+    last_event_text = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
+
+
+class RealtimeEventRequestSerializer(serializers.Serializer):
+    device_uuid = serializers.CharField(max_length=64)
+    event_type = serializers.ChoiceField(choices=REALTIME_EVENT_TYPES)
+    status = serializers.ChoiceField(
+        choices=[c[0] for c in BotLiveSession.STATUS_CHOICES],
+        required=False,
+    )
+    provider_id = serializers.CharField(max_length=64, required=False, allow_blank=True, default="")
+    game_id = serializers.CharField(max_length=64, required=False, allow_blank=True, default="")
+    strategy_name = serializers.CharField(max_length=128, required=False, allow_blank=True, default="")
+    execution_mode = serializers.ChoiceField(
+        choices=["REAL", "PAPER"],
+        required=False,
+    )
+    live_balance = serializers.DecimalField(max_digits=14, decimal_places=2, required=False)
+    session_profit = serializers.DecimalField(max_digits=14, decimal_places=2, required=False)
+    message = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
+    metadata = serializers.DictField(required=False, default=dict)
+
+
+class BotLiveSessionSerializer(serializers.ModelSerializer):
+    user_id = serializers.IntegerField(source="user.id", read_only=True)
+    username = serializers.CharField(source="user.username", read_only=True)
+    email = serializers.EmailField(source="user.email", read_only=True)
+    device_uuid = serializers.CharField(source="device.device_uuid", read_only=True)
+    device_model = serializers.CharField(source="device.device_model", read_only=True)
+    android_version = serializers.CharField(source="device.android_version", read_only=True)
+    app_version_code = serializers.IntegerField(source="device.app_version_code", read_only=True)
+    subscription_status = serializers.SerializerMethodField()
+    plan_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = BotLiveSession
+        fields = [
+            "id",
+            "user_id",
+            "username",
+            "email",
+            "device_uuid",
+            "device_model",
+            "android_version",
+            "app_version_code",
+            "subscription_status",
+            "plan_name",
+            "status",
+            "provider_id",
+            "game_id",
+            "strategy_name",
+            "execution_mode",
+            "current_step",
+            "max_steps",
+            "live_balance",
+            "session_profit",
+            "open_tabs_count",
+            "last_event_text",
+            "last_heartbeat_at",
+        ]
+        read_only_fields = fields
+
+    def get_subscription_status(self, obj: BotLiveSession) -> str:
+        sub = getattr(obj.user, "subscription", None)
+        return sub.status if sub else "NONE"
+
+    def get_plan_name(self, obj: BotLiveSession) -> str:
+        sub = getattr(obj.user, "subscription", None)
+        return sub.plan.name if sub and sub.plan else "No Plan"
+
+
+class RemoteCommandRequestSerializer(serializers.Serializer):
+    command = serializers.ChoiceField(
+        choices=[c[0] for c in RemoteCommandLog.COMMAND_CHOICES]
+    )
+    payload_json = serializers.DictField(required=False, default=dict)
+
+
+class RemoteCommandLogSerializer(serializers.ModelSerializer):
+    issued_by_username = serializers.SerializerMethodField()
+    device_uuid = serializers.CharField(source="target_device.device_uuid", read_only=True)
+
+    class Meta:
+        model = RemoteCommandLog
+        fields = [
+            "id",
+            "issued_by_username",
+            "device_uuid",
+            "command",
+            "payload_json",
+            "acknowledged",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+    def get_issued_by_username(self, obj: RemoteCommandLog) -> str:
+        return obj.issued_by.username if obj.issued_by else "system"

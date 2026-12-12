@@ -2,12 +2,12 @@
   "openapi": "3.0.3",
   "info": {
     "title": "TerBet SaaS API",
-    "version": "1.0.0",
-    "description": "Authoritative API contract for TerBet Android App & React Admin Console."
+    "version": "1.1.0",
+    "description": "Authoritative API contract for TerBet Android App & React Admin Console (Phases 6A + 6B)."
   },
   "servers": [
     {
-      "url": "https://api.yourdomain.com",
+      "url": "https://api.tersoo.name.ng",
       "description": "Production cPanel Passenger API"
     }
   ],
@@ -23,9 +23,7 @@
             "description": "Healthy",
             "content": {
               "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HealthResponse"
-                }
+                "schema": { "$ref": "#/components/schemas/HealthResponse" }
               }
             }
           },
@@ -33,9 +31,7 @@
             "description": "Database check failed",
             "content": {
               "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HealthResponse"
-                }
+                "schema": { "$ref": "#/components/schemas/HealthResponse" }
               }
             }
           }
@@ -53,17 +49,14 @@
             "in": "header",
             "name": "X-Provisioning-Key",
             "required": false,
-            "schema": { "type": "string" },
-            "description": "Client provisioning key when configured on server."
+            "schema": { "type": "string" }
           }
         ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/LoginRequest"
-              }
+              "schema": { "$ref": "#/components/schemas/LoginRequest" }
             }
           }
         },
@@ -72,9 +65,7 @@
             "description": "Authenticated with JWT tokens and 24h signed offline grace token",
             "content": {
               "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LoginResponse"
-                }
+                "schema": { "$ref": "#/components/schemas/LoginResponse" }
               }
             }
           },
@@ -107,9 +98,7 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RefreshRequest"
-              }
+              "schema": { "$ref": "#/components/schemas/RefreshRequest" }
             }
           }
         },
@@ -118,18 +107,12 @@
             "description": "Rotated JWT tokens and refreshed offline grace token",
             "content": {
               "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RefreshResponse"
-                }
+                "schema": { "$ref": "#/components/schemas/RefreshResponse" }
               }
             }
           },
-          "401": {
-            "description": "Invalid or expired refresh token"
-          },
-          "403": {
-            "description": "Subscription expired or suspended"
-          }
+          "401": { "description": "Invalid or blacklisted refresh token" },
+          "403": { "description": "Subscription expired or suspended" }
         }
       }
     },
@@ -144,9 +127,7 @@
             "description": "Authenticated user details",
             "content": {
               "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserMeResponse"
-                }
+                "schema": { "$ref": "#/components/schemas/UserMeResponse" }
               }
             }
           }
@@ -163,9 +144,7 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SyncBatchRequest"
-              }
+              "schema": { "$ref": "#/components/schemas/SyncBatchRequest" }
             }
           }
         },
@@ -174,18 +153,12 @@
             "description": "Batch synced",
             "content": {
               "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SyncBatchResponse"
-                }
+                "schema": { "$ref": "#/components/schemas/SyncBatchResponse" }
               }
             }
           },
-          "400": {
-            "description": "Validation error (e.g. >100 bet_ledger rows)"
-          },
-          "403": {
-            "description": "Inactive subscription or cross-user record conflict"
-          }
+          "400": { "description": "Validation error" },
+          "403": { "description": "Inactive subscription or cross-user conflict" }
         }
       }
     },
@@ -200,15 +173,13 @@
             "in": "query",
             "name": "since",
             "required": false,
-            "schema": { "type": "integer", "format": "int64", "default": 0 },
-            "description": "Epoch milliseconds cutoff for incremental sync (default 0 for full restore)."
+            "schema": { "type": "integer", "format": "int64", "default": 0 }
           },
           {
             "in": "query",
             "name": "ledger_limit",
             "required": false,
-            "schema": { "type": "integer", "default": 500, "minimum": 1, "maximum": 2000 },
-            "description": "Max number of recent bet_ledger rows to return."
+            "schema": { "type": "integer", "default": 500, "minimum": 1, "maximum": 2000 }
           }
         ],
         "responses": {
@@ -216,9 +187,7 @@
             "description": "Restored user records",
             "content": {
               "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SyncRestoreResponse"
-                }
+                "schema": { "$ref": "#/components/schemas/SyncRestoreResponse" }
               }
             }
           }
@@ -236,8 +205,7 @@
             "in": "query",
             "name": "current_version",
             "required": false,
-            "schema": { "type": "string" },
-            "description": "Client's currently cached OTA config_version (e.g. v2.4)."
+            "schema": { "type": "string" }
           },
           {
             "in": "header",
@@ -251,15 +219,11 @@
             "description": "OTA selector payload or up-to-date status",
             "content": {
               "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OtaSelectorResponse"
-                }
+                "schema": { "$ref": "#/components/schemas/OtaSelectorResponse" }
               }
             }
           },
-          "304": {
-            "description": "Not Modified (ETag matched active bundle SHA-256)"
-          }
+          "304": { "description": "Not Modified" }
         }
       }
     },
@@ -274,8 +238,7 @@
             "in": "query",
             "name": "current_code",
             "required": false,
-            "schema": { "type": "integer", "default": 0 },
-            "description": "Installed Android versionCode."
+            "schema": { "type": "integer", "default": 0 }
           }
         ],
         "responses": {
@@ -283,9 +246,7 @@
             "description": "Release check response",
             "content": {
               "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AppReleaseResponse"
-                }
+                "schema": { "$ref": "#/components/schemas/AppReleaseResponse" }
               }
             }
           }
@@ -302,9 +263,7 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SystemExceptionBatchRequest"
-              }
+              "schema": { "$ref": "#/components/schemas/SystemExceptionBatchRequest" }
             }
           }
         },
@@ -313,9 +272,7 @@
             "description": "Exceptions ingested",
             "content": {
               "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SystemExceptionResponse"
-                }
+                "schema": { "$ref": "#/components/schemas/SystemExceptionResponse" }
               }
             }
           }
@@ -341,14 +298,12 @@
         ],
         "responses": {
           "200": {
-            "description": "List of private files owned by the authenticated user",
+            "description": "List of private files",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/UserPrivateFile"
-                  }
+                  "items": { "$ref": "#/components/schemas/UserPrivateFile" }
                 }
               }
             }
@@ -364,9 +319,7 @@
           "required": true,
           "content": {
             "multipart/form-data": {
-              "schema": {
-                "$ref": "#/components/schemas/UserPrivateFileUpload"
-              }
+              "schema": { "$ref": "#/components/schemas/UserPrivateFileUpload" }
             }
           }
         },
@@ -375,15 +328,11 @@
             "description": "File uploaded",
             "content": {
               "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserPrivateFile"
-                }
+                "schema": { "$ref": "#/components/schemas/UserPrivateFile" }
               }
             }
           },
-          "400": {
-            "description": "Invalid extension, MIME type, category, or file exceeds 10 MB"
-          }
+          "400": { "description": "Invalid extension, MIME type, category, or size > 10 MB" }
         }
       }
     },
@@ -410,12 +359,8 @@
               }
             }
           },
-          "403": {
-            "description": "Forbidden (file belongs to another user)"
-          },
-          "404": {
-            "description": "File not found"
-          }
+          "403": { "description": "Forbidden" },
+          "404": { "description": "Not found" }
         }
       },
       "delete": {
@@ -432,15 +377,291 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Deleted"
-          },
-          "403": {
-            "description": "Forbidden (file belongs to another user)"
-          },
-          "404": {
-            "description": "File not found"
+          "204": { "description": "Deleted" },
+          "403": { "description": "Forbidden" },
+          "404": { "description": "Not found" }
+        }
+      }
+    },
+    "/terbet-api/v1/realtime/token/": {
+      "post": {
+        "operationId": "realtime_token_create",
+        "summary": "Issue a role-scoped Ably TokenRequest for real-time pub/sub",
+        "tags": ["realtime"],
+        "security": [{ "jwtAuth": [] }],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "device_uuid": { "type": "string", "maxLength": 64 }
+                }
+              }
+            }
           }
+        },
+        "responses": {
+          "200": {
+            "description": "Ably TokenRequest JSON",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object", "additionalProperties": true }
+              }
+            }
+          },
+          "403": { "description": "Inactive subscription or unbound device" }
+        }
+      }
+    },
+    "/terbet-api/v1/realtime/heartbeat/": {
+      "post": {
+        "operationId": "realtime_heartbeat_create",
+        "summary": "Upsert BotLiveSession and broadcast HEARTBEAT to admin:fleet",
+        "tags": ["realtime"],
+        "security": [{ "jwtAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RealtimeHeartbeatRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated live session snapshot",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BotLiveSession" }
+              }
+            }
+          },
+          "403": { "description": "Unbound device or inactive subscription" }
+        }
+      }
+    },
+    "/terbet-api/v1/realtime/event/": {
+      "post": {
+        "operationId": "realtime_event_create",
+        "summary": "Publish discrete state transition event to admin:fleet and user:<id>:events",
+        "tags": ["realtime"],
+        "security": [{ "jwtAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RealtimeEventRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Event published",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "published": { "type": "boolean" },
+                    "event_type": { "type": "string" },
+                    "status": { "type": "string" },
+                    "timestamp": { "type": "string", "format": "date-time" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/terbet-api/v1/admin-api/auth/login/": {
+      "post": {
+        "operationId": "admin_auth_login_create",
+        "summary": "Staff-only JWT login for the React Admin Dashboard",
+        "tags": ["admin-api"],
+        "security": [{}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/AdminLoginRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Authenticated staff admin",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AdminLoginResponse" }
+              }
+            }
+          },
+          "401": { "description": "Invalid credentials" },
+          "403": { "description": "Staff privileges required" }
+        }
+      }
+    },
+    "/terbet-api/v1/admin-api/fleet/": {
+      "get": {
+        "operationId": "admin_fleet_retrieve",
+        "summary": "List all live subscriber fleet sessions with seat utilization summary",
+        "tags": ["admin-api"],
+        "security": [{ "jwtAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Fleet live sessions and counts",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AdminFleetResponse" }
+              }
+            }
+          },
+          "403": { "description": "Staff only" }
+        }
+      }
+    },
+    "/terbet-api/v1/admin-api/users/{user_id}/detail/": {
+      "get": {
+        "operationId": "admin_user_detail_retrieve",
+        "summary": "Inspect subscriber details, live sessions, targets/splits, strategies, recent ledger, and private files",
+        "tags": ["admin-api"],
+        "security": [{ "jwtAuth": [] }],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": { "type": "integer" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Subscriber drill-down payload",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AdminUserDetailResponse" }
+              }
+            }
+          },
+          "403": { "description": "Staff only" },
+          "404": { "description": "User not found" }
+        }
+      }
+    },
+    "/terbet-api/v1/admin-api/devices/{device_uuid}/command/": {
+      "post": {
+        "operationId": "admin_device_command_create",
+        "summary": "Issue a 2-way remote command to a subscriber device (with FORCE_LOGOUT token revocation)",
+        "tags": ["admin-api"],
+        "security": [{ "jwtAuth": [] }],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_uuid",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RemoteCommandRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Command logged and published",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RemoteCommandLogResponse" }
+              }
+            }
+          },
+          "403": { "description": "Staff only" },
+          "404": { "description": "Device not found" }
+        }
+      }
+    },
+    "/terbet-api/v1/admin-api/analytics/overview/": {
+      "get": {
+        "operationId": "admin_analytics_overview_retrieve",
+        "summary": "Aggregated platform-wide and per-provider analytics overview",
+        "tags": ["admin-api"],
+        "security": [{ "jwtAuth": [] }],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "execution_mode",
+            "required": false,
+            "schema": { "type": "string", "enum": ["ALL", "REAL", "PAPER"], "default": "ALL" }
+          },
+          {
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": { "type": "integer", "default": 30, "minimum": 1, "maximum": 365 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Fleet analytics summary, provider breakdown, daily P&L, and monthly heatmap",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AdminAnalyticsOverviewResponse" }
+              }
+            }
+          },
+          "403": { "description": "Staff only" }
+        }
+      }
+    },
+    "/terbet-api/v1/admin-api/analytics/export.csv": {
+      "get": {
+        "operationId": "admin_analytics_export_csv_retrieve",
+        "summary": "Stream filtered CloudBetLedger rows as text/csv",
+        "tags": ["admin-api"],
+        "security": [{ "jwtAuth": [] }],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "execution_mode",
+            "required": false,
+            "schema": { "type": "string", "enum": ["REAL", "PAPER"] }
+          },
+          {
+            "in": "query",
+            "name": "provider_id",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "user_id",
+            "required": false,
+            "schema": { "type": "integer" }
+          },
+          {
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": { "type": "integer" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "CSV attachment stream",
+            "content": {
+              "text/csv": {
+                "schema": { "type": "string", "format": "binary" }
+              }
+            }
+          },
+          "403": { "description": "Staff only" }
         }
       }
     }
@@ -486,6 +707,15 @@
         },
         "required": ["password", "device_uuid"]
       },
+      "AdminLoginRequest": {
+        "type": "object",
+        "properties": {
+          "username": { "type": "string", "maxLength": 150 },
+          "email": { "type": "string", "format": "email" },
+          "password": { "type": "string", "writeOnly": true }
+        },
+        "required": ["password"]
+      },
       "UserDevice": {
         "type": "object",
         "properties": {
@@ -523,6 +753,8 @@
           "username": { "type": "string" },
           "email": { "type": "string" },
           "phone_number": { "type": "string" },
+          "is_staff": { "type": "boolean" },
+          "is_superuser": { "type": "boolean" },
           "subscription": {
             "allOf": [{ "$ref": "#/components/schemas/SubscriptionSummary" }],
             "nullable": true
@@ -538,6 +770,8 @@
           "id",
           "username",
           "email",
+          "is_staff",
+          "is_superuser",
           "subscription",
           "devices",
           "ai_daily_call_limit",
@@ -553,6 +787,15 @@
           "user": { "$ref": "#/components/schemas/UserMeResponse" }
         },
         "required": ["access", "refresh", "offline_entitlement_token", "user"]
+      },
+      "AdminLoginResponse": {
+        "type": "object",
+        "properties": {
+          "access": { "type": "string" },
+          "refresh": { "type": "string" },
+          "user": { "$ref": "#/components/schemas/UserMeResponse" }
+        },
+        "required": ["access", "refresh", "user"]
       },
       "RefreshRequest": {
         "type": "object",
@@ -607,15 +850,7 @@
           "status": { "type": "string", "maxLength": 16 },
           "updated_at": { "type": "integer", "format": "int64" }
         },
-        "required": [
-          "id",
-          "timeframe",
-          "target_amount",
-          "global_stop_loss",
-          "start_time",
-          "end_time",
-          "updated_at"
-        ]
+        "required": ["id", "timeframe", "target_amount", "global_stop_loss", "start_time", "end_time", "updated_at"]
       },
       "CloudTargetSplitSync": {
         "type": "object",
@@ -631,15 +866,7 @@
           "auto_lock_on_hit": { "type": "boolean" },
           "updated_at": { "type": "integer", "format": "int64" }
         },
-        "required": [
-          "id",
-          "target_id",
-          "provider_id",
-          "game_id",
-          "allocated_amount",
-          "strategy_id",
-          "updated_at"
-        ]
+        "required": ["id", "target_id", "provider_id", "game_id", "allocated_amount", "strategy_id", "updated_at"]
       },
       "CloudBetLedgerSync": {
         "type": "object",
@@ -662,46 +889,19 @@
           "martingale_step": { "type": "integer", "minimum": 1 }
         },
         "required": [
-          "id",
-          "tab_id",
-          "provider_id",
-          "game_id",
-          "strategy_id",
-          "strategy_name",
-          "execution_mode",
-          "timestamp",
-          "stake",
-          "target_odds",
-          "crash_multiplier",
-          "result",
-          "pnl",
-          "balance_after"
+          "id", "tab_id", "provider_id", "game_id", "strategy_id", "strategy_name",
+          "execution_mode", "timestamp", "stake", "target_odds", "crash_multiplier",
+          "result", "pnl", "balance_after"
         ]
       },
       "SyncBatchRequest": {
         "type": "object",
         "properties": {
-          "sportsbooks": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/CloudSportsbookSync" }
-          },
-          "strategies": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/CloudStrategySync" }
-          },
-          "targets": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/CloudTargetSync" }
-          },
-          "target_splits": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/CloudTargetSplitSync" }
-          },
-          "bet_ledger": {
-            "type": "array",
-            "maxItems": 100,
-            "items": { "$ref": "#/components/schemas/CloudBetLedgerSync" }
-          }
+          "sportsbooks": { "type": "array", "items": { "$ref": "#/components/schemas/CloudSportsbookSync" } },
+          "strategies": { "type": "array", "items": { "$ref": "#/components/schemas/CloudStrategySync" } },
+          "targets": { "type": "array", "items": { "$ref": "#/components/schemas/CloudTargetSync" } },
+          "target_splits": { "type": "array", "items": { "$ref": "#/components/schemas/CloudTargetSplitSync" } },
+          "bet_ledger": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/CloudBetLedgerSync" } }
         }
       },
       "SyncBatchResponse": {
@@ -709,10 +909,7 @@
         "properties": {
           "synced_ids": {
             "type": "object",
-            "additionalProperties": {
-              "type": "array",
-              "items": { "type": "string" }
-            }
+            "additionalProperties": { "type": "array", "items": { "type": "string" } }
           },
           "counts": {
             "type": "object",
@@ -726,36 +923,12 @@
         "properties": {
           "since": { "type": "integer", "format": "int64" },
           "server_time_ms": { "type": "integer", "format": "int64" },
-          "sportsbooks": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/CloudSportsbookSync" }
-          },
-          "strategies": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/CloudStrategySync" }
-          },
-          "targets": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/CloudTargetSync" }
-          },
-          "target_splits": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/CloudTargetSplitSync" }
-          },
-          "bet_ledger": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/CloudBetLedgerSync" }
-          }
-        },
-        "required": [
-          "since",
-          "server_time_ms",
-          "sportsbooks",
-          "strategies",
-          "targets",
-          "target_splits",
-          "bet_ledger"
-        ]
+          "sportsbooks": { "type": "array", "items": { "$ref": "#/components/schemas/CloudSportsbookSync" } },
+          "strategies": { "type": "array", "items": { "$ref": "#/components/schemas/CloudStrategySync" } },
+          "targets": { "type": "array", "items": { "$ref": "#/components/schemas/CloudTargetSync" } },
+          "target_splits": { "type": "array", "items": { "$ref": "#/components/schemas/CloudTargetSplitSync" } },
+          "bet_ledger": { "type": "array", "items": { "$ref": "#/components/schemas/CloudBetLedgerSync" } }
+        }
       },
       "OtaSelectorResponse": {
         "type": "object",
@@ -785,10 +958,7 @@
         "type": "object",
         "properties": {
           "device_uuid": { "type": "string", "maxLength": 64 },
-          "error_type": {
-            "type": "string",
-            "enum": ["DOM_BREAK", "DESYNC", "TIMEOUT", "CRASH"]
-          },
+          "error_type": { "type": "string", "enum": ["DOM_BREAK", "DESYNC", "TIMEOUT", "CRASH"] },
           "provider_id": { "type": "string", "maxLength": 64 },
           "game_id": { "type": "string", "maxLength": 64 },
           "app_version": { "type": "string", "maxLength": 32 },
@@ -813,10 +983,7 @@
         "type": "object",
         "properties": {
           "ingested": { "type": "integer" },
-          "ids": {
-            "type": "array",
-            "items": { "type": "string", "format": "uuid" }
-          }
+          "ids": { "type": "array", "items": { "type": "string", "format": "uuid" } }
         },
         "required": ["ingested", "ids"]
       },
@@ -824,38 +991,227 @@
         "type": "object",
         "properties": {
           "id": { "type": "string", "format": "uuid" },
-          "category": {
-            "type": "string",
-            "enum": ["CSV_EXPORT", "STRATEGY_BACKUP", "DOM_DUMP"]
-          },
+          "category": { "type": "string", "enum": ["CSV_EXPORT", "STRATEGY_BACKUP", "DOM_DUMP"] },
           "original_filename": { "type": "string" },
           "mime_type": { "type": "string" },
           "size_bytes": { "type": "integer" },
           "sha256": { "type": "string" },
           "created_at": { "type": "string", "format": "date-time" },
           "download_url": { "type": "string" }
-        },
-        "required": [
-          "id",
-          "category",
-          "original_filename",
-          "mime_type",
-          "size_bytes",
-          "sha256",
-          "created_at",
-          "download_url"
-        ]
+        }
       },
       "UserPrivateFileUpload": {
         "type": "object",
         "properties": {
           "file": { "type": "string", "format": "binary" },
-          "category": {
-            "type": "string",
-            "enum": ["CSV_EXPORT", "STRATEGY_BACKUP", "DOM_DUMP"]
-          }
+          "category": { "type": "string", "enum": ["CSV_EXPORT", "STRATEGY_BACKUP", "DOM_DUMP"] }
         },
         "required": ["file", "category"]
+      },
+      "RealtimeHeartbeatRequest": {
+        "type": "object",
+        "properties": {
+          "device_uuid": { "type": "string", "maxLength": 64 },
+          "status": {
+            "type": "string",
+            "enum": ["ONLINE_IDLE", "RUNNING", "PAUSED", "DESYNC_HOLD", "ERROR", "OFFLINE"]
+          },
+          "provider_id": { "type": "string", "maxLength": 64 },
+          "game_id": { "type": "string", "maxLength": 64 },
+          "strategy_name": { "type": "string", "maxLength": 128 },
+          "execution_mode": { "type": "string", "enum": ["REAL", "PAPER"] },
+          "current_step": { "type": "integer" },
+          "max_steps": { "type": "integer" },
+          "live_balance": { "type": "string", "format": "decimal" },
+          "session_profit": { "type": "string", "format": "decimal" },
+          "open_tabs_count": { "type": "integer" },
+          "active_tab_title": { "type": "string" },
+          "is_running": { "type": "boolean" },
+          "last_event_text": { "type": "string" }
+        },
+        "required": ["device_uuid"]
+      },
+      "RealtimeEventRequest": {
+        "type": "object",
+        "properties": {
+          "device_uuid": { "type": "string", "maxLength": 64 },
+          "event_type": {
+            "type": "string",
+            "enum": [
+              "SESSION_STARTED", "TRIGGER_MET", "BET_PLACED", "BET_SETTLED",
+              "TARGET_HIT", "STOP_LOSS_HIT", "DESYNC_PAUSED", "DOM_BREAK", "EMERGENCY_STOP"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": ["ONLINE_IDLE", "RUNNING", "PAUSED", "DESYNC_HOLD", "ERROR", "OFFLINE"]
+          },
+          "provider_id": { "type": "string" },
+          "game_id": { "type": "string" },
+          "strategy_name": { "type": "string" },
+          "execution_mode": { "type": "string", "enum": ["REAL", "PAPER"] },
+          "live_balance": { "type": "string", "format": "decimal" },
+          "session_profit": { "type": "string", "format": "decimal" },
+          "message": { "type": "string" },
+          "metadata": { "type": "object", "additionalProperties": true }
+        },
+        "required": ["device_uuid", "event_type"]
+      },
+      "BotLiveSession": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "user_id": { "type": "integer" },
+          "username": { "type": "string" },
+          "email": { "type": "string" },
+          "device_uuid": { "type": "string" },
+          "device_model": { "type": "string" },
+          "android_version": { "type": "string" },
+          "app_version_code": { "type": "integer" },
+          "subscription_status": { "type": "string" },
+          "plan_name": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["ONLINE_IDLE", "RUNNING", "PAUSED", "DESYNC_HOLD", "ERROR", "OFFLINE"]
+          },
+          "effective_status": {
+            "type": "string",
+            "enum": ["ONLINE_IDLE", "RUNNING", "PAUSED", "DESYNC_HOLD", "ERROR", "OFFLINE"]
+          },
+          "is_stale": { "type": "boolean" },
+          "provider_id": { "type": "string" },
+          "game_id": { "type": "string" },
+          "strategy_name": { "type": "string" },
+          "execution_mode": { "type": "string", "enum": ["REAL", "PAPER"] },
+          "current_step": { "type": "integer" },
+          "max_steps": { "type": "integer" },
+          "live_balance": { "type": "string", "format": "decimal" },
+          "session_profit": { "type": "string", "format": "decimal" },
+          "open_tabs_count": { "type": "integer" },
+          "last_event_text": { "type": "string" },
+          "last_heartbeat_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AdminFleetResponse": {
+        "type": "object",
+        "properties": {
+          "summary": {
+            "type": "object",
+            "properties": {
+              "total_sessions": { "type": "integer" },
+              "running": { "type": "integer" },
+              "online_idle": { "type": "integer" },
+              "paused": { "type": "integer" },
+              "desync_hold": { "type": "integer" },
+              "error": { "type": "integer" },
+              "offline": { "type": "integer" },
+              "active_seats": { "type": "integer" },
+              "max_seats": { "type": "integer" },
+              "fleet_session_profit": { "type": "string", "format": "decimal" }
+            }
+          },
+          "sessions": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/BotLiveSession" }
+          },
+          "server_time": { "type": "string", "format": "date-time" }
+        }
+      },
+      "RemoteCommandRequest": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "enum": ["REMOTE_PAUSE", "REMOTE_EMERGENCY_STOP", "PUSH_OTA_SELECTOR", "FORCE_LOGOUT"]
+          },
+          "payload_json": { "type": "object", "additionalProperties": true }
+        },
+        "required": ["command"]
+      },
+      "RemoteCommandLogResponse": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "issued_by_username": { "type": "string" },
+          "device_uuid": { "type": "string" },
+          "command": { "type": "string" },
+          "payload_json": { "type": "object", "additionalProperties": true },
+          "acknowledged": { "type": "boolean" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "tokens_blacklisted": { "type": "integer" }
+        }
+      },
+      "AdminUserDetailResponse": {
+        "type": "object",
+        "properties": {
+          "user": { "type": "object", "additionalProperties": true },
+          "subscription": { "nullable": true, "allOf": [{ "$ref": "#/components/schemas/SubscriptionSummary" }] },
+          "devices": { "type": "array", "items": { "$ref": "#/components/schemas/UserDevice" } },
+          "live_sessions": { "type": "array", "items": { "$ref": "#/components/schemas/BotLiveSession" } },
+          "targets": { "type": "array", "items": { "$ref": "#/components/schemas/CloudTargetSync" } },
+          "target_splits": { "type": "array", "items": { "$ref": "#/components/schemas/CloudTargetSplitSync" } },
+          "strategies": { "type": "array", "items": { "$ref": "#/components/schemas/CloudStrategySync" } },
+          "recent_ledger": { "type": "array", "items": { "$ref": "#/components/schemas/CloudBetLedgerSync" } },
+          "private_files": { "type": "array", "items": { "$ref": "#/components/schemas/UserPrivateFile" } },
+          "recent_commands": { "type": "array", "items": { "$ref": "#/components/schemas/RemoteCommandLogResponse" } }
+        }
+      },
+      "AdminAnalyticsOverviewResponse": {
+        "type": "object",
+        "properties": {
+          "window_days": { "type": "integer" },
+          "execution_mode": { "type": "string" },
+          "active_seats": { "type": "integer" },
+          "max_seats": { "type": "integer" },
+          "total_bets": { "type": "integer" },
+          "wins": { "type": "integer" },
+          "losses": { "type": "integer" },
+          "win_rate_pct": { "type": "number" },
+          "total_staked": { "type": "string", "format": "decimal" },
+          "net_pnl": { "type": "string", "format": "decimal" },
+          "roi_pct": { "type": "number" },
+          "max_drawdown": { "type": "string", "format": "decimal" },
+          "by_provider": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "provider_id": { "type": "string" },
+                "bets": { "type": "integer" },
+                "wins": { "type": "integer" },
+                "win_rate_pct": { "type": "number" },
+                "total_staked": { "type": "string" },
+                "net_pnl": { "type": "string" },
+                "roi_pct": { "type": "number" }
+              }
+            }
+          },
+          "daily_pnl": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "date": { "type": "string" },
+                "bets": { "type": "integer" },
+                "wins": { "type": "integer" },
+                "net_pnl": { "type": "number" },
+                "cumulative_pnl": { "type": "number" }
+              }
+            }
+          },
+          "monthly_heatmap": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "date": { "type": "string" },
+                "bets": { "type": "integer" },
+                "net_pnl": { "type": "number" },
+                "status": { "type": "string", "enum": ["HIT", "MISS", "FLAT", "NONE"] }
+              }
+            }
+          }
+        }
       }
     }
   }

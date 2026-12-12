@@ -220,3 +220,7 @@ UNFOLD = {
 MAX_SUBSCRIBER_SEATS = int(os.environ.get("MAX_SUBSCRIBER_SEATS", "100"))
 PROVISIONING_KEY = os.environ.get("PROVISIONING_KEY", "")
 ENTITLEMENT_SIGNING_SECRET = os.environ.get("ENTITLEMENT_SIGNING_SECRET") or SECRET_KEY
+
+# Real-Time Relay (Ably REST on cPanel WSGI | 'channels' on VPS | 'noop' in tests)
+REALTIME_DRIVER = os.environ.get("REALTIME_DRIVER", "noop").lower()
+ABLY_API_KEY = os.environ.get("ABLY_API_KEY", "")
