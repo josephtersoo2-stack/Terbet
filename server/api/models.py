@@ -405,3 +405,174 @@ class RemoteCommandLog(models.Model):
 
     def __str__(self) -> str:
         return f"{self.command} -> {self.target_device.device_uuid}"
+
+
+class AiPromptConfig(models.Model):
+    """Singleton-style live configuration editable in Django Unfold without redeploying."""
+
+    name = models.CharField(max_length=64, unique=True, default="default")
+    is_active = models.BooleanField(default=True, db_index=True)
+
+    # Multi-Provider Model Routing (format: 'google:<model>', 'openrouter:<org/model>', or 'tokenrouter:<org/model>')
+    prefer_free_models = models.BooleanField(
+        default=False,
+        help_text="When enabled, route to the free fallback model first ($0.00) before paid providers.",
+    )
+    fast_decision_primary = models.CharField(
+        max_length=128,
+        default="google:gemini-2.5-flash",
+    )
+    fast_decision_fallback = models.CharField(
+        max_length=128,
+        default="openrouter:google/gemini-2.5-flash",
+    )
+    fast_decision_free_fallback = models.CharField(
+        max_length=128,
+        blank=True,
+        default="tokenrouter:z-ai/glm-5.3-free",
+    )
+    vision_navigator_primary = models.CharField(
+        max_length=128,
+        default="google:gemini-2.5-flash",
+    )
+    vision_navigator_fallback = models.CharField(
+        max_length=128,
+        default="openrouter:google/gemini-2.5-flash",
+    )
+    vision_navigator_free_fallback = models.CharField(
+        max_length=128,
+        blank=True,
+        default="openrouter:openrouter/free",
+    )
+    planner_primary = models.CharField(
+        max_length=128,
+        default="google:gemini-2.5-pro",
+    )
+    planner_fallback = models.CharField(
+        max_length=128,
+        default="openrouter:google/gemini-2.5-pro",
+    )
+    planner_free_fallback = models.CharField(
+        max_length=128,
+        blank=True,
+        default="tokenrouter:deepseek/deepseek-v4.1-flash-1017-free",
+    )
+
+    # Editable System Prompts
+    planner_system_prompt = models.TextField(
+        default=(
+            "You are TerBet's risk-first portfolio planner. Propose realistic, bankroll-safe "
+            "daily targets and game splits using only the subscriber's available strategies "
+            "and wallets. Never exceed the configured maximum wallet risk percentage."
+        ),
+    )
+    decision_system_prompt = models.TextField(
+        default=(
+            "You are TerBet's mid-game strategy orchestrator. Analyze open tabs, recent "
+            "crash multipliers, episodic memory, and user steering notes to choose the safest "
+            "next MidGameAction. Prefer HOLD over unnecessary tab switching."
+        ),
+    )
+    vision_system_prompt = models.TextField(
+        default=(
+            "You are TerBet's visual lobby navigator. Inspect the screenshot to reach the "
+            "requested crash game or dismiss promo popups. Return normalized 0..1000 "
+            "coordinates and abort immediately if login or captcha is required."
+        ),
+    )
+
+    # Global Safety Defaults
+    min_dwell_rounds_before_switch = models.PositiveSmallIntegerField(default=10)
+    max_wallet_risk_percent = models.PositiveSmallIntegerField(default=30)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "AI prompt config"
+        verbose_name_plural = "AI prompt configs"
+
+    def save(self, *args, **kwargs):
+        if self.is_active:
+            qs = AiPromptConfig.objects.filter(is_active=True)
+            if self.pk is not None:
+                qs = qs.exclude(pk=self.pk)
+            qs.update(is_active=False)
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        badge = "ACTIVE" if self.is_active else "INACTIVE"
+        return f"AiPromptConfig({self.name}) [{badge}]"
+
+
+class AiDecisionLog(models.Model):
+    """Full audit trail of every AI call, token usage, exact USD cost, and risk-validator outcome."""
+
+    TASK_CHOICES = [
+        ("PLAN", "Goal Planner"),
+        ("DECIDE", "Mid-Game Decision"),
+        ("VISION", "Vision Navigator"),
+        ("CHAT", "Agent Chat"),
+    ]
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="ai_logs",
+    )
+    task_type = models.CharField(
+        max_length=16,
+        choices=TASK_CHOICES,
+        db_index=True,
+    )
+    model_used = models.CharField(max_length=128)
+    input_summary_json = models.JSONField(default=dict)
+    raw_action_json = models.JSONField(default=dict)
+    final_action_json = models.JSONField(default=dict)
+    was_blocked_by_risk_policy = models.BooleanField(default=False, db_index=True)
+    risk_block_reason = models.CharField(max_length=255, blank=True, default="")
+    prompt_tokens = models.PositiveIntegerField(default=0)
+    completion_tokens = models.PositiveIntegerField(default=0)
+    estimated_cost_usd = models.DecimalField(
+        max_digits=10,
+        decimal_places=6,
+        default=Decimal("0.000000"),
+    )
+    latency_ms = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        verbose_name = "AI decision log"
+        verbose_name_plural = "AI decision logs"
+
+    def __str__(self) -> str:
+        blocked = " [BLOCKED]" if self.was_blocked_by_risk_policy else ""
+        return f"{self.user.username} • {self.task_type} ({self.model_used}){blocked}"
+
+
+class AiEpisodicMemory(models.Model):
+    """Stores the last N agent decisions & their actual Naira outcome to prevent flip-flopping."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="ai_memories",
+    )
+    tab_id = models.CharField(max_length=64, blank=True, default="")
+    action_command = models.CharField(max_length=32)
+    reason = models.CharField(max_length=255)
+    outcome_pnl_ngn = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    rounds_elapsed_after = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        verbose_name = "AI episodic memory"
+        verbose_name_plural = "AI episodic memories"
+
+    def __str__(self) -> str:
+        return f"{self.user.username} • {self.action_command} ({self.tab_id or 'global'})"
+

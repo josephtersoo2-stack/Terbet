@@ -190,7 +190,7 @@ SIMPLE_JWT = {
 SPECTACULAR_SETTINGS = {
     "TITLE": "TerBet SaaS API",
     "DESCRIPTION": "Authoritative API contract for TerBet Android App & React Admin Console.",
-    "VERSION": "1.0.0",
+    "VERSION": "1.2.0",
     "SERVE_INCLUDE_SCHEMA": False,
 }
 
@@ -224,3 +224,14 @@ ENTITLEMENT_SIGNING_SECRET = os.environ.get("ENTITLEMENT_SIGNING_SECRET") or SEC
 # Real-Time Relay (Ably REST on cPanel WSGI | 'channels' on VPS | 'noop' in tests)
 REALTIME_DRIVER = os.environ.get("REALTIME_DRIVER", "noop").lower()
 ABLY_API_KEY = os.environ.get("ABLY_API_KEY", "")
+
+# Locked AI Providers (Phase 6C — Direct Gemini API + OpenRouter + TokenRouter)
+GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "")
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+OPENROUTER_APP_URL = os.environ.get("OPENROUTER_APP_URL", "https://api.tersoo.name.ng")
+TOKENROUTER_API_KEY = os.environ.get("TOKENROUTER_API_KEY", "")
+TOKENROUTER_BASE_URL = os.environ.get(
+    "TOKENROUTER_BASE_URL",
+    "https://api.tokenrouter.com/v1",
+)
+AGENT_HTTP_TIMEOUT_SECONDS = float(os.environ.get("AGENT_HTTP_TIMEOUT_SECONDS", "25.0"))

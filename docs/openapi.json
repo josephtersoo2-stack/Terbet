@@ -2,8 +2,8 @@
   "openapi": "3.0.3",
   "info": {
     "title": "TerBet SaaS API",
-    "version": "1.1.0",
-    "description": "Authoritative API contract for TerBet Android App & React Admin Console (Phases 6A + 6B)."
+    "version": "1.2.0",
+    "description": "Authoritative API contract for TerBet Android App & React Admin Console (Phases 6A + 6B + 6C)."
   },
   "servers": [
     {
@@ -683,6 +683,267 @@
           "403": { "description": "Staff only" }
         }
       }
+    },
+    "/terbet-api/v1/agent/plan/": {
+      "post": {
+        "operationId": "agent_plan_create",
+        "summary": "Generate a bankroll-safe TargetPlanProposal via GoalPlannerAgent",
+        "tags": ["agent"],
+        "security": [{ "jwtAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/GoalPlanRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Validated TargetPlanProposal with usage and quota telemetry",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AgentPlanResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid payload",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "429": {
+            "description": "Daily AI call or USD quota cap exceeded",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/QuotaExceededResponse" }
+              }
+            }
+          },
+          "503": {
+            "description": "AI provider unavailable or unconfigured",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/terbet-api/v1/agent/decide/": {
+      "post": {
+        "operationId": "agent_decide_create",
+        "summary": "Evaluate WorldStateSnapshot and return a risk-validated MidGameAction",
+        "tags": ["agent"],
+        "security": [{ "jwtAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WorldStateSnapshot" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Validated MidGameAction after non-bypassable HardRiskValidator",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AgentDecideResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid WorldStateSnapshot payload",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "429": {
+            "description": "Daily AI call or USD quota cap exceeded",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/QuotaExceededResponse" }
+              }
+            }
+          },
+          "503": {
+            "description": "AI provider unavailable",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/terbet-api/v1/agent/vision/": {
+      "post": {
+        "operationId": "agent_vision_create",
+        "summary": "Analyze a compressed lobby screenshot (<= 400KB) and return a normalized VisionAction",
+        "tags": ["agent"],
+        "security": [{ "jwtAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["screenshot", "target_game", "provider_id"],
+                "properties": {
+                  "screenshot": { "type": "string", "format": "binary" },
+                  "target_game": { "type": "string" },
+                  "provider_id": { "type": "string" },
+                  "step_index": { "type": "integer", "minimum": 0, "maximum": 100, "default": 0 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Normalized 0..1000 VisionAction",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AgentVisionResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid image signature, > 400KB upload, or missing fields",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "429": {
+            "description": "Daily AI call or USD quota cap exceeded",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/QuotaExceededResponse" }
+              }
+            }
+          },
+          "503": {
+            "description": "AI provider unavailable",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/terbet-api/v1/agent/chat/": {
+      "post": {
+        "operationId": "agent_chat_create",
+        "summary": "Chat with the TerBet AI orchestrator for natural-language steering and explanations",
+        "tags": ["agent"],
+        "security": [{ "jwtAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/AgentChatRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Natural-language reply with optional steering note and suggested action",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AgentChatApiResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid chat request",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "429": {
+            "description": "Daily AI call or USD quota cap exceeded",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/QuotaExceededResponse" }
+              }
+            }
+          },
+          "503": {
+            "description": "AI provider unavailable",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/terbet-api/v1/agent/quota/": {
+      "get": {
+        "operationId": "agent_quota_retrieve",
+        "summary": "Return today's AI call count and USD spend against subscription plan caps",
+        "tags": ["agent"],
+        "security": [{ "jwtAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Subscriber AI quota status",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AgentQuotaStatus" }
+              }
+            }
+          },
+          "403": {
+            "description": "Active subscription required",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/terbet-api/v1/agent/models/": {
+      "get": {
+        "operationId": "agent_models_retrieve",
+        "summary": "Return configured AI providers (Gemini, OpenRouter, TokenRouter), active routing, and free models",
+        "tags": ["agent"],
+        "security": [{ "jwtAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Supported AI provider status and free/paid model catalog",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AgentModelCatalog" }
+              }
+            }
+          },
+          "403": {
+            "description": "Active subscription required",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1229,6 +1490,295 @@
                 "status": { "type": "string", "enum": ["HIT", "MISS", "FLAT", "NONE"] }
               }
             }
+          }
+        }
+      },
+      "AgentUsageMetrics": {
+        "type": "object",
+        "properties": {
+          "prompt_tokens": { "type": "integer" },
+          "completion_tokens": { "type": "integer" },
+          "estimated_cost_usd": { "type": "string" }
+        }
+      },
+      "AgentQuotaStatus": {
+        "type": "object",
+        "properties": {
+          "plan_name": { "type": "string" },
+          "daily_call_limit": { "type": "integer" },
+          "calls_used_today": { "type": "integer" },
+          "calls_remaining_today": { "type": "integer" },
+          "daily_usd_cap_usd": { "type": "string" },
+          "usd_spent_today_usd": { "type": "string" },
+          "usd_remaining_today_usd": { "type": "string" },
+          "reset_date": { "type": "string", "format": "date" },
+          "cache_backend_healthy": { "type": "boolean" }
+        }
+      },
+      "QuotaExceededResponse": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "detail": { "type": "string" },
+          "quota": { "$ref": "#/components/schemas/AgentQuotaStatus" }
+        }
+      },
+      "GoalPlanRequest": {
+        "type": "object",
+        "required": ["prompt"],
+        "properties": {
+          "prompt": { "type": "string" },
+          "wallet_balances": {
+            "type": "object",
+            "additionalProperties": { "type": "number" }
+          },
+          "auto_apply": { "type": "boolean", "default": false },
+          "autonomy_mode": {
+            "type": "string",
+            "enum": ["COPILOT", "SUPERVISED", "FULL_AUTOPILOT"],
+            "default": "COPILOT"
+          }
+        }
+      },
+      "PlannedGameSplit": {
+        "type": "object",
+        "required": ["provider_id", "game_id", "strategy_id", "allocated_amount_ngn", "rationale"],
+        "properties": {
+          "provider_id": { "type": "string" },
+          "game_id": { "type": "string" },
+          "strategy_id": { "type": "string" },
+          "allocated_amount_ngn": { "type": "number" },
+          "rationale": { "type": "string" }
+        }
+      },
+      "TargetPlanProposal": {
+        "type": "object",
+        "required": [
+          "total_target_ngn",
+          "days",
+          "daily_target_ngn",
+          "recommended_daily_stop_loss_ngn",
+          "splits",
+          "summary_message"
+        ],
+        "properties": {
+          "total_target_ngn": { "type": "number" },
+          "days": { "type": "integer", "minimum": 1, "maximum": 31 },
+          "daily_target_ngn": { "type": "number" },
+          "recommended_daily_stop_loss_ngn": { "type": "number" },
+          "splits": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PlannedGameSplit" }
+          },
+          "summary_message": { "type": "string" }
+        }
+      },
+      "AgentPlanResponse": {
+        "type": "object",
+        "properties": {
+          "proposal": { "$ref": "#/components/schemas/TargetPlanProposal" },
+          "was_adjusted_by_risk_policy": { "type": "boolean" },
+          "risk_adjustment_reason": { "type": "string" },
+          "applied_target_id": { "type": "string", "nullable": true },
+          "decision_log_id": { "type": "string", "format": "uuid" },
+          "model_used": { "type": "string" },
+          "latency_ms": { "type": "integer" },
+          "usage": { "$ref": "#/components/schemas/AgentUsageMetrics" },
+          "quota": { "$ref": "#/components/schemas/AgentQuotaStatus" }
+        }
+      },
+      "TabScoutState": {
+        "type": "object",
+        "required": [
+          "tab_id",
+          "provider_id",
+          "game_id",
+          "is_active_staking",
+          "is_running",
+          "has_in_flight_bet",
+          "current_step",
+          "max_steps",
+          "rounds_since_last_switch",
+          "live_balance_ngn",
+          "split_remaining_ngn",
+          "assigned_strategy_id",
+          "recent_multipliers",
+          "cold_1x_count_last_10",
+          "trigger_proximity_score"
+        ],
+        "properties": {
+          "tab_id": { "type": "string" },
+          "provider_id": { "type": "string" },
+          "game_id": { "type": "string" },
+          "is_active_staking": { "type": "boolean" },
+          "is_running": { "type": "boolean" },
+          "has_in_flight_bet": { "type": "boolean" },
+          "current_step": { "type": "integer", "minimum": 1 },
+          "max_steps": { "type": "integer", "minimum": 1 },
+          "rounds_since_last_switch": { "type": "integer", "minimum": 0 },
+          "live_balance_ngn": { "type": "number" },
+          "split_remaining_ngn": { "type": "number" },
+          "assigned_strategy_id": { "type": "string" },
+          "recent_multipliers": { "type": "array", "items": { "type": "number" } },
+          "cold_1x_count_last_10": { "type": "integer", "minimum": 0 },
+          "trigger_proximity_score": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      },
+      "WorldStateSnapshot": {
+        "type": "object",
+        "required": [
+          "autonomy_mode",
+          "daily_target_ngn",
+          "daily_current_pnl_ngn",
+          "global_daily_stop_loss_ngn",
+          "open_tabs",
+          "available_strategy_ids"
+        ],
+        "properties": {
+          "autonomy_mode": {
+            "type": "string",
+            "enum": ["COPILOT", "SUPERVISED", "FULL_AUTOPILOT"]
+          },
+          "daily_target_ngn": { "type": "number" },
+          "daily_current_pnl_ngn": { "type": "number" },
+          "global_daily_stop_loss_ngn": { "type": "number" },
+          "martingale_switch_policy": {
+            "type": "string",
+            "enum": ["FINISH_RECOVERY", "PARK_STEP", "CUT_LOSS"],
+            "default": "FINISH_RECOVERY"
+          },
+          "open_tabs": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/TabScoutState" }
+          },
+          "available_strategy_ids": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "user_steering_note": { "type": "string", "nullable": true }
+        }
+      },
+      "MidGameAction": {
+        "type": "object",
+        "required": ["command", "reason"],
+        "properties": {
+          "command": {
+            "type": "string",
+            "enum": [
+              "SWITCH_TAB",
+              "ASSIGN_STRATEGY",
+              "ADJUST_PARAMS",
+              "PAUSE_TAB",
+              "RESUME_TAB",
+              "HOLD"
+            ]
+          },
+          "tab_id": { "type": "string" },
+          "from_tab_id": { "type": "string" },
+          "to_tab_id": { "type": "string" },
+          "strategy_id": { "type": "string" },
+          "target_odds": { "type": "number", "nullable": true },
+          "wait_below_rounds": { "type": "integer", "nullable": true },
+          "loss_cooldown_rounds": { "type": "integer", "nullable": true },
+          "cooldown_rounds": { "type": "integer" },
+          "reason": { "type": "string" }
+        }
+      },
+      "AgentDecideResponse": {
+        "type": "object",
+        "properties": {
+          "action": { "$ref": "#/components/schemas/MidGameAction" },
+          "raw_action": { "$ref": "#/components/schemas/MidGameAction" },
+          "was_blocked_by_risk_policy": { "type": "boolean" },
+          "risk_block_reason": { "type": "string" },
+          "decision_log_id": { "type": "string", "format": "uuid" },
+          "model_used": { "type": "string" },
+          "latency_ms": { "type": "integer" },
+          "usage": { "$ref": "#/components/schemas/AgentUsageMetrics" },
+          "quota": { "$ref": "#/components/schemas/AgentQuotaStatus" }
+        }
+      },
+      "VisionAction": {
+        "type": "object",
+        "required": ["action", "reason"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["TAP", "SCROLL", "TYPE", "WAIT", "GAME_READY", "ABORT_NEEDS_USER"]
+          },
+          "x_norm": { "type": "integer", "minimum": 0, "maximum": 1000, "nullable": true },
+          "y_norm": { "type": "integer", "minimum": 0, "maximum": 1000, "nullable": true },
+          "scroll_direction": { "type": "string", "enum": ["UP", "DOWN"], "nullable": true },
+          "text_to_type": { "type": "string", "nullable": true },
+          "detected_blocker": {
+            "type": "string",
+            "enum": ["NONE", "PROMO_POPUP", "LOGIN_REQUIRED", "CAPTCHA"],
+            "nullable": true
+          },
+          "reason": { "type": "string" }
+        }
+      },
+      "AgentVisionResponse": {
+        "type": "object",
+        "properties": {
+          "vision_action": { "$ref": "#/components/schemas/VisionAction" },
+          "decision_log_id": { "type": "string", "format": "uuid" },
+          "model_used": { "type": "string" },
+          "latency_ms": { "type": "integer" },
+          "usage": { "$ref": "#/components/schemas/AgentUsageMetrics" },
+          "quota": { "$ref": "#/components/schemas/AgentQuotaStatus" }
+        }
+      },
+      "AgentChatRequest": {
+        "type": "object",
+        "required": ["message"],
+        "properties": {
+          "message": { "type": "string" },
+          "tab_id": { "type": "string", "nullable": true },
+          "autonomy_mode": {
+            "type": "string",
+            "enum": ["COPILOT", "SUPERVISED", "FULL_AUTOPILOT"],
+            "default": "COPILOT"
+          }
+        }
+      },
+      "AgentChatApiResponse": {
+        "type": "object",
+        "properties": {
+          "reply": { "type": "string" },
+          "steering_note": { "type": "string", "nullable": true },
+          "suggested_action": { "$ref": "#/components/schemas/MidGameAction", "nullable": true },
+          "decision_log_id": { "type": "string", "format": "uuid" },
+          "model_used": { "type": "string" },
+          "latency_ms": { "type": "integer" },
+          "usage": { "$ref": "#/components/schemas/AgentUsageMetrics" },
+          "quota": { "$ref": "#/components/schemas/AgentQuotaStatus" }
+        }
+      },
+      "AgentModelEntry": {
+        "type": "object",
+        "properties": {
+          "spec": { "type": "string" },
+          "provider": { "type": "string", "enum": ["google", "openrouter", "tokenrouter"] },
+          "tier": { "type": "string" },
+          "is_free": { "type": "boolean" },
+          "supports_vision": { "type": "boolean" },
+          "notes": { "type": "string" }
+        }
+      },
+      "AgentModelCatalog": {
+        "type": "object",
+        "properties": {
+          "prefer_free_models": { "type": "boolean" },
+          "providers": { "type": "object" },
+          "active_routing": { "type": "object" },
+          "free_models": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/AgentModelEntry" }
+          },
+          "paid_models": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/AgentModelEntry" }
           }
         }
       }

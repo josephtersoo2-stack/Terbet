@@ -9,6 +9,14 @@ from api.views.admin_api import (
     AdminRealtimeHealthView,
     AdminUserDetailView,
 )
+from api.views.agent import (
+    AgentChatView,
+    AgentDecideView,
+    AgentModelsView,
+    AgentPlanView,
+    AgentQuotaView,
+    AgentVisionView,
+)
 from api.views.auth import LoginView, MeView, RefreshView
 from api.views.files import (
     UserPrivateFileDownloadDeleteView,
@@ -76,4 +84,11 @@ urlpatterns = [
         AdminAnalyticsCsvExportView.as_view(),
         name="admin-analytics-export-csv",
     ),
+    # Phase 6C: Autonomous Backend AI Agent Harness
+    path("agent/plan/", AgentPlanView.as_view(), name="agent-plan"),
+    path("agent/decide/", AgentDecideView.as_view(), name="agent-decide"),
+    path("agent/vision/", AgentVisionView.as_view(), name="agent-vision"),
+    path("agent/chat/", AgentChatView.as_view(), name="agent-chat"),
+    path("agent/quota/", AgentQuotaView.as_view(), name="agent-quota"),
+    path("agent/models/", AgentModelsView.as_view(), name="agent-models"),
 ]

@@ -7,6 +7,9 @@ from unfold.admin import ModelAdmin
 
 from api.models import (
     OTA_SELECTOR_CACHE_KEY,
+    AiDecisionLog,
+    AiEpisodicMemory,
+    AiPromptConfig,
     AppRelease,
     BotLiveSession,
     CloudBetLedger,
@@ -388,3 +391,117 @@ class RemoteCommandLogAdmin(ModelAdmin):
     list_filter = ("command", "acknowledged")
     search_fields = ("target_device__device_uuid", "target_device__user__username", "issued_by__username")
     readonly_fields = ("id", "created_at")
+
+
+@admin.register(AiPromptConfig)
+class AiPromptConfigAdmin(ModelAdmin):
+    list_display = (
+        "name",
+        "is_active",
+        "prefer_free_models",
+        "fast_decision_primary",
+        "fast_decision_free_fallback",
+        "planner_primary",
+        "min_dwell_rounds_before_switch",
+        "max_wallet_risk_percent",
+        "updated_at",
+    )
+    list_filter = ("is_active", "prefer_free_models")
+    search_fields = (
+        "name",
+        "fast_decision_primary",
+        "fast_decision_free_fallback",
+        "planner_primary",
+        "planner_free_fallback",
+    )
+    readonly_fields = ("updated_at",)
+    fieldsets = (
+        (
+            "Activation & Cost Mode",
+            {"fields": ("name", "is_active", "prefer_free_models", "updated_at")},
+        ),
+        (
+            "Multi-Provider Routing (google:<model> | openrouter:<org/model> | tokenrouter:<org/model>)",
+            {
+                "description": (
+                    "Supported free model specs ($0.00): "
+                    "tokenrouter:z-ai/glm-5.3-free, "
+                    "tokenrouter:deepseek/deepseek-v4.1-flash-1017-free, "
+                    "tokenrouter:deepseek/deepseek-v4-pro-0813-free, "
+                    "tokenrouter:qwen/qwen3.8-max-free, "
+                    "tokenrouter:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free, "
+                    "openrouter:openrouter/free."
+                ),
+                "fields": (
+                    "fast_decision_primary",
+                    "fast_decision_fallback",
+                    "fast_decision_free_fallback",
+                    "vision_navigator_primary",
+                    "vision_navigator_fallback",
+                    "vision_navigator_free_fallback",
+                    "planner_primary",
+                    "planner_fallback",
+                    "planner_free_fallback",
+                ),
+            },
+        ),
+        (
+            "System Prompts",
+            {
+                "fields": (
+                    "planner_system_prompt",
+                    "decision_system_prompt",
+                    "vision_system_prompt",
+                )
+            },
+        ),
+        (
+            "Global Safety Defaults",
+            {
+                "fields": (
+                    "min_dwell_rounds_before_switch",
+                    "max_wallet_risk_percent",
+                )
+            },
+        ),
+    )
+
+
+@admin.register(AiDecisionLog)
+class AiDecisionLogAdmin(ModelAdmin):
+    list_display = (
+        "created_at",
+        "user",
+        "task_type",
+        "model_used",
+        "was_blocked_by_risk_policy",
+        "prompt_tokens",
+        "completion_tokens",
+        "estimated_cost_usd",
+        "latency_ms",
+    )
+    list_filter = ("task_type", "was_blocked_by_risk_policy", "model_used")
+    search_fields = ("user__username", "model_used", "risk_block_reason", "id")
+    readonly_fields = [field.name for field in AiDecisionLog._meta.fields]
+
+    def has_add_permission(self, request) -> bool:
+        return False
+
+    def has_change_permission(self, request, obj=None) -> bool:
+        return False
+
+
+@admin.register(AiEpisodicMemory)
+class AiEpisodicMemoryAdmin(ModelAdmin):
+    list_display = (
+        "created_at",
+        "user",
+        "tab_id",
+        "action_command",
+        "outcome_pnl_ngn",
+        "rounds_elapsed_after",
+    )
+    list_filter = ("action_command",)
+    search_fields = ("user__username", "tab_id", "action_command", "reason")
+    readonly_fields = ("id", "created_at")
+
