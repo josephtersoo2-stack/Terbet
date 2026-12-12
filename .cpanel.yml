@@ -1,0 +1,8 @@
+---
+deployment:
+  tasks:
+    - export DEPLOYPATH=/home/tersoona/terbet-api
+    - export VENV=/home/tersoona/virtualenv/terbet-api/3.12/bin/activate
+    - mkdir -p "$DEPLOYPATH" /home/tersoona/terbet-private-media
+    - rsync -av --delete --exclude='.env' --exclude='__pycache__/' --exclude='*.pyc' --exclude='db.sqlite3' --exclude='staticfiles/' --exclude='private_media/' --exclude='tmp/' server/ "$DEPLOYPATH/"
+    - /bin/bash -lc "source '$VENV' && cd '$DEPLOYPATH' && pip install -r requirements.txt --quiet && python manage.py migrate --noinput && python manage.py collectstatic --noinput && mkdir -p tmp && touch tmp/restart.txt"

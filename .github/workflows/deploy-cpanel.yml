@@ -6,6 +6,7 @@ on:
     paths:
       - "server/**"
       - ".github/workflows/deploy-cpanel.yml"
+      - ".cpanel.yml"
   workflow_dispatch:
 
 jobs:
@@ -32,22 +33,38 @@ jobs:
           pytest -v
 
       - name: Setup SSH Key for cPanel
+        env:
+          CPANEL_HOST: ${{ secrets.CPANEL_HOST }}
+          CPANEL_SSH_KEY: ${{ secrets.CPANEL_SSH_KEY }}
+          CPANEL_SSH_PORT: ${{ secrets.CPANEL_SSH_PORT }}
         run: |
-          if [ -z "${{ secrets.CPANEL_HOST }}" ] || [ -z "${{ secrets.CPANEL_SSH_KEY }}" ]; then
-            echo "cPanel SSH secrets are not configured yet. Skipping deployment step."
+          if [ -z "$CPANEL_HOST" ] || [ -z "$CPANEL_SSH_KEY" ]; then
+            echo "cPanel SSH secrets are not configured. Skipping SSH deploy (use cPanel Git Version Control or set SSH secrets)."
             echo "SKIP_DEPLOY=true" >> "$GITHUB_ENV"
             exit 0
           fi
+          PORT="${CPANEL_SSH_PORT:-22}"
           mkdir -p ~/.ssh
-          printf '%s\n' "${{ secrets.CPANEL_SSH_KEY }}" > ~/.ssh/deploy_key
+          printf '%s\n' "$CPANEL_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -p "${{ secrets.CPANEL_SSH_PORT }}" "${{ secrets.CPANEL_HOST }}" >> ~/.ssh/known_hosts
+          if ! ssh-keyscan -T 10 -p "$PORT" "$CPANEL_HOST" > ~/.ssh/known_hosts 2>~/.ssh/keyscan.err || [ ! -s ~/.ssh/known_hosts ]; then
+            echo "ERROR: Could not reach SSH on port $PORT (host refused or blocked connection)."
+            cat ~/.ssh/keyscan.err || true
+            echo "Ask your host (Harmonweb) for the exact SSH port & ensure external SSH is enabled, OR remove CPANEL_HOST secret and deploy via cPanel Git Version Control."
+            exit 1
+          fi
 
       - name: Sync server/ to cPanel ~/terbet-api/ (Preserve .env & staticfiles)
         if: env.SKIP_DEPLOY != 'true'
+        env:
+          CPANEL_HOST: ${{ secrets.CPANEL_HOST }}
+          CPANEL_USER: ${{ secrets.CPANEL_USER }}
+          CPANEL_APP_DIR: ${{ secrets.CPANEL_APP_DIR }}
+          CPANEL_SSH_PORT: ${{ secrets.CPANEL_SSH_PORT }}
         run: |
+          PORT="${CPANEL_SSH_PORT:-22}"
           rsync -avz --delete \
-            -e "ssh -i ~/.ssh/deploy_key -p ${{ secrets.CPANEL_SSH_PORT }}" \
+            -e "ssh -i ~/.ssh/deploy_key -p $PORT" \
             --exclude='.env' \
             --exclude='__pycache__/' \
             --exclude='*.pyc' \
@@ -55,18 +72,17 @@ jobs:
             --exclude='staticfiles/' \
             --exclude='private_media/' \
             --exclude='tmp/' \
-            ./server/ "${{ secrets.CPANEL_USER }}@${{ secrets.CPANEL_HOST }}:${{ secrets.CPANEL_APP_DIR }}/"
+            ./server/ "${CPANEL_USER}@${CPANEL_HOST}:${CPANEL_APP_DIR}/"
 
       - name: Install Packages, Migrate DB, Collect Static & Restart Passenger
         if: env.SKIP_DEPLOY != 'true'
+        env:
+          CPANEL_HOST: ${{ secrets.CPANEL_HOST }}
+          CPANEL_USER: ${{ secrets.CPANEL_USER }}
+          CPANEL_APP_DIR: ${{ secrets.CPANEL_APP_DIR }}
+          CPANEL_VENV_ACTIVATE: ${{ secrets.CPANEL_VENV_ACTIVATE }}
+          CPANEL_SSH_PORT: ${{ secrets.CPANEL_SSH_PORT }}
         run: |
-          ssh -i ~/.ssh/deploy_key -p "${{ secrets.CPANEL_SSH_PORT }}" "${{ secrets.CPANEL_USER }}@${{ secrets.CPANEL_HOST }}" "
-            set -e
-            cd '${{ secrets.CPANEL_APP_DIR }}' &&
-            source '${{ secrets.CPANEL_VENV_ACTIVATE }}' &&
-            pip install -r requirements.txt --quiet &&
-            python manage.py migrate --noinput &&
-            python manage.py collectstatic --noinput &&
-            mkdir -p tmp &&
-            touch tmp/restart.txt
-          "
+          PORT="${CPANEL_SSH_PORT:-22}"
+          ssh -i ~/.ssh/deploy_key -p "$PORT" "${CPANEL_USER}@${CPANEL_HOST}" \
+            "set -e && cd '${CPANEL_APP_DIR}' && source '${CPANEL_VENV_ACTIVATE}' && pip install -r requirements.txt --quiet && python manage.py migrate --noinput && python manage.py collectstatic --noinput && mkdir -p tmp && touch tmp/restart.txt"
