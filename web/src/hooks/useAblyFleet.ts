@@ -57,10 +57,15 @@ export function useAblyFleet(enabled: boolean) {
   const [connectionState, setConnectionState] =
     useState<RelayConnectionState>('disconnected');
   const [lastEvent, setLastEvent] = useState<LiveEventNotification | null>(null);
+  const [lastError, setLastError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+
+  const reconnect = () => setRetryNonce((n) => n + 1);
 
   useEffect(() => {
     if (!enabled) {
       setConnectionState('disconnected');
+      setLastError(null);
       return;
     }
 
@@ -68,6 +73,7 @@ export function useAblyFleet(enabled: boolean) {
     let client: Ably.Realtime | null = null;
 
     setConnectionState('connecting');
+    setLastError(null);
 
     const realtime = new Ably.Realtime({
       autoConnect: true,
@@ -75,13 +81,18 @@ export function useAblyFleet(enabled: boolean) {
         try {
           const tokenRequest = await fetchRealtimeTokenRequest();
           if (tokenRequest && (tokenRequest as { mock?: boolean }).mock) {
-            if (!cancelled) setConnectionState('standby');
+            if (!cancelled) {
+              setConnectionState('standby');
+              setLastError('Server is in standby polling mode (ABLY_API_KEY not active).');
+            }
             callback('Ably API key not configured on server (standby polling mode).', null);
             return;
           }
           callback(null, tokenRequest as unknown as Ably.TokenRequest);
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Unable to fetch Ably token';
+          if (!cancelled) setLastError(msg);
+          console.warn('[TerBet Ably] authCallback error:', msg);
           callback(msg, null);
         }
       },
@@ -89,13 +100,19 @@ export function useAblyFleet(enabled: boolean) {
     client = realtime;
 
     realtime.connection.on('connected', () => {
-      if (!cancelled) setConnectionState('connected');
+      if (!cancelled) {
+        setConnectionState('connected');
+        setLastError(null);
+      }
     });
     realtime.connection.on('connecting', () => {
       if (!cancelled) setConnectionState('connecting');
     });
-    realtime.connection.on(['disconnected', 'suspended', 'failed'], () => {
+    realtime.connection.on(['disconnected', 'suspended', 'failed'], (stateChange) => {
+      const reason = stateChange?.reason?.message || stateChange?.current || 'Disconnected';
+      console.warn('[TerBet Ably] connection state:', stateChange?.current, reason);
       if (!cancelled) {
+        setLastError((prev) => prev || reason);
         setConnectionState((prev) => (prev === 'standby' ? 'standby' : 'disconnected'));
       }
     });
@@ -199,7 +216,7 @@ export function useAblyFleet(enabled: boolean) {
       channel.unsubscribe();
       client?.close();
     };
-  }, [enabled, queryClient]);
+  }, [enabled, queryClient, retryNonce]);
 
-  return { connectionState, lastEvent };
+  return { connectionState, lastEvent, lastError, reconnect };
 }

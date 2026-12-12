@@ -41,7 +41,15 @@ const queryClient = new QueryClient({
   },
 });
 
-function RelayStatusPill({ state }: { state: RelayConnectionState }) {
+function RelayStatusPill({
+  state,
+  error,
+  onRetry,
+}: {
+  state: RelayConnectionState;
+  error: string | null;
+  onRetry: () => void;
+}) {
   if (state === 'connected') {
     return (
       <span className="inline-flex items-center gap-2 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-[11px] font-semibold tracking-wider text-emerald-300">
@@ -63,17 +71,27 @@ function RelayStatusPill({ state }: { state: RelayConnectionState }) {
   }
   if (state === 'standby') {
     return (
-      <span className="inline-flex items-center gap-2 rounded-full border border-sky-500/40 bg-sky-500/15 px-3 py-1 text-[11px] font-semibold tracking-wider text-sky-300">
+      <button
+        type="button"
+        onClick={onRetry}
+        title={error || 'Standby polling mode — click to retry real-time relay'}
+        className="inline-flex items-center gap-2 rounded-full border border-sky-500/40 bg-sky-500/15 px-3 py-1 text-[11px] font-semibold tracking-wider text-sky-300 transition hover:bg-sky-500/25"
+      >
         <span className="h-2 w-2 rounded-full bg-sky-400" />
         POLLING STANDBY
-      </span>
+      </button>
     );
   }
   return (
-    <span className="inline-flex items-center gap-2 rounded-full border border-slate-700 bg-slate-800/80 px-3 py-1 text-[11px] font-semibold tracking-wider text-slate-400">
+    <button
+      type="button"
+      onClick={onRetry}
+      title={error || 'Relay offline — click to reconnect'}
+      className="inline-flex items-center gap-2 rounded-full border border-slate-700 bg-slate-800/80 px-3 py-1 text-[11px] font-semibold tracking-wider text-slate-400 transition hover:border-slate-600 hover:text-slate-200"
+    >
       <span className="h-2 w-2 rounded-full bg-slate-500" />
       RELAY OFFLINE
-    </span>
+    </button>
   );
 }
 
@@ -85,7 +103,7 @@ function AuthenticatedShell({
   onLogout: () => void;
 }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const { connectionState, lastEvent } = useAblyFleet(true);
+  const { connectionState, lastEvent, lastError, reconnect } = useAblyFleet(true);
 
   const navLinkClass = ({ isActive }: { isActive: boolean }) =>
     `flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-medium transition ${
@@ -184,7 +202,11 @@ function AuthenticatedShell({
             Control Plane • <span className="font-mono text-slate-300">{API_ORIGIN}</span>
           </div>
 
-          <RelayStatusPill state={connectionState} />
+          <RelayStatusPill
+            state={connectionState}
+            error={lastError}
+            onRetry={reconnect}
+          />
         </header>
 
         <main className="mx-auto w-full max-w-7xl flex-1 p-4 lg:p-6">

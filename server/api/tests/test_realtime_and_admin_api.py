@@ -284,3 +284,23 @@ def test_admin_analytics_overview_and_csv_export(
     csv_text = b"".join(csv_resp.streaming_content).decode("utf-8")
     assert "an-1" in csv_text
     assert "'=EVIL_FORMULA()" in csv_text
+
+
+@pytest.mark.django_db
+def test_ably_publisher_signs_valid_token_request(api_client, staff_admin, settings):
+    settings.REALTIME_DRIVER = "ably"
+    settings.ABLY_API_KEY = "app123.key456:secretValue78901234567890"
+
+    api_client.force_authenticate(user=staff_admin)
+    resp = api_client.post("/terbet-api/v1/realtime/token/", {}, format="json")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["keyName"] == "app123.key456"
+    assert body["clientId"] == f"admin:{staff_admin.pk}"
+    assert body["ttl"] == 3600000
+    assert isinstance(body["capability"], str)
+    assert '"admin:fleet":["presence","subscribe"]' in body["capability"]
+    assert len(body["nonce"]) >= 16
+    assert isinstance(body["timestamp"], int)
+    assert isinstance(body["mac"], str) and len(body["mac"]) > 20
+
