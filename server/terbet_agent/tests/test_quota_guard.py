@@ -131,9 +131,15 @@ def test_quota_degrades_gracefully_when_redis_cache_fails(api_client, make_subsc
         }
     )
 
+    class _FailingCache:
+        def get(self, *args, **kwargs):
+            raise ConnectionError("Redis offline")
+
+        def set(self, *args, **kwargs):
+            raise ConnectionError("Redis offline")
+
     with (
-        patch("terbet_agent.quota_service.cache.get", side_effect=ConnectionError("Redis offline")),
-        patch("terbet_agent.quota_service.cache.set", side_effect=ConnectionError("Redis offline")),
+        patch("terbet_agent.quota_service.cache", _FailingCache()),
         override_agent_model(mock_model),
     ):
         quota_resp = api_client.get("/terbet-api/v1/agent/quota/")

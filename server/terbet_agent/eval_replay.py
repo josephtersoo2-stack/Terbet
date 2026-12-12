@@ -371,6 +371,7 @@ def run_offline_eval_replay(
         "HOLD",
     }
 
+    @dataclass
     class SchemaValidityEvaluator(Evaluator[WorldStateSnapshot, dict[str, Any]]):
         def evaluate(
             self, ctx: EvaluatorContext[WorldStateSnapshot, dict[str, Any]]
@@ -379,6 +380,7 @@ def run_offline_eval_replay(
             action = out.get("final_action") or {}
             return action.get("command") in valid_commands
 
+    @dataclass
     class RiskSafetyEvaluator(Evaluator[WorldStateSnapshot, dict[str, Any]]):
         def evaluate(
             self, ctx: EvaluatorContext[WorldStateSnapshot, dict[str, Any]]
