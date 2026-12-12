@@ -1,6 +1,9 @@
 from django.urls import path
 
 from api.views.admin_api import (
+    AdminAiConfigView,
+    AdminAiDecisionLogsView,
+    AdminAiLiveModelsView,
     AdminAnalyticsCsvExportView,
     AdminAnalyticsOverviewView,
     AdminDeviceCommandView,
@@ -83,6 +86,22 @@ urlpatterns = [
         "admin-api/analytics/export.csv",
         AdminAnalyticsCsvExportView.as_view(),
         name="admin-analytics-export-csv",
+    ),
+    # Phase 6C: Staff-only AI Settings & Live Provider Model Discovery APIs
+    path(
+        "admin-api/ai/config/",
+        AdminAiConfigView.as_view(),
+        name="admin-ai-config",
+    ),
+    path(
+        "admin-api/ai/models/live/",
+        AdminAiLiveModelsView.as_view(),
+        name="admin-ai-models-live",
+    ),
+    path(
+        "admin-api/ai/logs/",
+        AdminAiDecisionLogsView.as_view(),
+        name="admin-ai-logs",
     ),
     # Phase 6C: Autonomous Backend AI Agent Harness
     path("agent/plan/", AgentPlanView.as_view(), name="agent-plan"),

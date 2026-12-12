@@ -944,6 +944,158 @@
           }
         }
       }
+    },
+    "/terbet-api/v1/admin-api/ai/config/": {
+      "get": {
+        "operationId": "admin_ai_config_retrieve",
+        "summary": "Get active AI Agent model routing, prompts, guardrails, provider key flags, and today usage stats",
+        "tags": ["admin-api"],
+        "security": [{ "jwtAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Active AI Agent configuration",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AdminAiConfigResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Staff privileges required",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "admin_ai_config_partial_update",
+        "summary": "Update active AI Agent routing models, free-first mode, system prompts, and global safety guardrails",
+        "tags": ["admin-api"],
+        "security": [{ "jwtAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/AdminAiConfigUpdateRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated AI Agent configuration",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AdminAiConfigResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error (invalid provider prefix or bounds)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Staff privileges required",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/terbet-api/v1/admin-api/ai/models/live/": {
+      "get": {
+        "operationId": "admin_ai_models_live_retrieve",
+        "summary": "Dynamically pull live models directly from Google Gemini, OpenRouter, and TokenRouter APIs",
+        "tags": ["admin-api"],
+        "security": [{ "jwtAuth": [] }],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["all", "google", "openrouter", "tokenrouter"] }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Live provider model catalog and per-provider connectivity status",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AdminAiLiveModelsResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Staff privileges required",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/terbet-api/v1/admin-api/ai/logs/": {
+      "get": {
+        "operationId": "admin_ai_logs_list",
+        "summary": "List recent AI decision audit logs with token counts, USD costs, latency, and risk-block status",
+        "tags": ["admin-api"],
+        "security": [{ "jwtAuth": [] }],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100 }
+          },
+          {
+            "name": "task_type",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["PLAN", "DECIDE", "VISION", "CHAT"] }
+          },
+          {
+            "name": "blocked_only",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recent AI decision audit logs",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AdminAiLogsResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Staff privileges required",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1779,6 +1931,109 @@
           "paid_models": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/AgentModelEntry" }
+          }
+        }
+      },
+      "AdminAiConfigUpdateRequest": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "maxLength": 64 },
+          "prefer_free_models": { "type": "boolean" },
+          "fast_decision_primary": { "type": "string", "maxLength": 128 },
+          "fast_decision_fallback": { "type": "string", "maxLength": 128 },
+          "fast_decision_free_fallback": { "type": "string", "maxLength": 128 },
+          "vision_navigator_primary": { "type": "string", "maxLength": 128 },
+          "vision_navigator_fallback": { "type": "string", "maxLength": 128 },
+          "vision_navigator_free_fallback": { "type": "string", "maxLength": 128 },
+          "planner_primary": { "type": "string", "maxLength": 128 },
+          "planner_fallback": { "type": "string", "maxLength": 128 },
+          "planner_free_fallback": { "type": "string", "maxLength": 128 },
+          "planner_system_prompt": { "type": "string" },
+          "decision_system_prompt": { "type": "string" },
+          "vision_system_prompt": { "type": "string" },
+          "min_dwell_rounds_before_switch": { "type": "integer", "minimum": 0, "maximum": 100 },
+          "max_wallet_risk_percent": { "type": "integer", "minimum": 1, "maximum": 100 }
+        }
+      },
+      "AdminAiConfigResponse": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "name": { "type": "string" },
+          "is_active": { "type": "boolean" },
+          "prefer_free_models": { "type": "boolean" },
+          "fast_decision_primary": { "type": "string" },
+          "fast_decision_fallback": { "type": "string" },
+          "fast_decision_free_fallback": { "type": "string" },
+          "vision_navigator_primary": { "type": "string" },
+          "vision_navigator_fallback": { "type": "string" },
+          "vision_navigator_free_fallback": { "type": "string" },
+          "planner_primary": { "type": "string" },
+          "planner_fallback": { "type": "string" },
+          "planner_free_fallback": { "type": "string" },
+          "planner_system_prompt": { "type": "string" },
+          "decision_system_prompt": { "type": "string" },
+          "vision_system_prompt": { "type": "string" },
+          "min_dwell_rounds_before_switch": { "type": "integer" },
+          "max_wallet_risk_percent": { "type": "integer" },
+          "updated_at": { "type": "string", "format": "date-time", "nullable": true },
+          "providers": { "type": "object" },
+          "today_stats": { "type": "object" }
+        }
+      },
+      "LiveProviderModel": {
+        "type": "object",
+        "properties": {
+          "spec": { "type": "string" },
+          "provider": { "type": "string", "enum": ["google", "openrouter", "tokenrouter"] },
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "is_free": { "type": "boolean" },
+          "supports_vision": { "type": "boolean" },
+          "context_length": { "type": "integer", "nullable": true },
+          "prompt_price_per_m": { "type": "string", "nullable": true },
+          "completion_price_per_m": { "type": "string", "nullable": true },
+          "description": { "type": "string" }
+        }
+      },
+      "AdminAiLiveModelsResponse": {
+        "type": "object",
+        "properties": {
+          "fetched_at": { "type": "string", "format": "date-time" },
+          "cached": { "type": "boolean" },
+          "provider_filter": { "type": "string" },
+          "providers": { "type": "object" },
+          "total_models": { "type": "integer" },
+          "free_models_count": { "type": "integer" },
+          "models": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/LiveProviderModel" }
+          }
+        }
+      },
+      "AdminAiDecisionLog": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "username": { "type": "string" },
+          "task_type": { "type": "string", "enum": ["PLAN", "DECIDE", "VISION", "CHAT"] },
+          "model_used": { "type": "string" },
+          "was_blocked_by_risk_policy": { "type": "boolean" },
+          "risk_block_reason": { "type": "string" },
+          "prompt_tokens": { "type": "integer" },
+          "completion_tokens": { "type": "integer" },
+          "estimated_cost_usd": { "type": "string" },
+          "latency_ms": { "type": "integer" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AdminAiLogsResponse": {
+        "type": "object",
+        "properties": {
+          "count": { "type": "integer" },
+          "logs": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/AdminAiDecisionLog" }
           }
         }
       }

@@ -1,10 +1,15 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 import inspect
+import ipaddress
 import logging
 from typing import Any, Iterable, Optional
+from urllib.parse import urlparse
 
 from django.conf import settings
+from django.core.cache import cache
+from django.utils import timezone
 import httpx
 
 from api.models import AiPromptConfig
@@ -526,3 +531,483 @@ def extract_usage_and_cost(result: Any, default_model_name: str) -> UsageMetrics
         estimated_cost_usd=estimated_cost,
         model_used=model_used[:128],
     )
+
+
+LIVE_MODELS_CACHE_TTL_SECONDS = 60
+GOOGLE_MODELS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
+OPENROUTER_MODELS_ENDPOINT = "https://openrouter.ai/api/v1/models"
+
+
+def _validate_https_public_url(raw_url: str) -> str:
+    """Validate that an outbound provider base URL is strict HTTPS and non-private/non-loopback."""
+    cleaned = (raw_url or "").strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ProviderConfigurationError(
+            "Provider base URL must use https:// with a valid hostname."
+        )
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        raise ProviderConfigurationError(
+            "Provider base URL cannot target local or internal hosts."
+        )
+    try:
+        ip = ipaddress.ip_address(host)
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise ProviderConfigurationError(
+                "Provider base URL cannot target private or link-local IP addresses."
+            )
+    except ValueError:
+        # Valid DNS hostname
+        pass
+    return cleaned
+
+
+def _parse_optional_float(raw_value: Any) -> Optional[float]:
+    if raw_value is None or raw_value == "":
+        return None
+    try:
+        val = float(raw_value)
+        return val if val >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _format_price_per_million(price_per_token: Optional[float]) -> Optional[str]:
+    if price_per_token is None:
+        return None
+    if price_per_token == 0.0:
+        return "0.00"
+    # OpenRouter reports USD per token (e.g. 0.00000015), whereas some gateways report per 1M.
+    # If value is tiny (< 0.01), convert per-token to per-1M tokens for consistent display.
+    per_million = price_per_token * 1_000_000 if price_per_token < 0.01 else price_per_token
+    return f"{per_million:.4f}".rstrip("0").rstrip(".") or "0"
+
+
+def _fetch_google_live_models(api_key: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if not api_key:
+        return (
+            {
+                "configured": False,
+                "ok": False,
+                "count": 0,
+                "error": "GOOGLE_API_KEY is not set in server/.env.",
+                "source": "live",
+            },
+            [],
+        )
+    try:
+        with httpx.Client(
+            timeout=httpx.Timeout(12.0, connect=5.0),
+            follow_redirects=False,
+        ) as client:
+            resp = client.get(
+                GOOGLE_MODELS_ENDPOINT,
+                params={"pageSize": 200},
+                headers={"x-goog-api-key": api_key},
+            )
+        if resp.status_code >= 400:
+            return (
+                {
+                    "configured": True,
+                    "ok": False,
+                    "count": 0,
+                    "error": f"Google Gemini API returned HTTP {resp.status_code}.",
+                    "source": "live",
+                },
+                [],
+            )
+        payload = resp.json()
+        raw_models = payload.get("models") if isinstance(payload, dict) else []
+        results: list[dict[str, Any]] = []
+        for item in raw_models or []:
+            if not isinstance(item, dict):
+                continue
+            methods = item.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            raw_name = str(item.get("name") or "").strip()
+            if not raw_name:
+                continue
+            model_id = raw_name[7:] if raw_name.startswith("models/") else raw_name
+            lower_id = model_id.lower()
+            if "embedding" in lower_id or lower_id.startswith("aqa"):
+                continue
+            spec = f"google:{model_id}"
+            display_name = str(item.get("displayName") or model_id).strip()
+            supports_vision = any(
+                token in lower_id
+                for token in ("gemini-1.5", "gemini-2", "gemini-3", "vision", "flash", "pro")
+            )
+            results.append(
+                {
+                    "spec": spec,
+                    "provider": "google",
+                    "id": model_id,
+                    "name": display_name,
+                    "is_free": is_free_model(spec),
+                    "supports_vision": supports_vision,
+                    "context_length": item.get("inputTokenLimit"),
+                    "prompt_price_per_m": None,
+                    "completion_price_per_m": None,
+                    "description": str(item.get("description") or "")[:180],
+                }
+            )
+        return (
+            {
+                "configured": True,
+                "ok": True,
+                "count": len(results),
+                "error": None,
+                "source": "live",
+            },
+            results,
+        )
+    except Exception as exc:
+        logger.warning("Failed fetching live Google Gemini models: %s", exc)
+        return (
+            {
+                "configured": True,
+                "ok": False,
+                "count": 0,
+                "error": f"Google Gemini fetch error: {type(exc).__name__}",
+                "source": "live",
+            },
+            [],
+        )
+
+
+def _fetch_openrouter_live_models(
+    api_key: str,
+    app_url: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    configured = bool(api_key)
+    headers: dict[str, str] = {
+        "X-Title": "TerBet AI Agent",
+    }
+    if app_url:
+        headers["HTTP-Referer"] = app_url
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        with httpx.Client(
+            timeout=httpx.Timeout(12.0, connect=5.0),
+            follow_redirects=False,
+        ) as client:
+            resp = client.get(OPENROUTER_MODELS_ENDPOINT, headers=headers)
+        if resp.status_code >= 400:
+            return (
+                {
+                    "configured": configured,
+                    "ok": False,
+                    "count": 0,
+                    "error": f"OpenRouter API returned HTTP {resp.status_code}.",
+                    "source": "live",
+                },
+                [],
+            )
+        payload = resp.json()
+        raw_models = payload.get("data") if isinstance(payload, dict) else []
+        results: list[dict[str, Any]] = []
+        for item in raw_models or []:
+            if not isinstance(item, dict):
+                continue
+            model_id = str(item.get("id") or "").strip()
+            if not model_id:
+                continue
+            spec = f"openrouter:{model_id}"
+            pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
+            prompt_price = _parse_optional_float(pricing.get("prompt"))
+            completion_price = _parse_optional_float(pricing.get("completion"))
+            price_is_zero = (
+                prompt_price is not None
+                and completion_price is not None
+                and prompt_price == 0.0
+                and completion_price == 0.0
+            )
+            free_flag = is_free_model(spec) or price_is_zero
+            arch = (
+                item.get("architecture")
+                if isinstance(item.get("architecture"), dict)
+                else {}
+            )
+            input_mods = [str(m).lower() for m in (arch.get("input_modalities") or [])]
+            modality_str = str(arch.get("modality") or "").lower()
+            supports_vision = ("image" in input_mods) or ("image" in modality_str)
+            results.append(
+                {
+                    "spec": spec,
+                    "provider": "openrouter",
+                    "id": model_id,
+                    "name": str(item.get("name") or model_id).strip(),
+                    "is_free": free_flag,
+                    "supports_vision": supports_vision,
+                    "context_length": item.get("context_length"),
+                    "prompt_price_per_m": _format_price_per_million(prompt_price),
+                    "completion_price_per_m": _format_price_per_million(completion_price),
+                    "description": str(item.get("description") or "")[:180],
+                }
+            )
+        return (
+            {
+                "configured": configured,
+                "ok": True,
+                "count": len(results),
+                "error": (
+                    None
+                    if configured
+                    else "Catalog loaded live; set OPENROUTER_API_KEY in server/.env to route calls."
+                ),
+                "source": "live",
+            },
+            results,
+        )
+    except Exception as exc:
+        logger.warning("Failed fetching live OpenRouter models: %s", exc)
+        return (
+            {
+                "configured": configured,
+                "ok": False,
+                "count": 0,
+                "error": f"OpenRouter fetch error: {type(exc).__name__}",
+                "source": "live",
+            },
+            [],
+        )
+
+
+def _fetch_tokenrouter_live_models(
+    api_key: str,
+    base_url: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if not api_key:
+        return (
+            {
+                "configured": False,
+                "ok": False,
+                "count": 0,
+                "error": "TOKENROUTER_API_KEY is not set in server/.env.",
+                "source": "live",
+            },
+            [],
+        )
+    try:
+        safe_base = _validate_https_public_url(base_url or DEFAULT_TOKENROUTER_BASE_URL)
+        with httpx.Client(
+            timeout=httpx.Timeout(12.0, connect=5.0),
+            follow_redirects=False,
+        ) as client:
+            resp = client.get(
+                f"{safe_base}/models",
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+        if resp.status_code >= 400:
+            return (
+                {
+                    "configured": True,
+                    "ok": False,
+                    "count": 0,
+                    "error": f"TokenRouter API returned HTTP {resp.status_code}.",
+                    "source": "live",
+                },
+                [],
+            )
+        payload = resp.json()
+        raw_models = []
+        if isinstance(payload, dict):
+            raw_models = payload.get("data") or payload.get("models") or []
+        elif isinstance(payload, list):
+            raw_models = payload
+
+        results: list[dict[str, Any]] = []
+        for item in raw_models or []:
+            if not isinstance(item, dict):
+                continue
+            model_id = str(item.get("id") or "").strip()
+            if not model_id:
+                continue
+            spec = f"tokenrouter:{model_id}"
+            pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
+            raw_prompt = pricing.get("prompt") if "prompt" in pricing else pricing.get("input")
+            raw_comp = (
+                pricing.get("completion")
+                if "completion" in pricing
+                else pricing.get("output")
+            )
+            prompt_price = _parse_optional_float(raw_prompt)
+            completion_price = _parse_optional_float(raw_comp)
+            price_is_zero = (
+                prompt_price is not None
+                and completion_price is not None
+                and prompt_price == 0.0
+                and completion_price == 0.0
+            )
+            free_flag = is_free_model(spec) or price_is_zero
+            caps = (
+                item.get("capabilities")
+                if isinstance(item.get("capabilities"), dict)
+                else {}
+            )
+            arch = (
+                item.get("architecture")
+                if isinstance(item.get("architecture"), dict)
+                else {}
+            )
+            input_mods = [
+                str(m).lower()
+                for m in (arch.get("input_modalities") or item.get("modalities") or [])
+            ]
+            lower_id = model_id.lower()
+            supports_vision = bool(
+                caps.get("vision")
+                or caps.get("image")
+                or caps.get("multimodal")
+                or ("image" in input_mods)
+                or ("vision" in lower_id)
+                or ("omni" in lower_id)
+                or ("gemini" in lower_id)
+            )
+            results.append(
+                {
+                    "spec": spec,
+                    "provider": "tokenrouter",
+                    "id": model_id,
+                    "name": str(item.get("name") or model_id).strip(),
+                    "is_free": free_flag,
+                    "supports_vision": supports_vision,
+                    "context_length": item.get("context_length")
+                    or item.get("context_window"),
+                    "prompt_price_per_m": _format_price_per_million(prompt_price),
+                    "completion_price_per_m": _format_price_per_million(completion_price),
+                    "description": str(item.get("description") or "")[:180],
+                }
+            )
+        return (
+            {
+                "configured": True,
+                "ok": True,
+                "count": len(results),
+                "error": None,
+                "source": "live",
+            },
+            results,
+        )
+    except ProviderConfigurationError as exc:
+        return (
+            {
+                "configured": True,
+                "ok": False,
+                "count": 0,
+                "error": str(exc),
+                "source": "live",
+            },
+            [],
+        )
+    except Exception as exc:
+        logger.warning("Failed fetching live TokenRouter models: %s", exc)
+        return (
+            {
+                "configured": True,
+                "ok": False,
+                "count": 0,
+                "error": f"TokenRouter fetch error: {type(exc).__name__}",
+                "source": "live",
+            },
+            [],
+        )
+
+
+def fetch_live_provider_models(
+    provider_filter: str = "all",
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """
+    Dynamically fetch real-time model catalogs directly from Google Gemini, OpenRouter,
+    and TokenRouter `/models` endpoints (no hardcoded model lists).
+    """
+    normalized_filter = (provider_filter or "all").strip().lower()
+    if normalized_filter != "all" and normalized_filter not in SUPPORTED_PROVIDERS:
+        normalized_filter = "all"
+
+    cache_key = f"terbet:admin_live_models:{normalized_filter}"
+    if not force_refresh:
+        try:
+            cached_payload = cache.get(cache_key)
+            if isinstance(cached_payload, dict):
+                return {**cached_payload, "cached": True}
+        except Exception:
+            logger.debug("Cache unavailable when reading live AI models", exc_info=True)
+
+    google_key = (getattr(settings, "GOOGLE_API_KEY", "") or "").strip()
+    openrouter_key = (getattr(settings, "OPENROUTER_API_KEY", "") or "").strip()
+    openrouter_url = (
+        getattr(settings, "OPENROUTER_APP_URL", "") or "https://api.tersoo.name.ng"
+    ).strip()
+    tokenrouter_key = (getattr(settings, "TOKENROUTER_API_KEY", "") or "").strip()
+    tokenrouter_url = (
+        getattr(settings, "TOKENROUTER_BASE_URL", "") or DEFAULT_TOKENROUTER_BASE_URL
+    ).strip()
+
+    target_providers = (
+        list(SUPPORTED_PROVIDERS)
+        if normalized_filter == "all"
+        else [normalized_filter]
+    )
+
+    provider_statuses: dict[str, dict[str, Any]] = {}
+    all_models: list[dict[str, Any]] = []
+    seen_specs: set[str] = set()
+
+    def _run_provider(name: str) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+        if name == "google":
+            st, items = _fetch_google_live_models(google_key)
+            return name, st, items
+        if name == "openrouter":
+            st, items = _fetch_openrouter_live_models(openrouter_key, openrouter_url)
+            return name, st, items
+        st, items = _fetch_tokenrouter_live_models(tokenrouter_key, tokenrouter_url)
+        return name, st, items
+
+    with ThreadPoolExecutor(max_workers=len(target_providers)) as pool:
+        futures = [pool.submit(_run_provider, p) for p in target_providers]
+        for fut in futures:
+            p_name, p_status, p_items = fut.result()
+            provider_statuses[p_name] = p_status
+            for model_row in p_items:
+                spec = model_row["spec"]
+                if spec not in seen_specs:
+                    seen_specs.add(spec)
+                    all_models.append(model_row)
+
+    all_models.sort(
+        key=lambda m: (
+            0 if m.get("is_free") else 1,
+            m.get("provider", ""),
+            str(m.get("name", "")).lower(),
+        )
+    )
+
+    payload = {
+        "fetched_at": timezone.now().isoformat(),
+        "cached": False,
+        "provider_filter": normalized_filter,
+        "providers": provider_statuses,
+        "total_models": len(all_models),
+        "free_models_count": sum(1 for m in all_models if m.get("is_free")),
+        "models": all_models,
+    }
+
+    try:
+        cache.set(cache_key, payload, timeout=LIVE_MODELS_CACHE_TTL_SECONDS)
+    except Exception:
+        logger.debug("Cache unavailable when storing live AI models", exc_info=True)
+
+    return payload

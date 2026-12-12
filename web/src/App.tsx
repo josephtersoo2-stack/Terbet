@@ -9,6 +9,7 @@ import {
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   BarChart3,
+  Bot,
   ExternalLink,
   Loader2,
   LogOut,
@@ -28,6 +29,7 @@ import { fetchMe } from './api/endpoints';
 import type { AdminUser } from './api/types';
 import { RelayDiagnosticsModal } from './components/RelayDiagnosticsModal';
 import { useAblyFleet, type RelayConnectionState } from './hooks/useAblyFleet';
+import { AiSettingsPage } from './pages/AiSettingsPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { FleetMonitorPage } from './pages/FleetMonitorPage';
 import { LoginPage } from './pages/LoginPage';
@@ -163,6 +165,10 @@ function AuthenticatedShell({
             <BarChart3 className="h-4 w-4" />
             Analytics &amp; CSV
           </NavLink>
+          <NavLink to="/ai-settings" className={navLinkClass} onClick={() => setSidebarOpen(false)}>
+            <Bot className="h-4 w-4" />
+            AI Settings &amp; Models
+          </NavLink>
           <a
             href={`${API_ORIGIN}/admin/`}
             target="_blank"
@@ -219,6 +225,7 @@ function AuthenticatedShell({
             <Route path="/" element={<FleetMonitorPage lastEvent={lastEvent} />} />
             <Route path="/users/:userId" element={<UserDetailPage />} />
             <Route path="/analytics" element={<AnalyticsPage />} />
+            <Route path="/ai-settings" element={<AiSettingsPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </main>

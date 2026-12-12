@@ -6,6 +6,7 @@ import logging
 
 from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
+from django.db.models import Sum
 from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -21,6 +22,8 @@ from rest_framework_simplejwt.token_blacklist.models import (
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from api.models import (
+    AiDecisionLog,
+    AiPromptConfig,
     BotLiveSession,
     CloudBetLedger,
     CloudStrategy,
@@ -48,6 +51,13 @@ from api.serializers import (
 )
 from api.services.entitlement import active_seat_count
 from api.views.auth import _build_user_me_payload
+from terbet_agent.provider_factory import (
+    DEFAULT_TOKENROUTER_BASE_URL,
+    ProviderConfigurationError,
+    fetch_live_provider_models,
+    get_active_prompt_config,
+    parse_model_spec,
+)
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -663,6 +673,308 @@ class AdminRealtimeHealthView(APIView):
                 "ably_status_code": probe.get("status_code"),
                 "granted_capability": probe.get("granted_capability", ""),
                 "error": probe.get("error"),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+REQUIRED_MODEL_SLOTS = (
+    "fast_decision_primary",
+    "fast_decision_fallback",
+    "vision_navigator_primary",
+    "vision_navigator_fallback",
+    "planner_primary",
+    "planner_fallback",
+)
+OPTIONAL_MODEL_SLOTS = (
+    "fast_decision_free_fallback",
+    "vision_navigator_free_fallback",
+    "planner_free_fallback",
+)
+PROMPT_TEXT_FIELDS = (
+    "planner_system_prompt",
+    "decision_system_prompt",
+    "vision_system_prompt",
+)
+
+
+def _serialize_admin_ai_config(cfg: AiPromptConfig) -> dict:
+    today_start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today_qs = AiDecisionLog.objects.filter(created_at__gte=today_start)
+    calls_today = today_qs.count()
+    blocked_today = today_qs.filter(was_blocked_by_risk_policy=True).count()
+    spend_agg = today_qs.aggregate(total=Sum("estimated_cost_usd"))
+    spend_today = spend_agg.get("total") or Decimal("0.000000")
+
+    return {
+        "id": cfg.pk,
+        "name": cfg.name,
+        "is_active": cfg.is_active,
+        "prefer_free_models": bool(cfg.prefer_free_models),
+        "fast_decision_primary": cfg.fast_decision_primary,
+        "fast_decision_fallback": cfg.fast_decision_fallback,
+        "fast_decision_free_fallback": cfg.fast_decision_free_fallback,
+        "vision_navigator_primary": cfg.vision_navigator_primary,
+        "vision_navigator_fallback": cfg.vision_navigator_fallback,
+        "vision_navigator_free_fallback": cfg.vision_navigator_free_fallback,
+        "planner_primary": cfg.planner_primary,
+        "planner_fallback": cfg.planner_fallback,
+        "planner_free_fallback": cfg.planner_free_fallback,
+        "planner_system_prompt": cfg.planner_system_prompt,
+        "decision_system_prompt": cfg.decision_system_prompt,
+        "vision_system_prompt": cfg.vision_system_prompt,
+        "min_dwell_rounds_before_switch": cfg.min_dwell_rounds_before_switch,
+        "max_wallet_risk_percent": cfg.max_wallet_risk_percent,
+        "updated_at": cfg.updated_at.isoformat() if cfg.updated_at else None,
+        "providers": {
+            "google": {
+                "configured": bool((getattr(settings, "GOOGLE_API_KEY", "") or "").strip()),
+                "env_var": "GOOGLE_API_KEY",
+            },
+            "openrouter": {
+                "configured": bool((getattr(settings, "OPENROUTER_API_KEY", "") or "").strip()),
+                "env_var": "OPENROUTER_API_KEY",
+            },
+            "tokenrouter": {
+                "configured": bool((getattr(settings, "TOKENROUTER_API_KEY", "") or "").strip()),
+                "env_var": "TOKENROUTER_API_KEY",
+                "base_url": (
+                    getattr(settings, "TOKENROUTER_BASE_URL", "")
+                    or DEFAULT_TOKENROUTER_BASE_URL
+                ),
+            },
+        },
+        "today_stats": {
+            "calls_today": calls_today,
+            "blocked_today": blocked_today,
+            "estimated_cost_usd_today": f"{spend_today:.6f}",
+        },
+    }
+
+
+def _validate_model_spec_field(raw_value, *, allow_blank: bool) -> str:
+    if not isinstance(raw_value, str):
+        raise ValueError("Model spec must be a string.")
+    cleaned = raw_value.strip()
+    if not cleaned:
+        if allow_blank:
+            return ""
+        raise ValueError("This model slot cannot be blank.")
+    if len(cleaned) > 128:
+        raise ValueError("Model spec must be 128 characters or fewer.")
+    parts = [part.strip() for part in cleaned.split(",") if part.strip()]
+    if not parts:
+        if allow_blank:
+            return ""
+        raise ValueError("This model slot cannot be blank.")
+    for part in parts:
+        try:
+            parse_model_spec(part)
+        except ProviderConfigurationError as exc:
+            raise ValueError(str(exc)) from exc
+    return ", ".join(parts)
+
+
+class AdminAiConfigView(APIView):
+    """Staff-only read & update endpoint for active AiPromptConfig routing, prompts, and guardrails."""
+
+    permission_classes = [IsAdminUser]
+
+    @extend_schema(
+        summary="Get active AI Agent routing config, prompts, provider status, and today usage stats",
+        responses={200: dict},
+    )
+    def get(self, request):
+        cfg = get_active_prompt_config()
+        return Response(_serialize_admin_ai_config(cfg), status=status.HTTP_200_OK)
+
+    @extend_schema(
+        summary="Update active AI Agent routing models, free-first mode, system prompts, and guardrails",
+        request=dict,
+        responses={200: dict},
+    )
+    def patch(self, request):
+        if not isinstance(request.data, dict):
+            return Response(
+                {"code": "VALIDATION_ERROR", "detail": "Request body must be a JSON object."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        cfg = get_active_prompt_config()
+        errors: dict[str, str] = {}
+        updated_fields: list[str] = []
+
+        if "prefer_free_models" in request.data:
+            raw_bool = request.data["prefer_free_models"]
+            if not isinstance(raw_bool, bool):
+                errors["prefer_free_models"] = "Must be a boolean."
+            else:
+                cfg.prefer_free_models = raw_bool
+                updated_fields.append("prefer_free_models")
+
+        if "name" in request.data:
+            raw_name = request.data["name"]
+            if not isinstance(raw_name, str) or not raw_name.strip() or len(raw_name.strip()) > 64:
+                errors["name"] = "Name must be a non-empty string (max 64 characters)."
+            else:
+                cfg.name = raw_name.strip()
+                updated_fields.append("name")
+
+        for field_name in REQUIRED_MODEL_SLOTS:
+            if field_name in request.data:
+                try:
+                    validated = _validate_model_spec_field(
+                        request.data[field_name], allow_blank=False
+                    )
+                    setattr(cfg, field_name, validated)
+                    updated_fields.append(field_name)
+                except ValueError as exc:
+                    errors[field_name] = str(exc)
+
+        for field_name in OPTIONAL_MODEL_SLOTS:
+            if field_name in request.data:
+                try:
+                    validated = _validate_model_spec_field(
+                        request.data[field_name], allow_blank=True
+                    )
+                    setattr(cfg, field_name, validated)
+                    updated_fields.append(field_name)
+                except ValueError as exc:
+                    errors[field_name] = str(exc)
+
+        for field_name in PROMPT_TEXT_FIELDS:
+            if field_name in request.data:
+                raw_text = request.data[field_name]
+                if not isinstance(raw_text, str) or not raw_text.strip():
+                    errors[field_name] = "System prompt must be a non-empty string."
+                elif len(raw_text) > 8000:
+                    errors[field_name] = "System prompt must be 8000 characters or fewer."
+                else:
+                    setattr(cfg, field_name, raw_text.strip())
+                    updated_fields.append(field_name)
+
+        if "min_dwell_rounds_before_switch" in request.data:
+            raw_dwell = request.data["min_dwell_rounds_before_switch"]
+            if isinstance(raw_dwell, bool) or not isinstance(raw_dwell, int):
+                errors["min_dwell_rounds_before_switch"] = "Must be an integer."
+            elif raw_dwell < 0 or raw_dwell > 100:
+                errors["min_dwell_rounds_before_switch"] = "Must be between 0 and 100."
+            else:
+                cfg.min_dwell_rounds_before_switch = raw_dwell
+                updated_fields.append("min_dwell_rounds_before_switch")
+
+        if "max_wallet_risk_percent" in request.data:
+            raw_risk = request.data["max_wallet_risk_percent"]
+            if isinstance(raw_risk, bool) or not isinstance(raw_risk, int):
+                errors["max_wallet_risk_percent"] = "Must be an integer."
+            elif raw_risk < 1 or raw_risk > 100:
+                errors["max_wallet_risk_percent"] = "Must be between 1 and 100."
+            else:
+                cfg.max_wallet_risk_percent = raw_risk
+                updated_fields.append("max_wallet_risk_percent")
+
+        if errors:
+            return Response(
+                {
+                    "code": "VALIDATION_ERROR",
+                    "detail": "One or more AI configuration fields are invalid.",
+                    "errors": errors,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if updated_fields:
+            cfg.save(update_fields=[*updated_fields, "updated_at"])
+
+        return Response(_serialize_admin_ai_config(cfg), status=status.HTTP_200_OK)
+
+
+class AdminAiLiveModelsView(APIView):
+    """Staff-only live model discovery directly from Google Gemini, OpenRouter, and TokenRouter."""
+
+    permission_classes = [IsAdminUser]
+
+    @extend_schema(
+        summary="Pull live available models directly from Google Gemini, OpenRouter, and TokenRouter APIs",
+        parameters=[
+            OpenApiParameter(
+                name="provider",
+                type=str,
+                required=False,
+                description="Filter to all, google, openrouter, or tokenrouter (default all).",
+            ),
+            OpenApiParameter(
+                name="refresh",
+                type=bool,
+                required=False,
+                description="Bypass short cache and pull fresh catalogs directly from providers.",
+            ),
+        ],
+        responses={200: dict},
+    )
+    def get(self, request):
+        provider_filter = (request.query_params.get("provider") or "all").strip().lower()
+        refresh_raw = (request.query_params.get("refresh") or "false").strip().lower()
+        force_refresh = refresh_raw in ("1", "true", "yes")
+        payload = fetch_live_provider_models(
+            provider_filter=provider_filter,
+            force_refresh=force_refresh,
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class AdminAiDecisionLogsView(APIView):
+    """Staff-only recent AI decision audit trail (tokens, USD cost, latency, risk blocks)."""
+
+    permission_classes = [IsAdminUser]
+
+    @extend_schema(
+        summary="List recent AI decision logs for staff audit and cost monitoring",
+        parameters=[
+            OpenApiParameter(name="limit", type=int, required=False),
+            OpenApiParameter(name="task_type", type=str, required=False),
+            OpenApiParameter(name="blocked_only", type=bool, required=False),
+        ],
+        responses={200: dict},
+    )
+    def get(self, request):
+        try:
+            limit = max(1, min(100, int(request.query_params.get("limit", "50"))))
+        except ValueError:
+            limit = 50
+
+        qs = AiDecisionLog.objects.select_related("user").order_by("-created_at")
+
+        task_type = (request.query_params.get("task_type") or "").strip().upper()
+        if task_type in ("PLAN", "DECIDE", "VISION", "CHAT"):
+            qs = qs.filter(task_type=task_type)
+
+        blocked_raw = (request.query_params.get("blocked_only") or "").strip().lower()
+        if blocked_raw in ("1", "true", "yes"):
+            qs = qs.filter(was_blocked_by_risk_policy=True)
+
+        rows = []
+        for item in qs[:limit]:
+            rows.append(
+                {
+                    "id": str(item.id),
+                    "username": item.user.username,
+                    "task_type": item.task_type,
+                    "model_used": item.model_used,
+                    "was_blocked_by_risk_policy": item.was_blocked_by_risk_policy,
+                    "risk_block_reason": item.risk_block_reason,
+                    "prompt_tokens": item.prompt_tokens,
+                    "completion_tokens": item.completion_tokens,
+                    "estimated_cost_usd": f"{item.estimated_cost_usd:.6f}",
+                    "latency_ms": item.latency_ms,
+                    "created_at": item.created_at.isoformat(),
+                }
+            )
+
+        return Response(
+            {
+                "count": len(rows),
+                "logs": rows,
             },
             status=status.HTTP_200_OK,
         )

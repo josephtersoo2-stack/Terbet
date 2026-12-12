@@ -1,5 +1,9 @@
 import { apiDownloadBlob, apiRequest } from './client';
 import type {
+  AdminAiConfig,
+  AdminAiConfigUpdate,
+  AdminAiLiveModelsResponse,
+  AdminAiLogsResponse,
   AdminLoginResponse,
   AdminUser,
   AnalyticsOverviewResponse,
@@ -102,4 +106,43 @@ export function fetchRealtimeTokenRequest(): Promise<Record<string, unknown>> {
 
 export function fetchRealtimeHealth(): Promise<RealtimeHealthResponse> {
   return apiRequest<RealtimeHealthResponse>('/admin-api/realtime/health/');
+}
+
+export function fetchAdminAiConfig(): Promise<AdminAiConfig> {
+  return apiRequest<AdminAiConfig>('/admin-api/ai/config/');
+}
+
+export function updateAdminAiConfig(patch: AdminAiConfigUpdate): Promise<AdminAiConfig> {
+  return apiRequest<AdminAiConfig>('/admin-api/ai/config/', {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function fetchLiveAiModels(params?: {
+  provider?: 'all' | 'google' | 'openrouter' | 'tokenrouter';
+  refresh?: boolean;
+}): Promise<AdminAiLiveModelsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.provider) qs.set('provider', params.provider);
+  if (params?.refresh) qs.set('refresh', 'true');
+  const query = qs.toString();
+  return apiRequest<AdminAiLiveModelsResponse>(
+    `/admin-api/ai/models/live/${query ? `?${query}` : ''}`
+  );
+}
+
+export function fetchAdminAiLogs(params?: {
+  limit?: number;
+  taskType?: '' | 'PLAN' | 'DECIDE' | 'VISION' | 'CHAT';
+  blockedOnly?: boolean;
+}): Promise<AdminAiLogsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.limit) qs.set('limit', String(params.limit));
+  if (params?.taskType) qs.set('task_type', params.taskType);
+  if (params?.blockedOnly) qs.set('blocked_only', 'true');
+  const query = qs.toString();
+  return apiRequest<AdminAiLogsResponse>(
+    `/admin-api/ai/logs/${query ? `?${query}` : ''}`
+  );
 }

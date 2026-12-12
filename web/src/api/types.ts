@@ -249,3 +249,111 @@ export interface RealtimeHealthResponse {
   error: string | null;
 }
 
+export type AiProviderId = 'google' | 'openrouter' | 'tokenrouter';
+
+export interface AdminAiProviderKeyStatus {
+  configured: boolean;
+  env_var: string;
+  base_url?: string;
+}
+
+export interface AdminAiTodayStats {
+  calls_today: number;
+  blocked_today: number;
+  estimated_cost_usd_today: string;
+}
+
+export interface AdminAiConfig {
+  id: number;
+  name: string;
+  is_active: boolean;
+  prefer_free_models: boolean;
+  fast_decision_primary: string;
+  fast_decision_fallback: string;
+  fast_decision_free_fallback: string;
+  vision_navigator_primary: string;
+  vision_navigator_fallback: string;
+  vision_navigator_free_fallback: string;
+  planner_primary: string;
+  planner_fallback: string;
+  planner_free_fallback: string;
+  planner_system_prompt: string;
+  decision_system_prompt: string;
+  vision_system_prompt: string;
+  min_dwell_rounds_before_switch: number;
+  max_wallet_risk_percent: number;
+  updated_at: string | null;
+  providers: Record<AiProviderId, AdminAiProviderKeyStatus>;
+  today_stats: AdminAiTodayStats;
+}
+
+export interface AdminAiConfigUpdate {
+  name?: string;
+  prefer_free_models?: boolean;
+  fast_decision_primary?: string;
+  fast_decision_fallback?: string;
+  fast_decision_free_fallback?: string;
+  vision_navigator_primary?: string;
+  vision_navigator_fallback?: string;
+  vision_navigator_free_fallback?: string;
+  planner_primary?: string;
+  planner_fallback?: string;
+  planner_free_fallback?: string;
+  planner_system_prompt?: string;
+  decision_system_prompt?: string;
+  vision_system_prompt?: string;
+  min_dwell_rounds_before_switch?: number;
+  max_wallet_risk_percent?: number;
+}
+
+export interface LiveProviderStatus {
+  configured: boolean;
+  ok: boolean;
+  count: number;
+  error: string | null;
+  source: string;
+}
+
+export interface LiveProviderModel {
+  spec: string;
+  provider: AiProviderId;
+  id: string;
+  name: string;
+  is_free: boolean;
+  supports_vision: boolean;
+  context_length: number | null;
+  prompt_price_per_m: string | null;
+  completion_price_per_m: string | null;
+  description: string;
+}
+
+export interface AdminAiLiveModelsResponse {
+  fetched_at: string;
+  cached: boolean;
+  provider_filter: string;
+  providers: Partial<Record<AiProviderId, LiveProviderStatus>>;
+  total_models: number;
+  free_models_count: number;
+  models: LiveProviderModel[];
+}
+
+export interface AdminAiDecisionLog {
+  id: string;
+  username: string;
+  task_type: 'PLAN' | 'DECIDE' | 'VISION' | 'CHAT';
+  model_used: string;
+  was_blocked_by_risk_policy: boolean;
+  risk_block_reason: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  estimated_cost_usd: string;
+  latency_ms: number;
+  created_at: string;
+}
+
+export interface AdminAiLogsResponse {
+  count: number;
+  logs: AdminAiDecisionLog[];
+}
+
+
