@@ -17,7 +17,7 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Storage contract for learned DOM lobby fingerprints, enabling zero-token replay and easy testing.
+ * Storage contract for learned/calibrated DOM lobby fingerprints, enabling zero-token replay and easy testing.
  */
 interface FingerprintStore {
     suspend fun getFingerprint(providerId: String, gameId: String): DomLobbyFingerprintEntity?
@@ -98,19 +98,16 @@ data class VisionNavBannerState(
 )
 
 /**
- * Hybrid Vision + DOM Fingerprint Lobby Navigator (Task 6D.5).
+ * 3-Tier Hybrid Lobby Navigator:
  *
- * Execution Flow:
- * 1. **$0 Local Cache Check:** Look up `(providerId, gameId)` in Room `dom_lobby_fingerprints`
- *    (skipped when `gameId` is `AUTO_CRASH`/`LOBBY` so Vision inspects live crash games first).
- *    If present, send `TAP_LEARNED_FINGERPRINT` and wait up to [localCacheWaitMs] (6s) for
- *    [GameEvent.IframeDetected]. On success, increment `successCount` and return with zero LLM tokens!
- * 2. **Vision Escalation (First-Time / Auto-Crash / Self-Heal):** Capture compressed JPEG (`<= 400KB`),
- *    call `POST /terbet-api/v1/agent/vision/` up to [maxVisionSteps] (6) steps, dispatch
- *    `VISION_POINT_ACTION`, and cache the DOM fingerprint returned by `VISION_FINGERPRINT_CAPTURED`
- *    once the crash game iframe attaches.
- * 3. **Blocker Detection:** If the Vision model reports `ABORT_NEEDS_USER` (`LOGIN_REQUIRED` / `CAPTCHA`),
- *    immediately pause and emit a user-intervention banner + notification callback.
+ * 1. **Tier 1 — $0 Calibrated / Learned DOM Tap (<300ms):**
+ *    Replays saved CSS selector, text match, and calibrated coordinates from Room `dom_lobby_fingerprints`.
+ * 2. **Tier 2 — $0 Deterministic DOM Category & Search Navigator (~1.5s):**
+ *    Navigates Football.com's Category dropdown -> `Crash` -> closes menu -> taps priority crash game
+ *    (`Aviator` -> `Super Hero` -> `Super Jet`), with automatic `Search games` fallback — zero LLM tokens!
+ * 3. **Tier 3 — Gemini 3.8 Flash Vision Escalation (Automatic Self-Healing Fallback):**
+ *    Captures hardware-verified non-blank screenshots via `PixelCopy`/`capturePixels()`, calls
+ *    direct Gemini 3.8 Flash Vision, and auto-caches the discovered DOM fingerprint for future Tier 1 hits.
  */
 class HybridLobbyNavigator(
     private val fingerprintStore: FingerprintStore,
@@ -119,6 +116,7 @@ class HybridLobbyNavigator(
     private val frameCapturer: FrameCaptureProvider,
     private val onUserInterventionRequired: (tabId: String, blocker: String, reason: String) -> Unit = { _, _, _ -> },
     private val localCacheWaitMs: Long = 6_000L,
+    private val domNavWaitMs: Long = 5_000L,
     private val stepSettleDelayMs: Long = 1_800L,
     private val maxVisionSteps: Int = 6,
     private val nowProvider: () -> Long = { System.currentTimeMillis() }
@@ -131,50 +129,136 @@ class HybridLobbyNavigator(
         _bannerState.value = null
     }
 
+    /**
+     * Saves a user-calibrated element directly into the Room fingerprint store so future launches
+     * tap it instantaneously with zero LLM calls.
+     */
+    suspend fun saveCalibratedTarget(
+        providerId: String,
+        targetKey: String,
+        lobbyUrl: String,
+        cssSelector: String,
+        textMatch: String,
+        xNorm: Int,
+        yNorm: Int
+    ) {
+        val normalizedKey = normalizeGameId(targetKey)
+        val cleanBase = lobbyUrl.substringBefore("#xy=")
+        val encodedPattern = "$cleanBase#xy=${xNorm.coerceIn(0, 1000)},${yNorm.coerceIn(0, 1000)}"
+        fingerprintStore.upsert(
+            DomLobbyFingerprintEntity(
+                providerId = providerId,
+                gameId = normalizedKey,
+                lobbyUrlPattern = encodedPattern,
+                cssSelector = cssSelector,
+                textMatch = textMatch.ifBlank { prettyGameTitle(normalizedKey) },
+                successCount = 2,
+                lastVerifiedAt = nowProvider()
+            )
+        )
+    }
+
     suspend fun navigateToGame(
         tabId: String,
         providerId: String,
         gameId: String,
         lobbyUrl: String
     ): VisionNavResult {
-        val isAutoDiscovery = gameId.uppercase() in AUTO_DISCOVERY_TARGETS
-        val displayTarget = if (isAutoDiscovery) "best crash game" else gameId
+        val normalizedInput = gameId.trim().uppercase()
+        val isAutoDiscovery = normalizedInput in AUTO_DISCOVERY_TARGETS
+        val displayTarget = if (isAutoDiscovery) "Aviator / Crash game" else prettyGameTitle(normalizedInput)
+        val priorityGameIds = if (isAutoDiscovery) {
+            DEFAULT_PRIORITY_GAME_IDS
+        } else {
+            listOf(normalizeGameId(normalizedInput)) + DEFAULT_PRIORITY_GAME_IDS.filterNot { it == normalizeGameId(normalizedInput) }
+        }
+        val priorityGameLabels = priorityGameIds.map { prettyGameTitle(it) }
 
-        // Step 1: $0 Local Cache Check (for specific named games)
-        if (!isAutoDiscovery) {
+        // -------------------------------------------------------------------------
+        // TIER 1: $0 Local Calibrated / Learned DOM Fingerprint Replay
+        // -------------------------------------------------------------------------
+        val cacheCandidates = if (isAutoDiscovery) DEFAULT_PRIORITY_GAME_IDS else listOf(normalizeGameId(normalizedInput))
+        for (candidateId in cacheCandidates) {
+            val cached = fingerprintStore.getFingerprint(providerId, candidateId) ?: continue
             _bannerState.value = VisionNavBannerState(
                 tabId = tabId,
                 isRunning = true,
-                message = "Checking learned DOM shortcut for $displayTarget..."
+                message = "Opening ${cached.textMatch.ifBlank { prettyGameTitle(candidateId) }} via saved shortcut..."
             )
-            val cached = fingerprintStore.getFingerprint(providerId, gameId)
-            if (cached != null) {
-                val sent = bridgeClient.sendCommand(
-                    GameCommand(
-                        tabId = tabId,
-                        command = "TAP_LEARNED_FINGERPRINT",
-                        cssSelector = cached.cssSelector,
-                        textMatch = cached.textMatch
-                    )
+            val coords = parseEncodedCoords(cached.lobbyUrlPattern)
+            val sent = bridgeClient.sendCommand(
+                GameCommand(
+                    tabId = tabId,
+                    command = "TAP_LEARNED_FINGERPRINT",
+                    cssSelector = cached.cssSelector,
+                    textMatch = cached.textMatch,
+                    xNorm = coords?.first,
+                    yNorm = coords?.second
                 )
-                if (sent) {
-                    val iframeEvent = awaitIframeDetected(tabId, localCacheWaitMs)
-                    if (iframeEvent != null) {
-                        fingerprintStore.incrementSuccess(providerId, gameId, nowProvider())
-                        _bannerState.value = null
-                        runCatching { Log.i(TAG, "Zero-token cached fingerprint attached $gameId on $providerId") }
-                        return VisionNavResult.Success(
-                            usedVision = false,
-                            iframeUrl = iframeEvent.iframeUrl,
-                            selectedGameName = cached.textMatch.ifBlank { gameId }
-                        )
-                    }
+            )
+            if (sent) {
+                val iframeEvent = awaitIframeDetected(tabId, localCacheWaitMs)
+                if (iframeEvent != null) {
+                    fingerprintStore.incrementSuccess(providerId, candidateId, nowProvider())
+                    _bannerState.value = null
+                    runCatching { Log.i(TAG, "Tier 1 cached fingerprint attached $candidateId on $providerId") }
+                    return VisionNavResult.Success(
+                        usedVision = false,
+                        iframeUrl = iframeEvent.iframeUrl,
+                        selectedGameName = cached.textMatch.ifBlank { prettyGameTitle(candidateId) }
+                    )
                 }
-                runCatching { Log.w(TAG, "Cached fingerprint stale for $providerId/$gameId — escalating to Vision") }
+            }
+            runCatching { Log.w(TAG, "Tier 1 cached fingerprint stale for $providerId/$candidateId") }
+        }
+
+        // -------------------------------------------------------------------------
+        // TIER 2: $0 Zero-LLM Deterministic DOM Navigator (Category Menu -> Crash -> Card / Search)
+        // -------------------------------------------------------------------------
+        _bannerState.value = VisionNavBannerState(
+            tabId = tabId,
+            isRunning = true,
+            message = "DOM Navigator finding $displayTarget (0 tokens)..."
+        )
+        val domSent = bridgeClient.sendCommand(
+            GameCommand(
+                tabId = tabId,
+                command = "DOM_NAVIGATE_LOBBY",
+                targetGame = priorityGameLabels.first(),
+                priorityGames = priorityGameLabels
+            )
+        )
+        if (domSent) {
+            val domOutcome = awaitDomLobbyNavOrIframe(tabId, domNavWaitMs + localCacheWaitMs)
+            val matchedLabel = domOutcome.domResult?.matchedGame?.takeIf { it.isNotBlank() }
+                ?: domOutcome.domResult?.textMatch?.takeIf { it.isNotBlank() }
+
+            if (domOutcome.iframeDetected != null) {
+                val finalGameName = matchedLabel ?: priorityGameLabels.first()
+                val finalGameId = normalizeGameId(finalGameName)
+                domOutcome.domResult?.takeIf { it.found }?.let { res ->
+                    saveFingerprintDirect(
+                        providerId = providerId,
+                        gameId = finalGameId,
+                        lobbyUrl = lobbyUrl,
+                        cssSelector = res.cssSelector,
+                        textMatch = res.textMatch.ifBlank { finalGameName },
+                        xNorm = res.xNorm,
+                        yNorm = res.yNorm
+                    )
+                }
+                _bannerState.value = null
+                return VisionNavResult.Success(
+                    usedVision = false,
+                    iframeUrl = domOutcome.iframeDetected.iframeUrl,
+                    selectedGameName = finalGameName
+                )
             }
         }
 
-        // Step 2: Vision Escalation (up to 6 steps)
+        // -------------------------------------------------------------------------
+        // TIER 3: Direct Gemini 3.8 Flash Vision Escalation (up to 6 steps)
+        // -------------------------------------------------------------------------
         var lastCapturedFingerprint: GameEvent.VisionFingerprintCaptured? = null
         var discoveredGameName: String? = null
 
@@ -183,14 +267,14 @@ class HybridLobbyNavigator(
                 tabId = tabId,
                 isRunning = true,
                 message = if (isAutoDiscovery) {
-                    "AI Vision scanning crash games lobby (step ${stepIndex + 1}/$maxVisionSteps)..."
+                    "Gemini Vision scanning lobby (step ${stepIndex + 1}/$maxVisionSteps)..."
                 } else {
-                    "AI Vision locating $displayTarget (step ${stepIndex + 1}/$maxVisionSteps)..."
+                    "Gemini Vision locating $displayTarget (step ${stepIndex + 1}/$maxVisionSteps)..."
                 }
             )
 
             val jpeg = frameCapturer.captureCompressedJpeg()
-                ?: return fail(tabId, "Could not capture browser screenshot for Vision navigation")
+                ?: return fail(tabId, "Browser screen is still rendering. Wait a moment or tap Calibrate.")
 
             val actionResult = visionApiClient.requestVisionStep(
                 screenshotJpeg = jpeg,
@@ -206,11 +290,8 @@ class HybridLobbyNavigator(
                 discoveredGameName = visionAction.selectedGameName.trim()
             }
             val effectiveGameId = discoveredGameName
-                ?.uppercase()
-                ?.replace(Regex("[^A-Z0-9]+"), "_")
-                ?.trim('_')
-                ?.takeIf { it.isNotBlank() }
-                ?: gameId
+                ?.let { normalizeGameId(it) }
+                ?: normalizeGameId(gameId)
 
             when (visionAction.action.uppercase()) {
                 "GAME_READY" -> {
@@ -262,10 +343,7 @@ class HybridLobbyNavigator(
                     }
                     if (captured.iframeDetected != null) {
                         val finalGameId = discoveredGameName
-                            ?.uppercase()
-                            ?.replace(Regex("[^A-Z0-9]+"), "_")
-                            ?.trim('_')
-                            ?.takeIf { it.isNotBlank() }
+                            ?.let { normalizeGameId(it) }
                             ?: effectiveGameId
                         saveFingerprintIfCaptured(providerId, finalGameId, lobbyUrl, lastCapturedFingerprint)
                         _bannerState.value = null
@@ -304,12 +382,38 @@ class HybridLobbyNavigator(
                 }
 
                 else -> {
+                    // WAIT or transient loading frame
                     delay(stepSettleDelayMs)
                 }
             }
         }
 
-        return fail(tabId, "Could not locate $displayTarget within $maxVisionSteps vision steps")
+        return fail(tabId, "Could not locate $displayTarget within $maxVisionSteps steps. Try tapping Calibrate once.")
+    }
+
+    private suspend fun saveFingerprintDirect(
+        providerId: String,
+        gameId: String,
+        lobbyUrl: String,
+        cssSelector: String,
+        textMatch: String,
+        xNorm: Int,
+        yNorm: Int
+    ) {
+        if (cssSelector.isBlank() && textMatch.isBlank()) return
+        val cleanBase = lobbyUrl.substringBefore("#xy=")
+        val encodedPattern = if (xNorm > 0 || yNorm > 0) "$cleanBase#xy=$xNorm,$yNorm" else cleanBase
+        fingerprintStore.upsert(
+            DomLobbyFingerprintEntity(
+                providerId = providerId,
+                gameId = gameId,
+                lobbyUrlPattern = encodedPattern,
+                cssSelector = cssSelector,
+                textMatch = textMatch,
+                successCount = 1,
+                lastVerifiedAt = nowProvider()
+            )
+        )
     }
 
     private suspend fun saveFingerprintIfCaptured(
@@ -319,17 +423,14 @@ class HybridLobbyNavigator(
         captured: GameEvent.VisionFingerprintCaptured?
     ) {
         if (captured == null) return
-        if (captured.cssSelector.isBlank() && captured.textMatch.isBlank()) return
-        fingerprintStore.upsert(
-            DomLobbyFingerprintEntity(
-                providerId = providerId,
-                gameId = gameId,
-                lobbyUrlPattern = lobbyUrl,
-                cssSelector = captured.cssSelector,
-                textMatch = captured.textMatch,
-                successCount = 1,
-                lastVerifiedAt = nowProvider()
-            )
+        saveFingerprintDirect(
+            providerId = providerId,
+            gameId = gameId,
+            lobbyUrl = lobbyUrl,
+            cssSelector = captured.cssSelector,
+            textMatch = captured.textMatch,
+            xNorm = captured.xNorm,
+            yNorm = captured.yNorm
         )
     }
 
@@ -339,6 +440,48 @@ class HybridLobbyNavigator(
                 .filter { it is GameEvent.IframeDetected && it.tabId == tabId }
                 .firstOrNull() as? GameEvent.IframeDetected
         }
+    }
+
+    private data class DomNavObservation(
+        val domResult: GameEvent.DomLobbyNavResult? = null,
+        val iframeDetected: GameEvent.IframeDetected? = null
+    )
+
+    private suspend fun awaitDomLobbyNavOrIframe(tabId: String, timeoutMs: Long): DomNavObservation {
+        var domRes: GameEvent.DomLobbyNavResult? = null
+        var iframe: GameEvent.IframeDetected? = null
+        withTimeoutOrNull(timeoutMs) {
+            try {
+                bridgeClient.incomingEvents.collect { ev ->
+                    if (ev.tabId != tabId) return@collect
+                    when (ev) {
+                        is GameEvent.DomLobbyNavResult -> {
+                            domRes = ev
+                            if (!ev.found) {
+                                throw FoundDomNavDone()
+                            } else {
+                                val chosen = ev.matchedGame.ifBlank { ev.textMatch.ifBlank { "crash game" } }
+                                _bannerState.value = VisionNavBannerState(
+                                    tabId = tabId,
+                                    isRunning = true,
+                                    message = "Entering $chosen..."
+                                )
+                            }
+                        }
+                        is GameEvent.IframeDetected -> {
+                            iframe = ev
+                            throw FoundIframeAbort()
+                        }
+                        else -> Unit
+                    }
+                }
+            } catch (_: FoundDomNavDone) {
+                // DOM navigator completed
+            } catch (_: FoundIframeAbort) {
+                // Game iframe already attached
+            }
+        }
+        return DomNavObservation(domResult = domRes, iframeDetected = iframe)
     }
 
     private data class StepObservation(
@@ -370,6 +513,7 @@ class HybridLobbyNavigator(
     }
 
     private class FoundIframeAbort : Exception()
+    private class FoundDomNavDone : Exception()
 
     private fun fail(tabId: String, message: String): VisionNavResult.Failed {
         _bannerState.value = VisionNavBannerState(
@@ -383,6 +527,7 @@ class HybridLobbyNavigator(
 
     companion object {
         private const val TAG = "TerBetVisionNav"
+        val DEFAULT_PRIORITY_GAME_IDS = listOf("AVIATOR", "SUPER_HERO", "SUPER_JET")
         val AUTO_DISCOVERY_TARGETS = setOf(
             "AUTO_CRASH",
             "AUTO",
@@ -390,5 +535,36 @@ class HybridLobbyNavigator(
             "BEST_CRASH_GAME",
             "LOBBY"
         )
+
+        fun normalizeGameId(raw: String): String {
+            return raw.trim()
+                .uppercase()
+                .replace(Regex("[^A-Z0-9]+"), "_")
+                .trim('_')
+                .ifBlank { "AVIATOR" }
+        }
+
+        fun prettyGameTitle(gameId: String): String {
+            return when (normalizeGameId(gameId)) {
+                "AVIATOR" -> "Aviator"
+                "SUPER_HERO" -> "Super Hero"
+                "SUPER_JET" -> "Super Jet"
+                "CRASH_MENU" -> "Crash Menu"
+                else -> gameId.replace('_', ' ')
+                    .lowercase()
+                    .split(' ')
+                    .joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+            }
+        }
+
+        fun parseEncodedCoords(pattern: String): Pair<Int, Int>? {
+            val idx = pattern.indexOf("#xy=")
+            if (idx < 0) return null
+            val parts = pattern.substring(idx + 4).split(",")
+            if (parts.size != 2) return null
+            val x = parts[0].trim().toIntOrNull() ?: return null
+            val y = parts[1].trim().toIntOrNull() ?: return null
+            return x.coerceIn(0, 1000) to y.coerceIn(0, 1000)
+        }
     }
 }

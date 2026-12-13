@@ -23,6 +23,22 @@ DEFAULT_TOKENROUTER_BASE_URL = "https://api.tokenrouter.com/v1"
 SUPPORTED_MODEL_CATALOG: list[dict[str, Any]] = [
     # Direct Gemini API (google:)
     {
+        "spec": "google:gemini-3.8-flash",
+        "provider": "google",
+        "tier": "vision",
+        "is_free": False,
+        "supports_vision": True,
+        "notes": "Direct Gemini 3.8 Flash API — pinned primary multimodal Vision & fast agent model.",
+    },
+    {
+        "spec": "google:gemini-flash-latest",
+        "provider": "google",
+        "tier": "fast",
+        "is_free": False,
+        "supports_vision": True,
+        "notes": "Direct Gemini API latest Flash alias — resilient Vision & fast fallback.",
+    },
+    {
         "spec": "google:gemini-2.5-flash",
         "provider": "google",
         "tier": "fast",
@@ -132,6 +148,8 @@ SUPPORTED_MODEL_CATALOG: list[dict[str, Any]] = [
 
 # Conservative fallback pricing (USD per 1M tokens: input, output) when provider doesn't return exact cost
 MODEL_PRICING_PER_MILLION_USD: dict[str, tuple[Decimal, Decimal]] = {
+    "gemini-3.8-flash": (Decimal("0.15"), Decimal("0.60")),
+    "gemini-flash-latest": (Decimal("0.15"), Decimal("0.60")),
     "gemini-2.5-flash": (Decimal("0.15"), Decimal("0.60")),
     "gemini-2.5-flash-lite": (Decimal("0.075"), Decimal("0.30")),
     "gemini-2.5-pro": (Decimal("1.25"), Decimal("10.00")),

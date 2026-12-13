@@ -36,8 +36,11 @@ import com.terbet.core.model.browser.LiveTabTelemetry
 import com.terbet.core.model.browser.TabNavigationSnapshot
 import android.content.Intent
 import android.net.Uri
+import com.terbet.core.browser.vision.HybridLobbyNavigator
 import com.terbet.core.browser.vision.VisionNavBannerState
 import com.terbet.core.browser.vision.VisionNavResult
+import com.terbet.core.model.browser.GameCommand
+import com.terbet.core.model.browser.GameEvent
 import com.terbet.core.network.AgentChatRequestDto
 import com.terbet.core.network.AgentQuotaDto
 import com.terbet.core.network.ApkDownloadOutcome
@@ -139,7 +142,8 @@ data class TerBetUiState(
     val tabNavigation: Map<String, TabNavigationSnapshot> = emptyMap(),
     val biometricAvailability: BiometricAvailability = BiometricAvailability.Unavailable,
     val updateDownloadProgress: Int? = null,
-    val selectedTargetByTab: Map<String, String> = emptyMap()
+    val selectedTargetByTab: Map<String, String> = emptyMap(),
+    val activeCalibrationTarget: String? = null
 )
 
 class TerBetViewModel(application: Application) : AndroidViewModel(application) {
@@ -158,6 +162,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private val _agentFeed = MutableStateFlow<List<AgentFeedItem>>(emptyList())
     private val _agentSending = MutableStateFlow(false)
     private val _uploadingCloudCsv = MutableStateFlow(false)
+    private val _activeCalibrationTarget = MutableStateFlow<String?>(null)
     private val _navigationRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val navigationRequests: SharedFlow<String> = _navigationRequests.asSharedFlow()
 
@@ -242,9 +247,10 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         authRealtimeFlow,
         agentVisionFlow,
         _selectedTargetByTab,
-        autonomousMissionExecutor.missionState
-    ) { authRt, agentVis, selectedTargets, activeMission ->
-        Phase6dBundle(authRt, agentVis, selectedTargets, activeMission)
+        autonomousMissionExecutor.missionState,
+        _activeCalibrationTarget
+    ) { authRt, agentVis, selectedTargets, activeMission, activeCalibrationTarget ->
+        Phase6dBundle(authRt, agentVis, selectedTargets, activeMission, activeCalibrationTarget)
     }
 
     val uiState: StateFlow<TerBetUiState> = combine(
@@ -300,7 +306,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             tabNavigation = bridge.tabNavigation,
             biometricAvailability = container.biometricAuthManager.checkAvailability(),
             updateDownloadProgress = bridge.updateDownloadProgress,
-            selectedTargetByTab = selectedTargets
+            selectedTargetByTab = selectedTargets,
+            activeCalibrationTarget = phase6d.activeCalibrationTarget
         )
     }.stateIn(
         scope = viewModelScope,
@@ -357,6 +364,32 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
                 _agentFeed.update { it + entry }
+            }
+        }
+
+        // Persist 1-tap user browser calibration directly into Room DOM fingerprint store
+        viewModelScope.launch(Dispatchers.IO) {
+            container.geckoBridgeManager.incomingEvents.collect { ev ->
+                if (ev is GameEvent.CalibrationCaptured) {
+                    val tab = db.workspaceDao().getTabById(ev.tabId)
+                        ?: uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+                        ?: uiState.value.tabs.firstOrNull()
+                    val providerId = tab?.providerId ?: "FOOTBALL_COM"
+                    val lobbyUrl = tab?.currentUrl?.takeIf { it.isNotBlank() }
+                        ?: "https://www.football.com/ng/games"
+                    container.hybridLobbyNavigator.saveCalibratedTarget(
+                        providerId = providerId,
+                        targetKey = ev.targetKey,
+                        lobbyUrl = lobbyUrl,
+                        cssSelector = ev.cssSelector,
+                        textMatch = ev.textMatch,
+                        xNorm = ev.xNorm,
+                        yNorm = ev.yNorm
+                    )
+                    _activeCalibrationTarget.value = null
+                    val label = HybridLobbyNavigator.prettyGameTitle(ev.targetKey)
+                    _syncFeedback.value = "Saved $0 shortcut for $label"
+                }
             }
         }
 
@@ -1511,10 +1544,24 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         )
         when (result) {
             is VisionNavResult.Success -> {
+                val chosenTitle = result.selectedGameName?.takeIf { it.isNotBlank() } ?: activeTab.title
+                if (!result.selectedGameName.isNullOrBlank()) {
+                    val normalizedGameId = HybridLobbyNavigator.normalizeGameId(result.selectedGameName)
+                    withContext(Dispatchers.IO) {
+                        db.workspaceDao().upsertTab(
+                            activeTab.copy(
+                                gameId = normalizedGameId,
+                                title = chosenTitle,
+                                iframeUrl = result.iframeUrl ?: activeTab.iframeUrl,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                }
                 _syncFeedback.value = if (result.usedVision) {
-                    "AI Vision located ${activeTab.title} and cached DOM shortcut"
+                    "Gemini Vision entered $chosenTitle and saved $0 shortcut"
                 } else {
-                    "Instant DOM shortcut attached ${activeTab.title}"
+                    "Opened $chosenTitle via $0 DOM navigation"
                 }
             }
             is VisionNavResult.NeedsUserIntervention -> {
@@ -1523,6 +1570,39 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             is VisionNavResult.Failed -> {
                 _syncFeedback.value = result.reason
             }
+        }
+    }
+
+    fun startBrowserCalibration(targetKey: String) {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull()
+        if (activeTab == null) {
+            _syncFeedback.value = "Open Football.com in the Browser first to calibrate"
+            return
+        }
+        val normalized = HybridLobbyNavigator.normalizeGameId(targetKey)
+        _activeCalibrationTarget.value = normalized
+        container.geckoBridgeManager.sendCommand(
+            GameCommand(
+                tabId = activeTab.tabId,
+                command = "START_CALIBRATION",
+                calibrationTarget = normalized
+            )
+        )
+        _syncFeedback.value = "Tap ${HybridLobbyNavigator.prettyGameTitle(normalized)} on the page to save shortcut"
+    }
+
+    fun cancelBrowserCalibration() {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull()
+        _activeCalibrationTarget.value = null
+        if (activeTab != null) {
+            container.geckoBridgeManager.sendCommand(
+                GameCommand(
+                    tabId = activeTab.tabId,
+                    command = "STOP_CALIBRATION"
+                )
+            )
         }
     }
 
@@ -1568,7 +1648,21 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             val rt = stateSnapshot.runtimeStates.firstOrNull { it.tabId == tab.tabId }
             val tel = stateSnapshot.tabTelemetry[tab.tabId]
             val snap = stateSnapshot.engineSnapshots[tab.tabId]
-            val bal = snap?.activeBalance ?: tel?.liveBalance ?: rt?.lastKnownBalance ?: MoneyMath.ZERO
+            val realBal = tel?.realWalletBalance?.takeIf { it > MoneyMath.ZERO }
+                ?: rt?.lastKnownBalance?.takeIf { it > MoneyMath.ZERO }
+                ?: (if (tab.executionMode.equals("REAL", ignoreCase = true)) {
+                    snap?.activeBalance?.takeIf { it > MoneyMath.ZERO }
+                } else {
+                    null
+                })
+                ?: MoneyMath.ZERO
+            val activeBal = when {
+                realBal > MoneyMath.ZERO && tab.executionMode.equals("REAL", ignoreCase = true) -> realBal
+                snap?.activeBalance != null && snap.activeBalance > MoneyMath.ZERO -> snap.activeBalance
+                tel?.liveBalance != null && tel.liveBalance > MoneyMath.ZERO -> tel.liveBalance
+                realBal > MoneyMath.ZERO -> realBal
+                else -> MoneyMath.ZERO
+            }
             ClientTabContextDto(
                 tabId = tab.tabId,
                 providerId = tab.providerId,
@@ -1577,9 +1671,11 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                 currentUrl = stateSnapshot.tabNavigation[tab.tabId]?.currentUrl?.ifBlank { tab.currentUrl } ?: tab.currentUrl,
                 isActive = tab.isActiveTab == 1,
                 isRunning = rt?.isRunning == 1,
-                iframeConnected = tel?.iframeConnected == true || !tab.iframeUrl.isNullOrBlank(),
+                iframeConnected = tel?.iframeConnected == true,
                 executionMode = tab.executionMode,
-                liveBalanceNgn = bal.toDouble(),
+                liveBalanceNgn = activeBal.toDouble(),
+                realWalletBalanceNgn = realBal.toDouble(),
+                isLoggedIn = realBal > MoneyMath.ZERO,
                 assignedStrategyId = rt?.strategyId.orEmpty()
             )
         }
@@ -1616,7 +1712,11 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
-        val walletBalances = clientTabs.associate { it.providerId to it.liveBalanceNgn }
+        val walletBalances = clientTabs
+            .groupBy { it.providerId }
+            .mapValues { (_, tabsForProvider) ->
+                tabsForProvider.maxOfOrNull { it.realWalletBalanceNgn } ?: 0.0
+            }
 
         val chatResult = container.cloudRepository.requestAgentChat(
             AgentChatRequestDto(
@@ -2199,7 +2299,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val authRt: AuthRealtimeBundle,
         val agentVis: AgentVisionBundle,
         val selectedTargets: Map<String, String>,
-        val activeMission: AutonomousMissionState?
+        val activeMission: AutonomousMissionState?,
+        val activeCalibrationTarget: String?
     )
 }
 

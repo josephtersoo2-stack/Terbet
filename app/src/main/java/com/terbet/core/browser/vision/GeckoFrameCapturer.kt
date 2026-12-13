@@ -1,11 +1,21 @@
 package com.terbet.core.browser.vision
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
-import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Rect
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.view.PixelCopy
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoView
 import java.io.ByteArrayOutputStream
@@ -24,9 +34,13 @@ interface FrameCaptureProvider {
 }
 
 /**
- * Captures the live GeckoView framebuffer via [GeckoView.capturePixels], scales it down to
- * [maxWidthPx] (default 720px), and JPEG-compresses it strictly under [maxBytes] (default 400KB)
- * to match the backend `/terbet-api/v1/agent/vision/` upload budget.
+ * Captures the live GeckoView hardware compositor surface via:
+ * 1. [GeckoView.capturePixels] (primary compositor readback), validated with [isLikelyBlankBitmap]
+ * 2. Android hardware [PixelCopy.request] against the host [Activity] window bounds of [GeckoView]
+ *    (reliable hardware SurfaceView fallback — NEVER falls back to View.draw(canvas) which
+ *    produces solid white/blank frames over a SurfaceView).
+ *
+ * Scales down to [maxWidthPx] (default 720px) and compresses strictly under [maxBytes] (default 400KB).
  */
 class GeckoFrameCapturer : FrameCaptureProvider {
 
@@ -45,7 +59,7 @@ class GeckoFrameCapturer : FrameCaptureProvider {
 
     fun isAttached(): Boolean {
         val view = viewRef?.get() ?: return false
-        return view.width > 0 && view.height > 0
+        return view.isAttachedToWindow && view.width > 0 && view.height > 0
     }
 
     override suspend fun captureCompressedJpeg(
@@ -53,10 +67,31 @@ class GeckoFrameCapturer : FrameCaptureProvider {
         maxBytes: Int
     ): ByteArray? {
         val geckoView = viewRef?.get() ?: return null
-        val rawBitmap = withContext(Dispatchers.Main) {
-            captureFromGeckoView(geckoView)
-        } ?: return null
 
+        // Retry up to 3 times if the hardware surface is mid-swap or transiently blank
+        var nonBlankBitmap: Bitmap? = null
+        for (attempt in 0 until 3) {
+            val candidate = withContext(Dispatchers.Main) {
+                captureHardwareFrame(geckoView)
+            }
+            if (candidate != null) {
+                val blank = withContext(Dispatchers.Default) {
+                    isLikelyBlankBitmap(candidate)
+                }
+                if (!blank) {
+                    nonBlankBitmap = candidate
+                    break
+                } else {
+                    Log.w(TAG, "Discarded blank/solid GeckoView frame on attempt ${attempt + 1}")
+                    if (!candidate.isRecycled) candidate.recycle()
+                }
+            }
+            if (attempt < 2) {
+                delay(450L)
+            }
+        }
+
+        val rawBitmap = nonBlankBitmap ?: return null
         return withContext(Dispatchers.Default) {
             try {
                 compressBitmapToBudget(rawBitmap, maxWidthPx = maxWidthPx, maxBytes = maxBytes)
@@ -68,22 +103,80 @@ class GeckoFrameCapturer : FrameCaptureProvider {
         }
     }
 
-    private suspend fun captureFromGeckoView(geckoView: GeckoView): Bitmap? {
-        val captured = runCatching {
-            awaitGeckoBitmap(geckoView.capturePixels())
-        }.getOrNull()
-        if (captured != null) return captured
+    private suspend fun captureHardwareFrame(geckoView: GeckoView): Bitmap? {
+        if (!geckoView.isAttachedToWindow || geckoView.width <= 0 || geckoView.height <= 0) {
+            return null
+        }
 
-        // Fallback software view draw if hardware surface capture is unavailable
-        if (geckoView.width <= 0 || geckoView.height <= 0) return null
-        return runCatching {
-            val bmp = Bitmap.createBitmap(geckoView.width, geckoView.height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bmp)
-            geckoView.draw(canvas)
-            bmp
-        }.onFailure { err ->
-            Log.w(TAG, "GeckoView software fallback capture failed", err)
+        // 1. Primary: GeckoView compositor capturePixels() with strict timeout
+        val geckoBmp = runCatching {
+            withTimeoutOrNull(2_500L) {
+                awaitGeckoBitmap(geckoView.capturePixels())
+            }
         }.getOrNull()
+        if (geckoBmp != null && !isLikelyBlankBitmap(geckoBmp)) {
+            return geckoBmp
+        }
+        geckoBmp?.let { if (!it.isRecycled) it.recycle() }
+
+        // 2. Hardware fallback: Android PixelCopy against the Activity Window's exact GeckoView rect
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val pixelCopyBmp = captureViaPixelCopy(geckoView)
+            if (pixelCopyBmp != null) {
+                return pixelCopyBmp
+            }
+        }
+
+        return null
+    }
+
+    private suspend fun captureViaPixelCopy(geckoView: GeckoView): Bitmap? {
+        val activity = findActivity(geckoView.context) ?: return null
+        val window = activity.window ?: return null
+        val width = geckoView.width
+        val height = geckoView.height
+        if (width <= 0 || height <= 0) return null
+
+        val location = IntArray(2)
+        geckoView.getLocationInWindow(location)
+        val rect = Rect(
+            location[0].coerceAtLeast(0),
+            location[1].coerceAtLeast(0),
+            (location[0] + width).coerceAtLeast(1),
+            (location[1] + height).coerceAtLeast(1)
+        )
+        if (rect.width() <= 0 || rect.height() <= 0) return null
+
+        val destBitmap = runCatching {
+            Bitmap.createBitmap(rect.width(), rect.height(), Bitmap.Config.ARGB_8888)
+        }.getOrNull() ?: return null
+
+        val copyResult = withTimeoutOrNull(2_500L) {
+            suspendCancellableCoroutine<Int> { cont ->
+                try {
+                    PixelCopy.request(
+                        window,
+                        rect,
+                        destBitmap,
+                        { resultCode ->
+                            if (cont.isActive) cont.resume(resultCode)
+                        },
+                        Handler(Looper.getMainLooper())
+                    )
+                } catch (err: Exception) {
+                    Log.w(TAG, "PixelCopy.request failed: ${err.message}")
+                    if (cont.isActive) cont.resume(PixelCopy.ERROR_UNKNOWN)
+                }
+            }
+        }
+
+        return if (copyResult == PixelCopy.SUCCESS) {
+            destBitmap
+        } else {
+            Log.w(TAG, "PixelCopy unsuccessful (code=$copyResult)")
+            if (!destBitmap.isRecycled) destBitmap.recycle()
+            null
+        }
     }
 
     private suspend fun awaitGeckoBitmap(result: GeckoResult<Bitmap>): Bitmap? {
@@ -100,8 +193,54 @@ class GeckoFrameCapturer : FrameCaptureProvider {
         }
     }
 
+    private fun findActivity(context: Context): Activity? {
+        var current: Context? = context
+        while (current is ContextWrapper) {
+            if (current is Activity) return current
+            current = current.baseContext
+        }
+        return current as? Activity
+    }
+
     companion object {
         private const val TAG = "TerBetFrameCapturer"
+
+        /**
+         * Fast interior 6x6 pixel grid check that detects blank white, solid black, or fully
+         * transparent frames before they can waste a Vision API call or trigger false blockers.
+         */
+        fun isLikelyBlankBitmap(bitmap: Bitmap): Boolean {
+            if (bitmap.isRecycled || bitmap.width < 16 || bitmap.height < 16) return true
+            val cols = 6
+            val rows = 6
+            val startX = (bitmap.width * 0.10f).toInt()
+            val endX = (bitmap.width * 0.90f).toInt().coerceAtLeast(startX + 1)
+            val startY = (bitmap.height * 0.10f).toInt()
+            val endY = (bitmap.height * 0.90f).toInt().coerceAtLeast(startY + 1)
+
+            val distinctBuckets = HashSet<Int>()
+            var opaqueCount = 0
+            for (r in 0 until rows) {
+                val y = startY + ((endY - startY) * r) / (rows - 1).coerceAtLeast(1)
+                for (c in 0 until cols) {
+                    val x = startX + ((endX - startX) * c) / (cols - 1).coerceAtLeast(1)
+                    val px = bitmap.getPixel(
+                        x.coerceIn(0, bitmap.width - 1),
+                        y.coerceIn(0, bitmap.height - 1)
+                    )
+                    if (Color.alpha(px) > 16) {
+                        opaqueCount++
+                    }
+                    // Quantize RGB into 16-level buckets to ignore minor anti-aliasing noise
+                    val bucket = ((Color.red(px) shr 4) shl 8) or
+                        ((Color.green(px) shr 4) shl 4) or
+                        (Color.blue(px) shr 4)
+                    distinctBuckets.add(bucket)
+                }
+            }
+            // Fewer than 3 distinct color buckets across the entire page interior => solid/blank frame
+            return opaqueCount == 0 || distinctBuckets.size < 3
+        }
 
         fun compressBitmapToBudget(
             source: Bitmap,
@@ -117,7 +256,7 @@ class GeckoFrameCapturer : FrameCaptureProvider {
                 source
             }
             return try {
-                var quality = 65
+                var quality = 70
                 var outputBytes: ByteArray
                 do {
                     val baos = ByteArrayOutputStream()

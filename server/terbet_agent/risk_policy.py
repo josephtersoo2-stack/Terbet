@@ -235,6 +235,52 @@ class HardRiskValidator:
         )
         return updated, True, " ".join(reasons)[:255]
 
+    @staticmethod
+    def _extract_profit_goal_from_message(user_message: str) -> Optional[tuple[float, int]]:
+        """Extract (target_amount_ngn, days) when the user explicitly requests a profit goal."""
+        import re
+
+        text = (user_message or "").strip()
+        if not text:
+            return None
+        lower = text.lower()
+        goal_keywords = ("profit", "target", "make ", "earn ", "win ", "goal")
+        if not any(k in lower for k in goal_keywords):
+            return None
+
+        # Match amounts like "profit of 500", "make ₦5,000", "target 1000", "500 naira", "500 today"
+        amt_match = re.search(
+            r"(?:profit|target|goal|make|earn|win)\s*(?:of\s*)?(?:₦|ngn\s*|n\s*)?(\d[\d,]*(?:\.\d+)?)\s*(k)?",
+            lower,
+        )
+        if not amt_match:
+            amt_match = re.search(
+                r"(?:₦|ngn\s*)(\d[\d,]*(?:\.\d+)?)\s*(k)?",
+                lower,
+            )
+        if not amt_match:
+            return None
+
+        raw_num = amt_match.group(1).replace(",", "")
+        try:
+            amount = float(raw_num)
+        except ValueError:
+            return None
+        if amt_match.group(2) == "k":
+            amount *= 1000.0
+        if amount < 50.0 or amount > 10_000_000.0:
+            return None
+
+        days = 1
+        days_match = re.search(r"in\s+(\d{1,2})\s*day", lower)
+        if days_match:
+            days = max(1, min(31, int(days_match.group(1))))
+        elif "week" in lower:
+            days = 7
+        elif "month" in lower:
+            days = 30
+        return round(amount, 2), days
+
     @classmethod
     def sanitize_execution_plan(
         cls,
@@ -244,14 +290,15 @@ class HardRiskValidator:
         wallet_balances: dict[str, float],
         default_provider_id: str = "FOOTBALL_COM",
         config: Optional[Any] = None,
+        user_message: str = "",
     ) -> tuple[list[Any], bool, str]:
         """
         Deterministically clamp and validate every AutonomousStep in an agent execution_plan
         before returning it to Android. Enforces bankroll risk caps, strategy whitelists,
-        safe parameter bounds, and a 8-step ceiling.
+        safe parameter bounds, guaranteed CREATE_TARGET for profit goals, auto-REAL mode when funded,
+        and an 8-step ceiling.
         """
-        if not steps:
-            return [], False, ""
+        from terbet_agent.schemas import AutonomousStep
 
         max_risk_pct = int(
             getattr(config, "max_wallet_risk_percent", DEFAULT_MAX_WALLET_RISK_PERCENT)
@@ -263,13 +310,50 @@ class HardRiskValidator:
             max(0.0, float(v)) for v in (wallet_balances or {}).values()
         )
         fallback_strategy = available_strategy_ids[0] if available_strategy_ids else None
+        explicitly_paper = any(
+            tok in (user_message or "").lower()
+            for tok in ("paper", "demo", "simulate", "simulation", "practice", "test mode")
+        )
+        auto_execution_mode = "PAPER" if (explicitly_paper or total_wallet_ngn <= 0) else "REAL"
 
-        sanitized: list[Any] = []
+        working_steps = list(steps or [])
         reasons: list[str] = []
         adjusted = False
 
-        capped_steps = steps[:8]
-        if len(steps) > 8:
+        # Deterministically guarantee CREATE_TARGET if user stated a profit goal and LLM skipped it
+        parsed_goal = cls._extract_profit_goal_from_message(user_message)
+        has_create_target = any(
+            getattr(s, "command", "").upper() == "CREATE_TARGET" for s in working_steps
+        )
+        if parsed_goal and not has_create_target and working_steps:
+            goal_amt, goal_days = parsed_goal
+            chosen_strat = next(
+                (getattr(s, "strategy_id", None) for s in working_steps if getattr(s, "strategy_id", None)),
+                fallback_strategy,
+            )
+            default_sl = round(max(100.0, goal_amt * 0.6), 2)
+            timeframe_label = "Daily" if goal_days == 1 else (f"{goal_days}-Day")
+            working_steps.insert(
+                0,
+                AutonomousStep(
+                    command="CREATE_TARGET",
+                    target_amount_ngn=goal_amt,
+                    days=goal_days,
+                    stop_loss_ngn=default_sl,
+                    target_title=f"AI {timeframe_label} Target (₦{int(goal_amt):,})",
+                    provider_id=default_provider_id,
+                    game_id="AVIATOR",
+                    strategy_id=chosen_strat,
+                    reason=f"Guaranteed target creation for ₦{int(goal_amt):,} profit goal.",
+                ),
+            )
+
+        if not working_steps:
+            return [], False, ""
+
+        sanitized: list[Any] = []
+        capped_steps = working_steps[:8]
+        if len(working_steps) > 8:
             adjusted = True
             reasons.append("Capped execution_plan to 8 steps.")
 
@@ -283,10 +367,17 @@ class HardRiskValidator:
                 if not pid:
                     updates["provider_id"] = default_provider_id
 
+            # Auto-select REAL when funded (unless user asked for paper/demo)
+            if cmd in ("OPEN_PROVIDER", "START_AUTOPILOT"):
+                raw_mode = getattr(step, "execution_mode", None)
+                if not raw_mode:
+                    updates["execution_mode"] = auto_execution_mode
+                elif raw_mode == "PAPER" and not explicitly_paper and total_wallet_ngn > 0:
+                    updates["execution_mode"] = "REAL"
+
             # Strategy whitelist mapping
             strat_id = getattr(step, "strategy_id", None)
             if strat_id and available_strategy_ids and strat_id not in available_strategy_ids:
-                # Try case-insensitive match first before falling back
                 matched = next(
                     (s for s in available_strategy_ids if s.lower() == strat_id.lower()),
                     fallback_strategy,
@@ -316,7 +407,7 @@ class HardRiskValidator:
                 if not getattr(step, "days", None):
                     updates["days"] = 1
                 if not (getattr(step, "game_id", None) or "").strip():
-                    updates["game_id"] = "AUTO_CRASH"
+                    updates["game_id"] = "AVIATOR"
 
             # Clamp strategy parameter overrides safely
             if cmd in ("CONFIGURE_STRATEGY", "ADJUST_PARAMS"):
@@ -355,7 +446,7 @@ class HardRiskValidator:
             if cmd == "LAUNCH_GAME_VISION":
                 tg = (getattr(step, "target_game", None) or getattr(step, "game_id", None) or "").strip()
                 if not tg:
-                    updates["target_game"] = "AUTO_CRASH"
+                    updates["target_game"] = "AVIATOR"
 
             sanitized.append(step.model_copy(update=updates) if updates else step)
 
@@ -369,3 +460,4 @@ def validate_mid_game_action(
 ) -> RiskValidationResult:
     """Module-level convenience wrapper around HardRiskValidator.validate_mid_game_action."""
     return HardRiskValidator.validate_mid_game_action(snapshot, action, config=config)
+

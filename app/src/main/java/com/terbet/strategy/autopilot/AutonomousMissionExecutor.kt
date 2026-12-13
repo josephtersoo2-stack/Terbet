@@ -68,7 +68,7 @@ private data class MissionRunContext(
     var strategyId: String? = null,
     var providerId: String = "FOOTBALL_COM",
     var tabId: String? = null,
-    var selectedGameId: String = "AUTO_CRASH",
+    var selectedGameId: String = "AVIATOR",
     var selectedGameTitle: String? = null
 )
 
@@ -209,7 +209,7 @@ class AutonomousMissionExecutor(
                                 activeTabId = lastContext.tabId
                             )
                         }
-                        onFeedback("AI Mission paused: ${outcome.reason}")
+                        onFeedback("AI Mission paused — tap Resume in browser when ready")
                         return
                     }
                     is StepExecutionOutcome.Failed -> {
@@ -284,10 +284,11 @@ class AutonomousMissionExecutor(
         val providerId = resolveProviderId(step.providerId)
         val strategy = resolveStrategy(step.strategyId)
             ?: return StepExecutionOutcome.Failed("No strategy found in local library")
-        val gameId = step.gameId?.trim()?.uppercase()?.ifBlank { "AUTO_CRASH" } ?: "AUTO_CRASH"
+        val gameId = step.gameId?.trim()?.uppercase()?.ifBlank { "AVIATOR" } ?: "AVIATOR"
         val title = step.targetTitle?.trim()?.takeIf { it.isNotBlank() }
             ?: "AI ${timeframe.label} Goal (${MoneyMath.formatCompactNaira(targetAmount)})"
 
+        // Always ADD alongside existing targets (archivePrevious = false) so default/user targets stay intact
         val created = targetPortfolioManager.createTargetWithSplits(
             timeframe = timeframe,
             targetAmount = targetAmount,
@@ -303,7 +304,7 @@ class AutonomousMissionExecutor(
             ),
             title = title,
             strategyId = strategy.id,
-            archivePrevious = true
+            archivePrevious = false
         )
         val splits = database.targetDao().getSplitsForTarget(created.id)
         lastContext.targetId = created.id
@@ -315,7 +316,7 @@ class AutonomousMissionExecutor(
 
         onEnqueueCloudSync()
         return StepExecutionOutcome.Success(
-            "Created ${timeframe.label} target ${MoneyMath.formatNaira(targetAmount)} (SL ${MoneyMath.formatNaira(stopLoss)}) • ${strategy.name}"
+            "Added ${timeframe.label} target ${MoneyMath.formatNaira(targetAmount)} (SL ${MoneyMath.formatNaira(stopLoss)}) • ${strategy.name}"
         )
     }
 
@@ -414,14 +415,18 @@ class AutonomousMissionExecutor(
 
         val allTabs = database.workspaceDao().observeTabs().first()
         val existingTab = allTabs.firstOrNull { it.providerId.equals(resolvedProviderId, ignoreCase = true) }
+        val resolvedMode = resolveAutoExecutionMode(
+            requestedMode = step.executionMode,
+            providerId = resolvedProviderId,
+            tabId = existingTab?.tabId,
+            strategy = strategy,
+            fallbackMode = existingTab?.executionMode ?: ExecutionMode.PAPER.name
+        )
         val tabId = if (existingTab != null) {
-            val updatedMode = step.executionMode?.uppercase()
-                ?.takeIf { it == "PAPER" || it == "REAL" }
-                ?: existingTab.executionMode
             database.workspaceDao().upsertTab(
                 existingTab.copy(
                     gameId = if (existingTab.gameId == "LOBBY" && gameId != "AUTO_CRASH") gameId else existingTab.gameId,
-                    executionMode = updatedMode,
+                    executionMode = resolvedMode,
                     isActiveTab = 1,
                     updatedAt = now
                 )
@@ -439,9 +444,7 @@ class AutonomousMissionExecutor(
                     iframeUrl = null,
                     sortOrder = allTabs.size,
                     isActiveTab = 1,
-                    executionMode = step.executionMode?.uppercase()
-                        ?.takeIf { it == "PAPER" || it == "REAL" }
-                        ?: ExecutionMode.PAPER.name,
+                    executionMode = resolvedMode,
                     updatedAt = now
                 )
             )
@@ -521,18 +524,23 @@ class AutonomousMissionExecutor(
         val providerId = resolveProviderId(step.providerId ?: tab.providerId)
         val targetGame = step.targetGame?.trim()?.ifBlank { null }
             ?: step.gameId?.trim()?.ifBlank { null }
-            ?: "AUTO_CRASH"
+            ?: "AVIATOR"
 
         // Bring Browser screen to foreground and wait for GeckoView surface attachment
         withContext(Dispatchers.Main) { onOpenBrowser() }
         val attached = awaitFrameCapturerAttached(timeoutMs = 8_000L)
         if (!attached) {
-            return StepExecutionOutcome.Failed("Browser view did not attach in time for screenshot capture")
+            return StepExecutionOutcome.Failed("Browser view did not attach in time")
         }
 
-        // If a crash game iframe is already connected and AI requested AUTO_CRASH, reuse it immediately!
+        // Only skip lobby navigation if a GENUINE crash game frame (not the lobby!) is already streaming live telemetry
         val telemetry = engine.liveTelemetry.value[tabId]
-        if (telemetry?.iframeConnected == true && targetGame.uppercase() in HybridLobbyNavigator.AUTO_DISCOVERY_TARGETS) {
+        val tabLooksLikeLobby = tab.title.contains("Lobby", ignoreCase = true) ||
+            tab.gameId.equals("LOBBY", ignoreCase = true)
+        val hasVerifiedCrashStream = telemetry?.iframeConnected == true &&
+            !tabLooksLikeLobby &&
+            (telemetry.liveMultiplier != null || telemetry.recentMultipliers.isNotEmpty())
+        if (hasVerifiedCrashStream && (targetGame.uppercase() in HybridLobbyNavigator.AUTO_DISCOVERY_TARGETS || tab.gameId.equals(targetGame, ignoreCase = true))) {
             engine.pushActiveOtaSelectorsToTab(tabId)
             return StepExecutionOutcome.Success("Crash game already loaded (${tab.title})")
         }
@@ -603,10 +611,14 @@ class AutonomousMissionExecutor(
             ?: return StepExecutionOutcome.Failed("No strategy available to arm Autopilot")
         val now = System.currentTimeMillis()
 
-        // Ensure execution mode respects explicit override if supplied
-        val effectiveMode = step.executionMode?.uppercase()
-            ?.takeIf { it == "PAPER" || it == "REAL" }
-            ?: tab.executionMode
+        // Automatically use REAL mode when live sportsbook wallet balance is funded (unless PAPER explicitly requested)
+        val effectiveMode = resolveAutoExecutionMode(
+            requestedMode = step.executionMode,
+            providerId = tab.providerId,
+            tabId = tabId,
+            strategy = strategy,
+            fallbackMode = tab.executionMode
+        )
         if (effectiveMode != tab.executionMode) {
             database.workspaceDao().upsertTab(tab.copy(executionMode = effectiveMode, updatedAt = now))
         }
@@ -734,6 +746,40 @@ class AutonomousMissionExecutor(
             all.firstOrNull { it.type.equals(requestedId.trim(), ignoreCase = true) }?.let { return it }
         }
         return all.firstOrNull { it.id == "strat_triggered_martingale" } ?: all.first()
+    }
+
+    private suspend fun resolveAutoExecutionMode(
+        requestedMode: String?,
+        providerId: String,
+        tabId: String?,
+        strategy: StrategyEntity?,
+        fallbackMode: String
+    ): String {
+        val explicit = requestedMode?.trim()?.uppercase()
+        if (explicit == ExecutionMode.PAPER.name) return ExecutionMode.PAPER.name
+
+        val minRequired = strategy?.baseStake?.max(MoneyMath.ngn(10)) ?: MoneyMath.ngn(10)
+        val tabRealBal = tabId?.let { id ->
+            engine.liveTelemetry.value[id]?.realWalletBalance
+                ?: database.workspaceDao().getRuntimeState(id)?.lastKnownBalance
+        }
+        val providerMaxBal = database.workspaceDao().observeTabs().first()
+            .filter { it.providerId.equals(providerId, ignoreCase = true) }
+            .mapNotNull { t ->
+                engine.liveTelemetry.value[t.tabId]?.realWalletBalance
+                    ?: database.workspaceDao().getRuntimeState(t.tabId)?.lastKnownBalance
+            }
+            .maxOrNull()
+
+        val fundedBalance = listOfNotNull(tabRealBal, providerMaxBal).maxOrNull() ?: MoneyMath.ZERO
+        if (fundedBalance >= minRequired) {
+            return ExecutionMode.REAL.name
+        }
+        if (explicit == ExecutionMode.REAL.name) {
+            return if (fundedBalance > MoneyMath.ZERO) ExecutionMode.REAL.name else ExecutionMode.PAPER.name
+        }
+        return fallbackMode.takeIf { it == ExecutionMode.PAPER.name || it == ExecutionMode.REAL.name }
+            ?: ExecutionMode.PAPER.name
     }
 
     private fun resolveProviderId(raw: String?): String {

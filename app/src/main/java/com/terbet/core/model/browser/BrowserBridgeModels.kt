@@ -29,6 +29,7 @@ sealed class GameEvent {
         val history: List<Double> = emptyList(),
         val frameUrl: String? = null,
         val isIframe: Boolean = false,
+        val detectedGame: Boolean = false,
         val timestamp: Long = System.currentTimeMillis()
     ) : GameEvent()
 
@@ -110,12 +111,38 @@ sealed class GameEvent {
         val yNorm: Int = 0,
         val timestamp: Long = System.currentTimeMillis()
     ) : GameEvent()
+
+    @Serializable
+    @SerialName("DOM_LOBBY_NAV_RESULT")
+    data class DomLobbyNavResult(
+        override val tabId: String = "session",
+        val found: Boolean = false,
+        val matchedGame: String = "",
+        val cssSelector: String = "",
+        val textMatch: String = "",
+        val xNorm: Int = 0,
+        val yNorm: Int = 0,
+        val message: String = "",
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
+
+    @Serializable
+    @SerialName("CALIBRATION_CAPTURED")
+    data class CalibrationCaptured(
+        override val tabId: String = "session",
+        val targetKey: String = "",
+        val cssSelector: String = "",
+        val textMatch: String = "",
+        val xNorm: Int = 0,
+        val yNorm: Int = 0,
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
 }
 
 @Serializable
 data class GameCommand(
     val tabId: String,
-    val command: String, // "PLACE_BET", "CASH_OUT", "SET_AUTO_BET", "APPLY_OTA_SELECTORS", "RUN_DOM_SELF_TEST", "TAP_LEARNED_FINGERPRINT", "VISION_POINT_ACTION"
+    val command: String, // "PLACE_BET", "CASH_OUT", "SET_AUTO_BET", "APPLY_OTA_SELECTORS", "RUN_DOM_SELF_TEST", "TAP_LEARNED_FINGERPRINT", "VISION_POINT_ACTION", "DOM_NAVIGATE_LOBBY", "START_CALIBRATION", "STOP_CALIBRATION"
     val panel: Int = 1,
     val stake: Double? = null,
     val autoCashout: Double? = null,
@@ -127,7 +154,10 @@ data class GameCommand(
     val xNorm: Int? = null,
     val yNorm: Int? = null,
     val scrollDirection: String? = null, // "UP", "DOWN"
-    val textToType: String? = null
+    val textToType: String? = null,
+    val targetGame: String? = null,
+    val priorityGames: List<String>? = null,
+    val calibrationTarget: String? = null
 )
 
 object BrowserBridgeCodec {
@@ -153,6 +183,8 @@ object BrowserBridgeCodec {
             is GameEvent.Heartbeat -> decoded.copy(tabId = overrideTabId)
             is GameEvent.FingerprintTapResult -> decoded.copy(tabId = overrideTabId)
             is GameEvent.VisionFingerprintCaptured -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.DomLobbyNavResult -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.CalibrationCaptured -> decoded.copy(tabId = overrideTabId)
         }
     }
 
@@ -182,6 +214,7 @@ data class LiveTabTelemetry(
     val phase: String = "IDLE", // IDLE, WAITING, RUNNING, CRASHED
     val liveMultiplier: BigDecimal? = null,
     val liveBalance: BigDecimal? = null,
+    val realWalletBalance: BigDecimal? = null,
     val recentMultipliers: List<BigDecimal> = emptyList(),
     val lastTelemetryAtMs: Long = 0L,
     val lastEventMessage: String = "Ready — navigate to a crash game to attach live telemetry",

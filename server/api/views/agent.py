@@ -658,6 +658,7 @@ class AgentChatView(APIView):
             wallet_balances=payload.wallet_balances,
             default_provider_id="FOOTBALL_COM",
             config=cfg,
+            user_message=payload.message,
         )
         final_chat_response = raw_chat_response.model_copy(
             update={"execution_plan": sanitized_steps}

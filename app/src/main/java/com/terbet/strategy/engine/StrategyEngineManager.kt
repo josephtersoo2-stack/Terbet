@@ -261,7 +261,19 @@ class StrategyEngineManager(
 
             is GameEvent.VisionFingerprintCaptured -> {
                 val label = event.textMatch.ifBlank { event.cssSelector }.take(40)
-                logEvent(event.tabId, now, "AI Vision tapped '$label' (${event.xNorm},${event.yNorm})", isError = false)
+                logEvent(event.tabId, now, "Lobby tap captured '$label' (${event.xNorm},${event.yNorm})", isError = false)
+            }
+
+            is GameEvent.DomLobbyNavResult -> {
+                val msg = event.message.ifBlank {
+                    if (event.found) "DOM Navigator tapped ${event.matchedGame}" else "DOM Navigator escalating to Vision"
+                }
+                logEvent(event.tabId, now, msg, isError = !event.found)
+            }
+
+            is GameEvent.CalibrationCaptured -> {
+                val label = event.textMatch.ifBlank { event.targetKey }.take(40)
+                logEvent(event.tabId, now, "Calibrated '${event.targetKey}' -> '$label'", isError = false)
             }
         }
     }
@@ -290,6 +302,13 @@ class StrategyEngineManager(
             historyBuffer.addAll(domHistory.take(MAX_ROLLING_HISTORY))
         }
 
+        // Persist real sportsbook wallet balance immediately whenever scraped from lobby or game header
+        if (domBalance != null && runtime != null && domBalance.compareTo(runtime.lastKnownBalance) != 0) {
+            database.workspaceDao().upsertRuntimeState(
+                runtime.copy(lastKnownBalance = domBalance, updatedAt = nowMs)
+            )
+        }
+
         val activeBalance = when (mode) {
             ExecutionMode.PAPER -> paperBalanceByTab.computeIfAbsent(tabId) { DEFAULT_PAPER_BALANCE }
             ExecutionMode.REAL -> domBalance ?: runtime?.lastKnownBalance ?: MoneyMath.ZERO
@@ -297,16 +316,19 @@ class StrategyEngineManager(
 
         updateTelemetry(tabId) { prev ->
             val displayHistory = if (domHistory.isNotEmpty()) domHistory else historyBuffer.takeLast(10).reversed()
+            val resolvedRealWallet = domBalance ?: prev.realWalletBalance ?: runtime?.lastKnownBalance?.takeIf { it > MoneyMath.ZERO }
             prev.copy(
-                iframeConnected = prev.iframeConnected || event.isIframe,
-                phase = event.phase,
-                liveMultiplier = liveMult,
+                iframeConnected = prev.iframeConnected || event.detectedGame,
+                phase = if (event.detectedGame) event.phase else prev.phase,
+                liveMultiplier = if (event.detectedGame) liveMult else prev.liveMultiplier,
                 liveBalance = activeBalance,
+                realWalletBalance = resolvedRealWallet,
                 recentMultipliers = displayHistory,
                 lastTelemetryAtMs = nowMs
             )
         }
 
+        if (!event.detectedGame) return
         if (runtime == null || strategy == null) return
 
         // Phase 4 Crash Recovery: Reconcile any interrupted PENDING journal rows once on first real DOM balance

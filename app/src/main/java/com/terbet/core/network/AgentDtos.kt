@@ -322,6 +322,8 @@ data class ClientTabContextDto(
     @SerialName("iframe_connected") val iframeConnected: Boolean = false,
     @SerialName("execution_mode") val executionMode: String = "PAPER",
     @SerialName("live_balance_ngn") val liveBalanceNgn: Double = 0.0,
+    @SerialName("real_wallet_balance_ngn") val realWalletBalanceNgn: Double = 0.0,
+    @SerialName("is_logged_in") val isLoggedIn: Boolean = false,
     @SerialName("assigned_strategy_id") val assignedStrategyId: String = ""
 )
 

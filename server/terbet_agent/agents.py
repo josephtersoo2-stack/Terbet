@@ -247,7 +247,12 @@ def run_vision_navigator(
     config: Optional[AiPromptConfig] = None,
     model_override: Optional[Any] = None,
 ) -> AgentRunOutcome:
-    """Run VisionNavigatorAgent (Flash multimodal tier + free fallback) over an in-memory screenshot."""
+    """
+    Run VisionNavigatorAgent over an in-memory screenshot.
+    Always pins Vision directly to Google Gemini API (google:gemini-3.8-flash primary,
+    google:gemini-flash-latest fallback) even when prefer_free_models=True so flaky free
+    aggregators never corrupt screenshot navigation.
+    """
     from pydantic_ai import BinaryContent
 
     cfg = config or get_active_prompt_config()
@@ -262,22 +267,23 @@ def run_vision_navigator(
     if is_auto_crash:
         goal_instruction = (
             "Target Game Mode: AUTO_CRASH (autonomous crash-game discovery).\n"
-            "1. If a crash game play interface (live multiplier curve, stake input, or Bet/Cashout button) is ALREADY visible on screen, return GAME_READY and set selected_game_name to the game title.\n"
-            "2. If a promotional popup or modal covers the lobby, return TAP on its close/dismiss button with detected_blocker='PROMO_POPUP'.\n"
-            "3. If a login form, deposit lock, or CAPTCHA blocks game entry, return ABORT_NEEDS_USER with detected_blocker='LOGIN_REQUIRED' or 'CAPTCHA'.\n"
-            "4. If you see a sportsbook games lobby (such as Football.com Games), look for crash games (Aviator, Super Hero, JetX, Crash, Spaceman, Rocket, Aero, High Flyer, etc.). "
-            "If a 'Crash' or 'Instant' category tab is visible and crash games are not yet shown, TAP that category tab or SCROLL DOWN. "
-            "Once crash game tiles are visible, pick the best liquid crash game (preferring Aviator or Super Hero if present, otherwise any clear Crash game), "
-            "set selected_game_name to its exact visible title, and return TAP with its center coordinates [0..1000]."
+            "1. BLANK / LOADING GUARD: If the screenshot is blank, solid white/black, or still showing a loading spinner with no UI elements, NEVER report LOGIN_REQUIRED. Return action='WAIT' with detected_blocker='NONE' so the client retries after paint.\n"
+            "2. GAME ALREADY OPEN: If a live crash game play interface (multiplier curve/readout like '1.74x', stake input, and Bet/Cashout button) is ALREADY visible on screen, return action='GAME_READY' and set selected_game_name to the visible game title (e.g. 'Aviator').\n"
+            "3. POPUPS: If a promotional popup or modal covers the lobby, return action='TAP' on its close/dismiss button ('X', 'Close', 'Cancel') with detected_blocker='PROMO_POPUP'.\n"
+            "4. GENUINE BLOCKERS ONLY: Return action='ABORT_NEEDS_USER' ONLY if an explicit Login/Sign-In form (phone/email + password inputs) or visible CAPTCHA challenge is blocking the page. If a wallet balance like 'NGN 2,065.80' is visible in the top bar, the user IS already logged in!\n"
+            "5. FOOTBALL.COM / SPORTSBOOK LOBBY NAVIGATION:\n"
+            "   - Priority order for crash games: 1) Aviator, 2) Super Hero, 3) Super Jet (or any visible Crash game if none of those 3 exist).\n"
+            "   - If the 'Aviator', 'Super Hero', or 'Super Jet' game card is ALREADY visible on screen, set selected_game_name to its exact name and return action='TAP' on the center of that card.\n"
+            "   - If a category dropdown menu is OPEN and covering game cards, TAP 'Crash' inside the menu (or if 'Crash' is already highlighted and blocking the grid, TAP the dropdown header button or left edge to close the menu).\n"
+            "   - If crash games are not visible yet, TAP the top-right category dropdown (e.g. 'Home', 'Popular', or dropdown chevron) to switch to 'Crash', OR TAP the 'Search games' input box to search 'Aviator'."
         )
     else:
         goal_instruction = (
             f"Target Game: {normalized_target}\n"
-            "Inspect the attached lobby screenshot and return the single safest VisionAction "
-            "with normalized coordinates in [0..1000]. Dismiss promo popups first (PROMO_POPUP). "
-            "If the target game play screen is already open, return GAME_READY. "
-            "Set selected_game_name when tapping or confirming the game. "
-            "If a login wall or CAPTCHA is visible, return ABORT_NEEDS_USER."
+            "1. BLANK / LOADING GUARD: If the screenshot is blank, solid white/black, or still loading with no UI, return action='WAIT' with detected_blocker='NONE' (NEVER claim LOGIN_REQUIRED on a blank screen).\n"
+            "2. If the target crash game play interface (live multiplier + Bet button) is ALREADY visible, return action='GAME_READY' and set selected_game_name.\n"
+            "3. Dismiss promo popups first (PROMO_POPUP). Return ABORT_NEEDS_USER ONLY for an explicit visible Login form or CAPTCHA.\n"
+            "4. On Football.com Games lobby: if the target game card is visible, TAP its center and set selected_game_name. If a category menu is open and blocking the card, select 'Crash' or close the menu. Otherwise open the category menu -> 'Crash' or search for the game."
         )
 
     instruction_prompt = (
@@ -289,11 +295,29 @@ def run_vision_navigator(
         instruction_prompt,
         BinaryContent(data=image_bytes, media_type=media_type),
     ]
+
+    # Always pin Vision to direct Google Gemini 3.8 Flash API even when prefer_free_models is enabled
+    configured_primary = (cfg.vision_navigator_primary or "").strip()
+    if configured_primary.lower().startswith("google:") and configured_primary.lower() != "google:gemini-2.5-flash":
+        vision_primary = configured_primary
+    else:
+        vision_primary = "google:gemini-3.8-flash"
+
+    vision_fallbacks = [
+        "google:gemini-flash-latest",
+        "google:gemini-2.5-flash",
+    ]
+    if cfg.vision_navigator_fallback and cfg.vision_navigator_fallback.strip() not in (
+        vision_primary,
+        *vision_fallbacks,
+    ):
+        vision_fallbacks.append(cfg.vision_navigator_fallback.strip())
+
     return _execute_agent_sync(
-        primary_spec=cfg.vision_navigator_primary,
-        fallback_spec=cfg.vision_navigator_fallback,
-        free_fallback_spec=getattr(cfg, "vision_navigator_free_fallback", ""),
-        prefer_free=bool(getattr(cfg, "prefer_free_models", False)),
+        primary_spec=vision_primary,
+        fallback_spec=vision_fallbacks[0],
+        free_fallback_spec=",".join(vision_fallbacks[1:]),
+        prefer_free=False,  # Strictly bypass free-mode router for multimodal Vision accuracy
         output_type=VisionAction,
         system_prompt=cfg.vision_system_prompt,
         user_payload=user_payload,
@@ -327,39 +351,29 @@ def run_agent_chat(
         "Instead, whenever the user states a profit goal, asks to start/run/trade, asks to open a provider/game, "
         "asks to tune or pick a strategy, or tells you they opened a tab, you MUST populate `execution_plan` with "
         "an ordered list of concrete `AutonomousStep` commands that Android executes automatically:\n"
-        "1. `CREATE_TARGET`: Create/activate a profit target (set `target_amount_ngn`, `days` [default 1 for today], "
-        "`stop_loss_ngn` [conservative 40%-60% of target or within wallet risk cap], `target_title`, `provider_id`, "
-        "`game_id` [use 'AUTO_CRASH' unless user named a specific game], `strategy_id`).\n"
+        "1. `CREATE_TARGET`: Create and ADD a new profit target alongside existing targets (NEVER skip this when the user states a profit goal like '500 today'!). "
+        "Set `target_amount_ngn`, `days` [default 1 for today], `stop_loss_ngn` [conservative 40%-60% of target or within wallet risk cap], "
+        "`target_title`, `provider_id` ['FOOTBALL_COM'], `game_id` ['AVIATOR' unless user named another game], `strategy_id`.\n"
         "2. `CONFIGURE_STRATEGY`: Select an existing strategy from `available_strategies` by exact `strategy_id` and "
         "optionally modify its parameters (`base_stake_ngn`, `target_odds`, `wait_below_odds`, `consecutive_rounds`, "
         "`loss_cooldown_rounds`, `max_steps`, `loss_multiplier`, `take_profit_ngn`, `stop_loss_ngn`) to fit the "
-        "profit target safely (e.g. for a small ₦500 daily target, use smaller `base_stake_ngn` like ₦50-₦100 and "
-        "disciplined `target_odds` like 1.40-1.60, `take_profit_ngn=500`). Set `assign_to_active_tab=true`.\n"
-        "3. `OPEN_PROVIDER`: Open/focus a sportsbook browser tab automatically. Default `provider_id` is `'FOOTBALL_COM'` "
-        "(Football.com) unless the user explicitly asks for another provider. Pass `strategy_id` and `game_id`.\n"
-        "4. `LAUNCH_GAME_VISION`: Automatically switch to the browser, capture a live screenshot of the provider's "
-        "crash games lobby, visually inspect all available crash games, pick the best one (`target_game='AUTO_CRASH'` "
-        "unless user named a specific game like `'AVIATOR'` or `'SUPER_HERO'`), and tap to enter the game.\n"
-        "5. `START_AUTOPILOT`: Arm and start live automated monitoring/staking on the active/opened tab with the chosen strategy.\n"
+        "profit target safely (e.g. for a ₦500 daily target, use `base_stake_ngn` ₦50-₦100, `target_odds` 1.40-1.60, `take_profit_ngn=500`). Set `assign_to_active_tab=true`.\n"
+        "3. `OPEN_PROVIDER`: Open/focus a sportsbook browser tab automatically. Default `provider_id` is `'FOOTBALL_COM'`. "
+        "Check `wallet_balances_ngn` and `open_tabs[].real_wallet_balance_ngn` / `is_logged_in`: if real balance > 0, the account IS logged in and funded — set `execution_mode='REAL'` unless the user explicitly requested paper/demo mode! Otherwise use `'PAPER'`.\n"
+        "4. `LAUNCH_GAME_VISION`: Automatically switch to the browser and enter the crash game (Android tries zero-LLM calibrated/DOM navigation first, then Gemini 3.8 Vision fallback). "
+        "Prioritize `'AVIATOR'` first (then `'SUPER_HERO'` or `'SUPER_JET'`) unless the user requested another game.\n"
+        "5. `START_AUTOPILOT`: Arm and start live automated monitoring/staking on the active/opened tab with the chosen strategy (`execution_mode='REAL'` when wallet is funded, `'PAPER'` when balance is 0).\n"
         "6. `STOP_AUTOPILOT`: Pause active bot(s) immediately (omit `tab_id` to pause all).\n"
         "7. Mid-game controls: `SWITCH_TAB`, `ASSIGN_STRATEGY`, `ADJUST_PARAMS`, `PAUSE_TAB`, `RESUME_TAB`.\n\n"
         "CRITICAL RULES:\n"
-        "- NEVER tell the user 'please open a tab', 'please start a session', 'please create a target', or 'please select a game' "
-        "when you can emit `CREATE_TARGET`, `CONFIGURE_STRATEGY`, `OPEN_PROVIDER`, `LAUNCH_GAME_VISION`, and `START_AUTOPILOT` in `execution_plan`!\n"
-        "- Example: If user says 'I need a profit of 500 today' and no game iframe is attached yet, emit the full 5-step sequence:\n"
-        "  [CREATE_TARGET(target_amount_ngn=500, days=1, stop_loss_ngn=300, provider_id='FOOTBALL_COM', game_id='AUTO_CRASH', strategy_id=...), "
-        "CONFIGURE_STRATEGY(strategy_id=..., base_stake_ngn=50, target_odds=1.5, take_profit_ngn=500, stop_loss_ngn=300), "
-        "OPEN_PROVIDER(provider_id='FOOTBALL_COM', game_id='AUTO_CRASH', strategy_id=...), "
-        "LAUNCH_GAME_VISION(provider_id='FOOTBALL_COM', target_game='AUTO_CRASH'), "
-        "START_AUTOPILOT(provider_id='FOOTBALL_COM', strategy_id=...)].\n"
-        "- Example: If user says 'I have opened one tab' and a tab exists in `open_tabs` with `iframe_connected=false`, emit "
-        "[LAUNCH_GAME_VISION(provider_id=tab.provider_id, target_game='AUTO_CRASH', tab_id=tab.tab_id), START_AUTOPILOT(tab_id=tab.tab_id)] "
-        "(plus CREATE_TARGET / CONFIGURE_STRATEGY if none are configured yet).\n"
+        "- NEVER tell the user 'you are not logged in' or 'balance is 0' if `wallet_balances_ngn` or any open tab shows `real_wallet_balance_ngn > 0` or `is_logged_in=true`!\n"
+        "- NEVER tell the user 'please open a tab', 'please start a session', 'please create a target', or 'please select a game' when you can emit the execution steps.\n"
+        "- Whenever the user asks for a profit goal (e.g. 'I need a profit of 500 today'), ALWAYS emit ALL 5 steps in order:\n"
+        "  [CREATE_TARGET -> CONFIGURE_STRATEGY -> OPEN_PROVIDER -> LAUNCH_GAME_VISION -> START_AUTOPILOT].\n"
         "- Always pick `strategy_id` strictly from `available_strategies`.\n"
-        "- Currently prioritize `FOOTBALL_COM` (Football.com) as the primary provider.\n"
-        "- Write a concise, decisive `reply`: in `FULL_AUTOPILOT`, state clearly what actions you are executing right now; "
-        "in `SUPERVISED` or `COPILOT`, summarize the execution plan ready for 1-tap approval. "
-        "Keep `suggested_action` populated only for single mid-game steering actions if relevant; put full multi-step pipelines in `execution_plan`."
+        "- Prioritize `FOOTBALL_COM` (Football.com) and `AVIATOR` (fallback `SUPER_HERO` / `SUPER_JET`).\n"
+        "- Write a concise, decisive `reply`: in `FULL_AUTOPILOT`, state clearly what actions you are executing right now (including real wallet balance if visible); "
+        "in `SUPERVISED` or `COPILOT`, summarize the execution plan ready for 1-tap approval."
     )
     payload_text = json.dumps(
         {
@@ -367,6 +381,7 @@ def run_agent_chat(
             "autonomy_mode": autonomy_mode,
             "focus_tab_id": tab_id,
             "primary_provider_default": "FOOTBALL_COM",
+            "crash_game_priority": ["AVIATOR", "SUPER_HERO", "SUPER_JET"],
             "available_providers": available_providers or [
                 {
                     "provider_id": "FOOTBALL_COM",
@@ -394,3 +409,4 @@ def run_agent_chat(
         user_payload=payload_text,
         model_override=model_override,
     )
+

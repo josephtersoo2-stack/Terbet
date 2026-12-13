@@ -468,3 +468,110 @@ def test_agent_vision_auto_crash_returns_selected_game_name(api_client, make_sub
     assert resp.data["vision_action"]["selected_game_name"] == "Aviator"
 
 
+@pytest.mark.django_db
+def test_agent_chat_guarantees_create_target_and_auto_real_mode_when_funded(
+    api_client, make_subscriber
+):
+    user, _ = make_subscriber("guaranteed_target_user")
+    api_client.force_authenticate(user=user)
+
+    # Simulate a lite/free LLM that forgot CREATE_TARGET and omitted execution_mode
+    chat_model = TestModel(
+        custom_output_args={
+            "reply": "Opening Football.com and launching Aviator now.",
+            "steering_note": "Make 500 profit today",
+            "execution_plan": [
+                {
+                    "command": "OPEN_PROVIDER",
+                    "provider_id": "FOOTBALL_COM",
+                    "reason": "Open Football.com lobby",
+                },
+                {
+                    "command": "LAUNCH_GAME_VISION",
+                    "provider_id": "FOOTBALL_COM",
+                    "reason": "Enter Aviator",
+                },
+                {
+                    "command": "START_AUTOPILOT",
+                    "provider_id": "FOOTBALL_COM",
+                    "reason": "Start autopilot",
+                },
+            ],
+        }
+    )
+
+    with override_agent_model(chat_model):
+        resp = api_client.post(
+            "/terbet-api/v1/agent/chat/",
+            {
+                "message": "I need a profit of 500 today",
+                "autonomy_mode": "FULL_AUTOPILOT",
+                "wallet_balances": {"FOOTBALL_COM": 2065.80},
+                "client_strategies": [
+                    {
+                        "id": "strat_triggered_martingale",
+                        "name": "Triggered Martingale",
+                        "type": "MARTINGALE",
+                        "base_stake_ngn": 100.0,
+                        "target_odds": 1.5,
+                    }
+                ],
+                "available_providers": [
+                    {
+                        "provider_id": "FOOTBALL_COM",
+                        "display_name": "Football.com",
+                        "base_url": "https://www.football.com/ng/games",
+                    }
+                ],
+            },
+            format="json",
+        )
+
+    assert resp.status_code == 200
+    plan = resp.data["execution_plan"]
+    assert plan[0]["command"] == "CREATE_TARGET"
+    assert plan[0]["target_amount_ngn"] == 500.0
+    assert plan[0]["game_id"] == "AVIATOR"
+    start_steps = [s for s in plan if s["command"] == "START_AUTOPILOT"]
+    assert len(start_steps) == 1
+    assert start_steps[0]["execution_mode"] == "REAL"
+
+
+@pytest.mark.django_db
+def test_vision_navigator_always_pins_google_gemini_3_8_even_when_prefer_free_enabled():
+    from terbet_agent.agents import run_vision_navigator
+    from terbet_agent.schemas import VisionAction
+
+    AiPromptConfig.objects.create(
+        name="free_mode_test",
+        is_active=True,
+        prefer_free_models=True,
+        vision_navigator_primary="google:gemini-2.5-flash",
+        vision_navigator_free_fallback="openrouter:openrouter/free",
+    )
+
+    fake_action = VisionAction(
+        action="TAP",
+        x_norm=250,
+        y_norm=400,
+        selected_game_name="Aviator",
+        reason="Tap Aviator tile",
+    )
+
+    with patch("terbet_agent.agents.run_with_failover") as mock_failover:
+        mock_failover.return_value = (fake_action, "google:gemini-3.8-flash", 100, 40, 0.0001)
+        action, model_used, *_ = run_vision_navigator(
+            screenshot_bytes=b"\xff\xd8\xff\xe0\xff\xd9",
+            target_game="AVIATOR",
+            provider_id="FOOTBALL_COM",
+            step_index=0,
+        )
+
+    assert action.action == "TAP"
+    assert model_used == "google:gemini-3.8-flash"
+    _, kwargs = mock_failover.call_args
+    assert kwargs["primary_spec"] == "google:gemini-3.8-flash"
+    assert kwargs["prefer_free"] is False
+
+
+

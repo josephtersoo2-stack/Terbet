@@ -1,4 +1,4 @@
-// TerBet Cross-Origin Iframe Telemetry, DOM Self-Test & Humanized Automation Content Script (all_frames: true)
+// TerBet Cross-Origin Iframe Telemetry, Zero-LLM Lobby Navigator, Calibration & Humanized Automation (all_frames: true)
 (function () {
   if (window.__TERBET_BRIDGE_INSTALLED__) return;
   window.__TERBET_BRIDGE_INSTALLED__ = true;
@@ -11,6 +11,8 @@
   let lastStateHash = "";
   let otaSelectors = null;
   let reconnectTimer = null;
+  let activeCalibrationTarget = null;
+  let calibrationClickHandler = null;
 
   // Baseline multi-provider crash game CSS selectors (dynamically overridden by APPLY_OTA_SELECTORS from Kotlin)
   const DEFAULT_SELECTORS = {
@@ -21,6 +23,7 @@
       ".multiplier-readout",
       ".coefficient",
       ".coeff-value",
+      ".stage-board .payout",
       "[data-testid='multiplier']",
       "[class*='multiplier']",
       "[class*='payout']"
@@ -28,6 +31,7 @@
     balance: [
       ".wallet-balance",
       ".balance-amount",
+      ".balance .amount",
       ".m-balance",
       ".user-bal",
       ".header-balance",
@@ -47,17 +51,22 @@
     ],
     historyItems: [
       ".payouts-block .payout",
+      ".payouts-wrapper .payout",
       ".history-item",
       ".crash-history-item",
       ".result-history .bubble-multiplier",
       "[class*='history'] [class*='multiplier']",
-      "[class*='payouts'] span"
+      "[class*='payouts'] span",
+      "[class*='payouts'] div"
     ],
     panel1Stake: [
       "#panel1-stake",
       "input[data-testid='bet-input-1']",
+      "app-bet-control:nth-of-type(1) input",
       ".bet-control:nth-of-type(1) input[type='text']",
       ".bet-control:nth-of-type(1) input[type='number']",
+      ".bet-block:nth-of-type(1) input",
+      ".spinner .input input",
       "input.stake",
       ".bet-input input",
       "input[class*='bet']"
@@ -65,54 +74,68 @@
     panel2Stake: [
       "#panel2-stake",
       "input[data-testid='bet-input-2']",
+      "app-bet-control:nth-of-type(2) input",
       ".bet-control:nth-of-type(2) input[type='text']",
-      ".bet-control:nth-of-type(2) input[type='number']"
+      ".bet-control:nth-of-type(2) input[type='number']",
+      ".bet-block:nth-of-type(2) input"
     ],
     panel1BetBtn: [
       "#panel1-bet-btn",
       "button[data-testid='bet-btn-1']",
+      "app-bet-control:nth-of-type(1) button.bet",
       ".bet-control:nth-of-type(1) button.bet",
       ".bet-control:nth-of-type(1) button[class*='bet']",
+      ".bet-block:nth-of-type(1) button.bet",
       "button.btn-bet",
+      "button.bet",
       "button[class*='place-bet']"
     ],
     panel2BetBtn: [
       "#panel2-bet-btn",
       "button[data-testid='bet-btn-2']",
+      "app-bet-control:nth-of-type(2) button.bet",
       ".bet-control:nth-of-type(2) button.bet",
-      ".bet-control:nth-of-type(2) button[class*='bet']"
+      ".bet-control:nth-of-type(2) button[class*='bet']",
+      ".bet-block:nth-of-type(2) button.bet"
     ],
     panel1CashoutBtn: [
       "#panel1-cashout-btn",
       "button[data-testid='cashout-btn-1']",
+      "app-bet-control:nth-of-type(1) button.cashout",
       ".bet-control:nth-of-type(1) button.cashout",
       ".bet-control:nth-of-type(1) button[class*='cashout']",
+      "button.cashout",
       "button[class*='cash-out']"
     ],
     panel2CashoutBtn: [
       "#panel2-cashout-btn",
       "button[data-testid='cashout-btn-2']",
+      "app-bet-control:nth-of-type(2) button.cashout",
       ".bet-control:nth-of-type(2) button.cashout",
       ".bet-control:nth-of-type(2) button[class*='cashout']"
     ],
     panel1AutoCashoutToggle: [
       "#panel1-autocashout-toggle",
+      "app-bet-control:nth-of-type(1) input[type='checkbox']",
       ".bet-control:nth-of-type(1) input[type='checkbox']",
       ".bet-control:nth-of-type(1) [class*='auto-cashout'] [class*='toggle']"
     ],
     panel2AutoCashoutToggle: [
       "#panel2-autocashout-toggle",
+      "app-bet-control:nth-of-type(2) input[type='checkbox']",
       ".bet-control:nth-of-type(2) input[type='checkbox']",
       ".bet-control:nth-of-type(2) [class*='auto-cashout'] [class*='toggle']"
     ],
     panel1AutoCashoutInput: [
       "#panel1-autocashout",
+      "app-bet-control:nth-of-type(1) input[class*='auto']",
       ".bet-control:nth-of-type(1) input[class*='auto']",
       ".bet-control:nth-of-type(1) input[placeholder*='1.']",
       "input[class*='autocashout']"
     ],
     panel2AutoCashoutInput: [
       "#panel2-autocashout",
+      "app-bet-control:nth-of-type(2) input[class*='auto']",
       ".bet-control:nth-of-type(2) input[class*='auto']"
     ],
     oneTapModal: [
@@ -127,10 +150,6 @@
     ]
   };
 
-  /**
-   * Normalizes both canonical nested OTA selector JSON (`p1.stakeInput`, `historyStrip`, `oneTapConfirmBtn`, ...)
-   * and legacy flat maps into our internal selector dictionary.
-   */
   function normalizeOtaSelectors(raw) {
     if (!raw || typeof raw !== "object") return null;
     const out = {};
@@ -152,7 +171,6 @@
     assign("oneTapModal", raw.oneTapModal);
     assign("oneTapModalBtn", raw.oneTapConfirmBtn || raw.oneTapModalBtn);
 
-    // Legacy flat fallbacks
     assign("panel1Stake", raw.panel1Stake || raw.betInput);
     assign("panel1CashoutBtn", raw.panel1CashoutBtn || raw.cashoutButton);
     assign("panel1BetBtn", raw.panel1BetBtn);
@@ -164,7 +182,6 @@
     assign("panel2AutoCashoutInput", raw.panel2AutoCashoutInput);
     assign("panel2AutoCashoutToggle", raw.panel2AutoCashoutToggle);
 
-    // Canonical Phase 5 nested p1/p2 blocks
     if (raw.p1 && typeof raw.p1 === "object") {
       assign("panel1Stake", raw.p1.stakeInput);
       assign("panel1BetBtn", raw.p1.betBtn);
@@ -197,6 +214,17 @@
       if (!merged.includes(sel)) merged.push(sel);
     }
     return merged;
+  }
+
+  function isElementVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") === 0) {
+      return false;
+    }
+    return true;
   }
 
   function queryFirst(key) {
@@ -241,9 +269,73 @@
   }
 
   /**
-   * Box-Muller Gaussian-like random delay clamped strictly within [minMs, maxMs] (default 250ms–850ms)
-   * so DOM interactions resemble natural human motor variance rather than rigid machine ticks.
+   * Scrapes the top-bar real wallet balance (e.g. "NGN 2,065.80" or "2,065.80 NGN") even when
+   * selectors vary across Football.com lobby vs Spribe Aviator header.
    */
+  function findHeaderBalanceValue() {
+    const balEl = queryFirst("balance");
+    if (balEl) {
+      const parsed = parseNumericText(balEl.textContent);
+      if (parsed !== null) return parsed;
+    }
+    try {
+      const nodes = document.querySelectorAll("header *, nav *, [class*='header'] *, [class*='top'] *, button, a, span, div");
+      let checked = 0;
+      for (const node of nodes) {
+        if (checked++ > 220) break;
+        if (node.children && node.children.length > 2) continue;
+        if (!isElementVisible(node)) continue;
+        const rect = node.getBoundingClientRect();
+        if (rect.top > 130) continue; // Strictly top header strip
+        const txt = (node.textContent || "").replace(/\s+/g, " ").trim();
+        if (!txt || txt.length > 28) continue;
+        const m = txt.match(/^(?:(?:NGN|₦)\s*([\d,]+(?:\.\d{1,2})?)|([\d,]+(?:\.\d{1,2})?)\s*(?:NGN|₦))$/i);
+        if (m) {
+          const val = parseNumericText(m[1] || m[2]);
+          if (val !== null) return val;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /**
+   * Heuristic fallback for Bet button inside crash-game frames (e.g. Spribe Aviator green "Bet 10.00 NGN" button).
+   */
+  function findBetButtonHeuristic(panel) {
+    const direct = queryFirst(panel === 2 ? "panel2BetBtn" : "panel1BetBtn");
+    if (direct) return direct;
+    try {
+      const btns = Array.from(document.querySelectorAll("button")).filter((b) => {
+        if (!isElementVisible(b)) return false;
+        const txt = (b.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+        return txt === "bet" || txt.startsWith("bet ") || txt.includes("place bet");
+      });
+      if (btns.length > 0) {
+        return panel === 2 && btns.length > 1 ? btns[1] : btns[0];
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function findStakeInputHeuristic(panel) {
+    const direct = queryFirst(panel === 2 ? "panel2Stake" : "panel1Stake");
+    if (direct) return direct;
+    try {
+      const inputs = Array.from(document.querySelectorAll("input[type='text'], input[type='number'], input:not([type])")).filter((inp) => {
+        if (!isElementVisible(inp)) return false;
+        const ph = (inp.getAttribute("placeholder") || "").toLowerCase();
+        if (ph.includes("search") || ph.includes("phone") || ph.includes("email") || ph.includes("password")) return false;
+        const val = parseNumericText(inp.value);
+        return val !== null && val >= 1 && val <= 1000000;
+      });
+      if (inputs.length > 0) {
+        return panel === 2 && inputs.length > 1 ? inputs[1] : inputs[0];
+      }
+    } catch (_) {}
+    return null;
+  }
+
   function gaussianDelayMs(minMs = 250, maxMs = 850) {
     const u1 = Math.max(1e-6, Math.random());
     const u2 = Math.random();
@@ -254,23 +346,41 @@
     return Math.max(minMs, Math.min(maxMs, sample));
   }
 
+  /**
+   * Strict crash-game frame detector.
+   * Deliberately excludes bare sportsbook lobby hostnames (football.com / sportybet / bet9ja)
+   * so hidden lobby analytics/promo iframes NEVER falsely trigger IFRAME OK or DOM Self-Test!
+   */
   function isCrashGameFrame() {
     const href = (window.location.href || "").toLowerCase();
-    const urlSignals = [
-      "aviator", "spribe", "superhero", "super-hero", "super_hero",
-      "spacexy", "space-xy", "bgaming", "crash", "jetx", "smartsoft",
-      "football.com", "sportybet", "bet9ja"
+    const isTinyHiddenFrame = isIframe && (window.innerWidth < 220 || window.innerHeight < 220);
+    if (isTinyHiddenFrame) return false;
+
+    const dedicatedGameSignals = [
+      "spribe", "aviator", "superhero", "super-hero", "super_hero",
+      "superjet", "super-jet", "spacexy", "space-xy", "bgaming",
+      "jetx", "smartsoft", "crash-game", "crashgame", "turbo-games",
+      "spribegaming", "launch.spribe", "evoplay"
     ];
-    if (urlSignals.some((s) => href.includes(s))) {
-      if (!isIframe) {
-        return !!(document.querySelector("canvas") && queryFirst("multiplier"));
-      }
-      return true;
+
+    const hasDedicatedGameUrl = dedicatedGameSignals.some((s) => href.includes(s));
+    const hasCanvas = !!document.querySelector("canvas");
+    const hasMultiplier = !!queryFirst("multiplier");
+    const hasBetBtn = !!findBetButtonHeuristic(1);
+    const hasHistory = queryAll("historyItems").length >= 2;
+
+    if (isIframe) {
+      if (hasDedicatedGameUrl) return true;
+      // Generic crash game iframe (even if proxied under a sportsbook path like /game/launch/...)
+      if (hasCanvas && (hasMultiplier || hasBetBtn || hasHistory)) return true;
+      if (hasBetBtn && (hasMultiplier || hasHistory)) return true;
+      return false;
     }
-    if (isIframe && document.querySelector("canvas") && queryFirst("multiplier")) {
-      return true;
-    }
-    return false;
+
+    // Top-level document: only counts as a crash game if NOT a lobby (must have canvas + bet/multiplier)
+    const looksLikeLobbyUrl = /\/games\/?(?:\?|$|#)|\/lobby\/?(?:\?|$|#)/i.test(href);
+    if (looksLikeLobbyUrl && !hasBetBtn) return false;
+    return hasCanvas && (hasMultiplier || hasBetBtn);
   }
 
   function sendNative(payload) {
@@ -303,7 +413,6 @@
     if (
       bodyText.includes("waiting") ||
       bodyText.includes("next round") ||
-      bodyText.includes("place your bet") ||
       bodyText.includes("starting")
     ) {
       return "WAITING";
@@ -318,23 +427,23 @@
     const now = Date.now();
     if (!force && now - lastEmitTs < 80) return;
 
-    const multEl = queryFirst("multiplier");
-    const balEl = queryFirst("balance");
-    const historyNodes = queryAll("historyItems");
+    const inGame = detectedGame || isCrashGameFrame();
+    const multEl = inGame ? queryFirst("multiplier") : null;
+    const balVal = findHeaderBalanceValue();
+    const historyNodes = inGame ? queryAll("historyItems") : [];
 
     const multVal = multEl ? parseMultiplier(multEl.textContent) : null;
-    const balVal = balEl ? parseNumericText(balEl.textContent) : null;
     const history = [];
     for (const node of historyNodes.slice(0, 12)) {
       const m = parseMultiplier(node.textContent);
       if (m !== null) history.push(m);
     }
 
-    if (multVal === null && balVal === null && history.length === 0 && !detectedGame) {
+    if (multVal === null && balVal === null && history.length === 0 && !inGame) {
       return;
     }
 
-    const phase = detectPhase(multEl, multVal);
+    const phase = inGame ? detectPhase(multEl, multVal) : "IDLE";
     const snapshot = {
       type: "TELEMETRY_UPDATE",
       tabId: "session",
@@ -344,10 +453,11 @@
       history: history,
       frameUrl: window.location.href,
       isIframe: isIframe,
+      detectedGame: inGame,
       timestamp: now
     };
 
-    const hash = `${snapshot.phase}|${snapshot.multiplier}|${snapshot.balance}|${history.slice(0, 5).join(",")}`;
+    const hash = `${snapshot.detectedGame}|${snapshot.phase}|${snapshot.multiplier}|${snapshot.balance}|${history.slice(0, 5).join(",")}`;
     if (!force && hash === lastStateHash) return;
 
     lastStateHash = hash;
@@ -355,9 +465,6 @@
     sendNative(snapshot);
   }
 
-  /**
-   * Dispatches a full pointer/mouse click sequence with ±3px bounding-box coordinate jitter.
-   */
   function dispatchHumanClick(el) {
     if (!el) return false;
     const rect = el.getBoundingClientRect();
@@ -398,7 +505,6 @@
       }
       inputEl.dispatchEvent(new Event("input", { bubbles: true }));
       inputEl.dispatchEvent(new Event("change", { bubbles: true }));
-      inputEl.blur();
       return true;
     } catch (_) {
       return false;
@@ -427,31 +533,22 @@
   }
 
   /**
-   * Phase 5 Pre-Arm DOM Self-Test:
-   * Verifies that critical crash-game DOM controls exist in the active game frame
-   * before REAL-money automation is permitted to arm.
+   * Pre-Arm DOM Self-Test:
+   * Strictly runs ONLY inside a verified crash-game frame so the top-level Football.com lobby
+   * never produces false DOM_SELF_TEST_RESULT failures while Aviator is loaded inside its iframe!
    */
   function executeDomSelfTest() {
-    // Non-game wrapper frames stay quiet if another iframe is hosting the crash game
-    if (!detectedGame && !isCrashGameFrame() && !queryFirst("panel1BetBtn") && !queryFirst("multiplier")) {
+    if (!detectedGame && !isCrashGameFrame()) {
       return;
     }
-    const requiredChecks = [
-      ["balance", "balance"],
-      ["multiplier", "multiplier"],
-      ["p1.stakeInput", "panel1Stake"],
-      ["p1.betBtn", "panel1BetBtn"],
-      ["historyStrip", "historyItems"]
-    ];
     const missingKeys = [];
-    for (const [label, internalKey] of requiredChecks) {
-      const found = internalKey === "historyItems"
-        ? queryAll(internalKey).length > 0
-        : queryFirst(internalKey) !== null;
-      if (!found) {
-        missingKeys.push(label);
-      }
-    }
+    if (findHeaderBalanceValue() === null) missingKeys.push("balance");
+    const hasMult = queryFirst("multiplier") !== null || !!document.querySelector("canvas");
+    if (!hasMult) missingKeys.push("multiplier");
+    if (findStakeInputHeuristic(1) === null) missingKeys.push("p1.stakeInput");
+    if (findBetButtonHeuristic(1) === null) missingKeys.push("p1.betBtn");
+    if (queryAll("historyItems").length === 0) missingKeys.push("historyStrip");
+
     sendNative({
       type: "DOM_SELF_TEST_RESULT",
       tabId: "session",
@@ -459,6 +556,356 @@
       missingKeys: missingKeys,
       timestamp: Date.now()
     });
+  }
+
+  // =========================================================================
+  // ZERO-LLM DETERMINISTIC FOOTBALL.COM / SPORTSBOOK LOBBY NAVIGATOR
+  // =========================================================================
+
+  function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function dismissPromoPopups() {
+    const selectors = [
+      "[class*='modal'] button[class*='close']",
+      "[class*='popup'] button[class*='close']",
+      "[class*='dialog'] button[class*='close']",
+      "button[aria-label='Close' i]",
+      "button[aria-label='Dismiss' i]",
+      ".close-btn",
+      ".modal-close"
+    ];
+    for (const sel of selectors) {
+      try {
+        const el = document.querySelector(sel);
+        if (el && isElementVisible(el)) {
+          dispatchHumanClick(el);
+          return true;
+        }
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  function normalizeGameNeedle(name) {
+    return String(name || "")
+      .toLowerCase()
+      .replace(/[_\-]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function findVisibleGameCard(gameName) {
+    const needle = normalizeGameNeedle(gameName);
+    if (!needle) return null;
+    const compactNeedle = needle.replace(/\s+/g, "");
+
+    const candidates = document.querySelectorAll(
+      "a, button, [role='button'], [class*='game'], [class*='card'], [class*='tile'], [class*='item'], img"
+    );
+
+    let bestMatch = null;
+    let bestScore = -1;
+
+    for (const node of candidates) {
+      if (!isElementVisible(node)) continue;
+      const rect = node.getBoundingClientRect();
+      // Skip tiny icons, top nav bars, or huge full-page wrappers
+      if (rect.width < 52 || rect.height < 52) continue;
+      if (rect.width > window.innerWidth * 0.92 && rect.height > window.innerHeight * 0.55) continue;
+      if (rect.top < 80) continue; // Ignore header nav items
+
+      const alt = normalizeGameNeedle(node.getAttribute && node.getAttribute("alt"));
+      const aria = normalizeGameNeedle(node.getAttribute && node.getAttribute("aria-label"));
+      const title = normalizeGameNeedle(node.getAttribute && node.getAttribute("title"));
+      const href = normalizeGameNeedle(node.getAttribute && node.getAttribute("href"));
+      const src = normalizeGameNeedle(node.getAttribute && node.getAttribute("src"));
+      const imgChild = node.querySelector ? node.querySelector("img") : null;
+      const imgAlt = normalizeGameNeedle(imgChild && imgChild.getAttribute("alt"));
+      const imgSrc = normalizeGameNeedle(imgChild && imgChild.getAttribute("src"));
+      const ownText = normalizeGameNeedle((node.innerText || node.textContent || "").slice(0, 64));
+
+      const fields = [alt, aria, title, imgAlt, ownText];
+      const urlFields = [href, src, imgSrc];
+
+      let score = -1;
+      for (const f of fields) {
+        if (!f) continue;
+        const compactF = f.replace(/\s+/g, "");
+        if (f === needle || compactF === compactNeedle) {
+          score = Math.max(score, 100);
+        } else if (f.length <= 36 && (f.includes(needle) || compactF.includes(compactNeedle))) {
+          score = Math.max(score, 85);
+        }
+      }
+      for (const u of urlFields) {
+        if (!u) continue;
+        const compactU = u.replace(/[^a-z0-9]/g, "");
+        if (compactU.includes(compactNeedle)) {
+          score = Math.max(score, 75);
+        }
+      }
+
+      if (score > bestScore) {
+        // Prefer the clickable card wrapper around an <img>
+        const clickTarget = node.tagName === "IMG"
+          ? (node.closest("a, button, [role='button'], [class*='game'], [class*='card'], [class*='item']") || node)
+          : node;
+        // Favor tile-sized cards over wide container rows
+        const tileBonus = (rect.width <= window.innerWidth * 0.6 && rect.height <= 320) ? 10 : 0;
+        bestScore = score + tileBonus;
+        bestMatch = clickTarget;
+      }
+    }
+    return bestMatch;
+  }
+
+  function findVisibleTextAction(exactLabel, minTop = 60) {
+    const target = exactLabel.toLowerCase().trim();
+    const els = document.querySelectorAll("button, a, li, [role='menuitem'], [role='option'], [role='button'], div, span");
+    let best = null;
+    let bestArea = Number.MAX_SAFE_INTEGER;
+    for (const el of els) {
+      if (!isElementVisible(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.top < minTop || rect.height > 90 || rect.width < 40) continue;
+      const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (txt === target) {
+        const area = rect.width * rect.height;
+        if (area < bestArea) {
+          bestArea = area;
+          best = el.closest("button, a, li, [role='menuitem'], [role='option'], [role='button']") || el;
+        }
+      }
+    }
+    return best;
+  }
+
+  function findCategoryDropdownTrigger() {
+    // Football.com top-right category picker sits around y=90..260, right half of screen, showing current category (Home/Popular/Crash/etc.)
+    const knownLabels = ["home", "popular", "new", "crash", "quick", "my favourites", "card games", "all games", "instant"];
+    const els = document.querySelectorAll("button, [role='button'], [class*='select'], [class*='dropdown'], [class*='category'], div");
+    let best = null;
+    let bestScore = -1;
+    for (const el of els) {
+      if (!isElementVisible(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.top < 70 || rect.top > 280) continue;
+      if (rect.left < window.innerWidth * 0.42) continue; // Right side next to Search games
+      if (rect.height < 28 || rect.height > 76 || rect.width < 70 || rect.width > window.innerWidth * 0.58) continue;
+      const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (!txt || txt.length > 26) continue;
+      if (knownLabels.some((lbl) => txt === lbl || txt.includes(lbl))) {
+        const hasSvgOrArrow = !!el.querySelector("svg, i, [class*='arrow'], [class*='chevron']");
+        const score = (hasSvgOrArrow ? 50 : 20) + (rect.width < 220 ? 20 : 0);
+        if (score > bestScore) {
+          bestScore = score;
+          best = el;
+        }
+      }
+    }
+    return best;
+  }
+
+  function isCategoryMenuOpen() {
+    const popularEl = findVisibleTextAction("Popular", 130);
+    const quickEl = findVisibleTextAction("Quick", 130);
+    const crashEl = findVisibleTextAction("Crash", 130);
+    return Boolean(crashEl && (popularEl || quickEl));
+  }
+
+  function findSearchGamesInput() {
+    const inputs = document.querySelectorAll("input[type='search'], input[type='text'], input:not([type])");
+    for (const inp of inputs) {
+      if (!isElementVisible(inp)) continue;
+      const ph = (inp.getAttribute("placeholder") || "").toLowerCase();
+      const aria = (inp.getAttribute("aria-label") || "").toLowerCase();
+      if (ph.includes("search") || aria.includes("search")) {
+        return inp;
+      }
+    }
+    return null;
+  }
+
+  async function runZeroLlmLobbyNavigation(priorityGames) {
+    const targets = (Array.isArray(priorityGames) && priorityGames.length > 0)
+      ? priorityGames
+      : ["Aviator", "Super Hero", "Super Jet"];
+
+    const tryPickPriorityCard = () => {
+      for (const name of targets) {
+        const card = findVisibleGameCard(name);
+        if (card) return { name, card };
+      }
+      return null;
+    };
+
+    const clickCardAndReport = (matched) => {
+      try {
+        matched.card.scrollIntoView({ behavior: "smooth", block: "center" });
+      } catch (_) {}
+      const rect = matched.card.getBoundingClientRect();
+      const xNorm = Math.round(((rect.left + rect.width / 2) / Math.max(1, window.innerWidth)) * 1000);
+      const yNorm = Math.round(((rect.top + rect.height / 2) / Math.max(1, window.innerHeight)) * 1000);
+      const selector = buildStableSelector(matched.card);
+      const label = extractElementLabel(matched.card) || matched.name;
+
+      dispatchHumanClick(matched.card);
+      sendNative({
+        type: "VISION_FINGERPRINT_CAPTURED",
+        tabId: "session",
+        cssSelector: selector,
+        textMatch: label,
+        xNorm: Math.max(0, Math.min(1000, xNorm)),
+        yNorm: Math.max(0, Math.min(1000, yNorm)),
+        timestamp: Date.now()
+      });
+      sendNative({
+        type: "DOM_LOBBY_NAV_RESULT",
+        tabId: "session",
+        found: true,
+        matchedGame: matched.name,
+        cssSelector: selector,
+        textMatch: label,
+        xNorm: Math.max(0, Math.min(1000, xNorm)),
+        yNorm: Math.max(0, Math.min(1000, yNorm)),
+        message: `DOM Navigator clicked ${matched.name}`,
+        timestamp: Date.now()
+      });
+    };
+
+    // 1. Dismiss any promo modal first
+    if (dismissPromoPopups()) {
+      await sleepMs(400);
+    }
+
+    // 2. If category dropdown is already open, select Crash and close menu
+    if (isCategoryMenuOpen()) {
+      const crashItem = findVisibleTextAction("Crash", 130);
+      if (crashItem) {
+        dispatchHumanClick(crashItem);
+        await sleepMs(450);
+      }
+      if (isCategoryMenuOpen()) {
+        const trigger = findCategoryDropdownTrigger();
+        if (trigger) dispatchHumanClick(trigger);
+        await sleepMs(350);
+      }
+    }
+
+    // 3. Direct hit if Aviator / Super Hero / Super Jet is already visible in the grid
+    const directHit = tryPickPriorityCard();
+    if (directHit) {
+      clickCardAndReport(directHit);
+      return;
+    }
+
+    // 4. Open Category Dropdown -> Select "Crash" -> Close Dropdown -> Click Priority Crash Game
+    const trigger = findCategoryDropdownTrigger();
+    if (trigger) {
+      const triggerTxt = (trigger.innerText || "").toLowerCase();
+      if (!triggerTxt.includes("crash")) {
+        dispatchHumanClick(trigger);
+        await sleepMs(450);
+        const crashItem = findVisibleTextAction("Crash", 130);
+        if (crashItem) {
+          dispatchHumanClick(crashItem);
+          await sleepMs(550);
+        }
+        // Close menu if still expanded over the grid
+        if (isCategoryMenuOpen()) {
+          dispatchHumanClick(trigger);
+          await sleepMs(350);
+        }
+      }
+      const afterCrashFilter = tryPickPriorityCard();
+      if (afterCrashFilter) {
+        clickCardAndReport(afterCrashFilter);
+        return;
+      }
+    }
+
+    // 5. Fallback: Use Football.com "Search games" input box (still 0 LLM tokens!)
+    const searchInput = findSearchGamesInput();
+    if (searchInput) {
+      for (const name of targets) {
+        setInputValue(searchInput, name);
+        searchInput.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, key: "Enter" }));
+        await sleepMs(700);
+        const searchHit = findVisibleGameCard(name);
+        if (searchHit) {
+          clickCardAndReport({ name, card: searchHit });
+          return;
+        }
+      }
+    }
+
+    sendNative({
+      type: "DOM_LOBBY_NAV_RESULT",
+      tabId: "session",
+      found: false,
+      matchedGame: "",
+      message: "Zero-LLM DOM Navigator could not locate game tile — escalating to Vision",
+      timestamp: Date.now()
+    });
+  }
+
+  // =========================================================================
+  // 1-TAP CALIBRATION MODE (USER TAPS REAL ELEMENT TO SAVE $0 SHORTCUT)
+  // =========================================================================
+
+  function stopCalibrationCapture() {
+    if (calibrationClickHandler) {
+      document.removeEventListener("click", calibrationClickHandler, true);
+      calibrationClickHandler = null;
+    }
+    activeCalibrationTarget = null;
+  }
+
+  function startCalibrationCapture(targetKey) {
+    stopCalibrationCapture();
+    activeCalibrationTarget = String(targetKey || "AVIATOR");
+    calibrationClickHandler = (event) => {
+      try {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      } catch (_) {}
+
+      const rawTarget = event.target;
+      const clickable = (rawTarget && rawTarget.closest)
+        ? (rawTarget.closest("a, button, [role='button'], [class*='game'], [class*='card'], [class*='item'], li") || rawTarget)
+        : rawTarget;
+
+      if (!clickable || clickable.nodeType !== 1) return;
+
+      const rect = clickable.getBoundingClientRect();
+      const xNorm = Math.round(((rect.left + rect.width / 2) / Math.max(1, window.innerWidth)) * 1000);
+      const yNorm = Math.round(((rect.top + rect.height / 2) / Math.max(1, window.innerHeight)) * 1000);
+      const cssSelector = buildStableSelector(clickable);
+      const textMatch = extractElementLabel(clickable);
+      const savedTargetKey = activeCalibrationTarget;
+
+      // Visual emerald confirmation flash on the calibrated element
+      const prevOutline = clickable.style.outline;
+      clickable.style.outline = "3px solid #10B981";
+      setTimeout(() => {
+        try { clickable.style.outline = prevOutline; } catch (_) {}
+      }, 900);
+
+      stopCalibrationCapture();
+      sendNative({
+        type: "CALIBRATION_CAPTURED",
+        tabId: "session",
+        targetKey: savedTargetKey,
+        cssSelector: cssSelector,
+        textMatch: textMatch,
+        xNorm: Math.max(0, Math.min(1000, xNorm)),
+        yNorm: Math.max(0, Math.min(1000, yNorm)),
+        timestamp: Date.now()
+      });
+    };
+    document.addEventListener("click", calibrationClickHandler, true);
   }
 
   function handleCommand(rawMsg) {
@@ -494,11 +941,11 @@
       }
 
       case "PLACE_BET": {
-        if (!detectedGame && !queryFirst("panel1BetBtn") && !queryFirst("panel2BetBtn")) return;
-        const stakeEl = queryFirst(panel === 2 ? "panel2Stake" : "panel1Stake");
+        if (!detectedGame && !isCrashGameFrame()) return;
+        const stakeEl = findStakeInputHeuristic(panel);
         const autoToggleEl = queryFirst(panel === 2 ? "panel2AutoCashoutToggle" : "panel1AutoCashoutToggle");
         const autoEl = queryFirst(panel === 2 ? "panel2AutoCashoutInput" : "panel1AutoCashoutInput");
-        const betBtn = queryFirst(panel === 2 ? "panel2BetBtn" : "panel1BetBtn");
+        const betBtn = findBetButtonHeuristic(panel);
 
         if (!betBtn) {
           if (detectedGame) {
@@ -512,12 +959,10 @@
           return;
         }
 
-        // Step 1: Set stake input immediately
         if (stakeEl && cmd.stake !== undefined && cmd.stake !== null) {
           setInputValue(stakeEl, cmd.stake);
         }
 
-        // Step 2: Gaussian delay (250ms-850ms) -> Toggle & set Auto-Cashout
         const delayBeforeAuto = gaussianDelayMs(250, 850);
         setTimeout(() => {
           if (autoToggleEl && autoToggleEl.type === "checkbox" && !autoToggleEl.checked && cmd.autoCashout !== undefined && cmd.autoCashout !== null) {
@@ -527,7 +972,6 @@
             setInputValue(autoEl, cmd.autoCashout);
           }
 
-          // Step 3: Gaussian delay (250ms-850ms) -> Human-jittered click on Bet button
           const delayBeforeClick = gaussianDelayMs(250, 850);
           setTimeout(() => {
             const clicked = dispatchHumanClick(betBtn);
@@ -547,6 +991,7 @@
       }
 
       case "CASH_OUT": {
+        if (!detectedGame && !isCrashGameFrame()) return;
         const cashoutBtn = queryFirst(panel === 2 ? "panel2CashoutBtn" : "panel1CashoutBtn");
         if (!cashoutBtn) return;
         const clicked = dispatchHumanClick(cashoutBtn);
@@ -565,6 +1010,7 @@
       }
 
       case "SET_AUTO_BET": {
+        if (!detectedGame && !isCrashGameFrame()) return;
         const autoEl = queryFirst(panel === 2 ? "panel2AutoCashoutInput" : "panel1AutoCashoutInput");
         if (autoEl && cmd.autoCashout !== undefined && cmd.autoCashout !== null) {
           setInputValue(autoEl, cmd.autoCashout);
@@ -578,10 +1024,39 @@
         break;
       }
 
-      case "TAP_LEARNED_FINGERPRINT": {
-        // Lobby navigation always runs in the top-level document frame
+      case "DOM_NAVIGATE_LOBBY": {
         if (isIframe) return;
-        const targetEl = findElementByFingerprint(cmd.cssSelector, cmd.textMatch);
+        const list = Array.isArray(cmd.priorityGames) && cmd.priorityGames.length > 0
+          ? cmd.priorityGames
+          : (cmd.targetGame ? [cmd.targetGame] : ["Aviator", "Super Hero", "Super Jet"]);
+        runZeroLlmLobbyNavigation(list);
+        break;
+      }
+
+      case "START_CALIBRATION": {
+        if (isIframe) return;
+        startCalibrationCapture(cmd.calibrationTarget || "AVIATOR");
+        break;
+      }
+
+      case "STOP_CALIBRATION": {
+        if (isIframe) return;
+        stopCalibrationCapture();
+        break;
+      }
+
+      case "TAP_LEARNED_FINGERPRINT": {
+        if (isIframe) return;
+        let targetEl = findElementByFingerprint(cmd.cssSelector, cmd.textMatch);
+        // Normalized coordinate fallback if saved via calibration
+        if (!targetEl && cmd.xNorm !== undefined && cmd.xNorm !== null && cmd.yNorm !== undefined && cmd.yNorm !== null) {
+          const px = Math.max(0, Math.min(window.innerWidth - 1, Math.round((Number(cmd.xNorm) / 1000) * window.innerWidth)));
+          const py = Math.max(0, Math.min(window.innerHeight - 1, Math.round((Number(cmd.yNorm) / 1000) * window.innerHeight)));
+          const hit = document.elementFromPoint(px, py);
+          if (hit) {
+            targetEl = hit.closest("a, button, [role='button'], [class*='game'], [class*='card'], [class*='item']") || hit;
+          }
+        }
         if (targetEl) {
           try {
             targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -635,7 +1110,7 @@
         }
 
         if (action === "TAP") {
-          const clickable = hitEl.closest("a, button, [role='button'], [onclick], .game-card, .game-item") || hitEl;
+          const clickable = hitEl.closest("a, button, [role='button'], [onclick], .game-card, .game-item, [class*='game']") || hitEl;
           const selector = buildStableSelector(clickable);
           const textMatch = extractElementLabel(clickable);
           dispatchHumanClick(clickable);
@@ -699,14 +1174,16 @@
     if (cssSelector && typeof cssSelector === "string" && cssSelector.trim().length > 0) {
       try {
         const direct = document.querySelector(cssSelector);
-        if (direct && direct.offsetParent !== null) return direct;
+        if (direct && isElementVisible(direct)) return direct;
       } catch (_) {}
     }
     if (textMatch && typeof textMatch === "string" && textMatch.trim().length > 0) {
+      const cardMatch = findVisibleGameCard(textMatch);
+      if (cardMatch) return cardMatch;
       const needle = textMatch.trim().toLowerCase();
       const candidates = document.querySelectorAll("a, button, [role='button'], img[alt], .game-card, .game-item, div, span");
       for (const node of candidates) {
-        if (node.offsetParent === null) continue;
+        if (!isElementVisible(node)) continue;
         const label = extractElementLabel(node).toLowerCase();
         if (label && (label === needle || (label.length <= 48 && label.includes(needle)))) {
           return node.closest("a, button, [role='button'], .game-card, .game-item") || node;
@@ -738,6 +1215,7 @@
       });
 
       checkGameFrameAndNotify();
+      readTelemetryAndEmit(true);
     } catch (err) {
       clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(connectNativeBridge, 2500);
@@ -776,7 +1254,6 @@
       characterData: true
     });
 
-    // Periodic lightweight telemetry check & keep-alive heartbeat so TabHeartbeatWatchdog stays green
     setInterval(() => {
       if (!detectedGame) checkGameFrameAndNotify();
       readTelemetryAndEmit(false);

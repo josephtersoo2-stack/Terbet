@@ -81,6 +81,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.terbet.app.TerBetUiState
 import com.terbet.core.browser.TabManager
 import com.terbet.core.browser.vision.GeckoFrameCapturer
+import com.terbet.core.browser.vision.HybridLobbyNavigator
 import com.terbet.core.database.SportsbookSiteEntity
 import com.terbet.core.designsystem.PillTone
 import com.terbet.core.designsystem.StatusPill
@@ -122,6 +123,8 @@ fun BrowserScreen(
     onEmergencyStop: () -> Unit,
     onLaunchVisionNavigator: () -> Unit = {},
     onDismissVisionBanner: () -> Unit = {},
+    onStartCalibration: (String) -> Unit = {},
+    onCancelCalibration: () -> Unit = {},
     onResumeMission: () -> Unit = {},
     onCancelMission: () -> Unit = {},
     onDismissMissionBanner: () -> Unit = {}
@@ -155,6 +158,7 @@ fun BrowserScreen(
     var strategyMenuExpanded by remember { mutableStateOf(false) }
     var showTargetPickerDialog by remember { mutableStateOf(false) }
     var showAddGameTabDialog by remember { mutableStateOf(false) }
+    var showCalibrationPickerDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(displayUrl) {
         urlInput = displayUrl
@@ -163,7 +167,7 @@ fun BrowserScreen(
     val currentMode = activeTab?.executionMode?.let {
         runCatching { ExecutionMode.valueOf(it) }.getOrDefault(ExecutionMode.PAPER)
     } ?: ExecutionMode.PAPER
-    val iframeAttached = telemetry.iframeConnected || !activeTab?.iframeUrl.isNullOrBlank()
+    val iframeAttached = telemetry.iframeConnected
     val isBotRunning = engineSnapshot?.isRunning ?: (activeRuntime?.isRunning == 1)
     val anyBotRunning = state.runtimeStates.any { it.isRunning == 1 } || isBotRunning
     val isDesyncPaused = (engineSnapshot?.isPausedForDesync == true) || (activeRuntime?.needsResumeConfirmation == 1)
@@ -183,9 +187,14 @@ fun BrowserScreen(
         }
     }
     val liveBalance: BigDecimal? = when {
+        currentMode == ExecutionMode.REAL -> {
+            telemetry.realWalletBalance?.takeIf { it > MoneyMath.ZERO }
+                ?: telemetry.liveBalance?.takeIf { it > MoneyMath.ZERO }
+                ?: activeRuntime?.lastKnownBalance?.takeIf { it > MoneyMath.ZERO }
+                ?: engineSnapshot?.activeBalance?.takeIf { it > MoneyMath.ZERO }
+        }
         engineSnapshot != null && engineSnapshot.activeBalance > MoneyMath.ZERO -> engineSnapshot.activeBalance
-        currentMode == ExecutionMode.PAPER -> MoneyMath.ngn(50000)
-        else -> telemetry.liveBalance ?: activeRuntime?.lastKnownBalance?.takeIf { it > MoneyMath.ZERO }
+        else -> MoneyMath.ngn(50000)
     }
     val sessionProfit: BigDecimal = engineSnapshot?.sessionProfit ?: activeRuntime?.sessionProfit ?: MoneyMath.ZERO
     val cooldownRemaining = engineSnapshot?.cooldownRemaining ?: activeRuntime?.cooldownRemaining ?: 0
@@ -395,6 +404,39 @@ fun BrowserScreen(
                                 text = "Auto-Find",
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                 color = ext.profitEmerald
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    val calibrating = state.activeCalibrationTarget != null
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (calibrating) ext.profitEmerald else ext.surfaceInput,
+                        border = BorderStroke(
+                            1.dp,
+                            if (calibrating) ext.profitEmerald else ext.borderSubtle
+                        ),
+                        modifier = Modifier
+                            .clickable {
+                                if (calibrating) onCancelCalibration() else showCalibrationPickerDialog = true
+                            }
+                            .testTag("browser_calibrate_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.TrackChanges,
+                                contentDescription = "Calibrate lobby tap shortcut",
+                                tint = if (calibrating) Color.White else ext.textPrimary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = if (calibrating) "Done" else "Calibrate",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (calibrating) Color.White else ext.textPrimary
                             )
                         }
                     }
@@ -694,8 +736,65 @@ fun BrowserScreen(
                         }
                     }
 
+                    val calibrationTarget = state.activeCalibrationTarget
+                    if (calibrationTarget != null) {
+                        val targetLabel = HybridLobbyNavigator.prettyGameTitle(calibrationTarget)
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("browser_calibration_banner"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = ext.profitEmerald.copy(alpha = 0.96f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.TrackChanges,
+                                    contentDescription = "Calibration mode active",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Calibrate: Tap $targetLabel on the page",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "TerBet will save a $0 instant tap shortcut so future launches skip AI Vision.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.92f),
+                                        maxLines = 2
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = Color.White,
+                                    modifier = Modifier
+                                        .clickable(onClick = onCancelCalibration)
+                                        .testTag("browser_calibration_cancel_button")
+                                ) {
+                                    Text(
+                                        text = "Cancel",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = ext.profitEmerald,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     val visionBanner = state.visionBanner
-                    if (visionBanner != null) {
+                    if (visionBanner != null && activeMission == null && calibrationTarget == null) {
                         val isBlocker = visionBanner.needsUserIntervention
                         Surface(
                             modifier = Modifier
@@ -1564,6 +1663,83 @@ fun BrowserScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showTargetPickerDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showCalibrationPickerDialog) {
+        val calibrationChoices = listOf(
+            Triple("AVIATOR", "Aviator", "Primary crash game tile on Football.com"),
+            Triple("SUPER_HERO", "Super Hero", "Secondary crash game tile"),
+            Triple("SUPER_JET", "Super Jet", "Tertiary crash game tile"),
+            Triple("CRASH_MENU", "Crash Category Menu", "Category dropdown or Crash menu item")
+        )
+        AlertDialog(
+            onDismissRequest = { showCalibrationPickerDialog = false },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.TrackChanges,
+                        contentDescription = null,
+                        tint = ext.profitEmerald,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text("1-Tap Page Calibrate")
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Choose an item below, then tap it once on the Football.com page. TerBet remembers its exact selector and coordinates for $0 instant clicks.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.textSecondary
+                    )
+                    calibrationChoices.forEach { (key, title, subtitle) ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = ext.surfaceInput,
+                            border = BorderStroke(1.dp, ext.borderSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    showCalibrationPickerDialog = false
+                                    onStartCalibration(key)
+                                }
+                                .testTag("calibrate_pick_${key.lowercase()}")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = ext.textPrimary
+                                )
+                                Text(
+                                    text = subtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ext.textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(
+                    onClick = { showCalibrationPickerDialog = false },
+                    modifier = Modifier.testTag("calibrate_dialog_cancel")
+                ) {
+                    Text("Close")
+                }
             }
         )
     }

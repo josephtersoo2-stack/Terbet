@@ -496,6 +496,8 @@ private fun TerBetRootHost(
                         onEmergencyStop = viewModel::triggerEmergencyStop,
                         onLaunchVisionNavigator = viewModel::launchHybridVisionForActiveTab,
                         onDismissVisionBanner = viewModel::dismissVisionBanner,
+                        onStartCalibration = viewModel::startBrowserCalibration,
+                        onCancelCalibration = viewModel::cancelBrowserCalibration,
                         onResumeMission = viewModel::resumeAutonomousMission,
                         onCancelMission = viewModel::cancelAutonomousMission,
                         onDismissMissionBanner = viewModel::dismissMissionBanner

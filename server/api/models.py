@@ -434,16 +434,16 @@ class AiPromptConfig(models.Model):
     )
     vision_navigator_primary = models.CharField(
         max_length=128,
-        default="google:gemini-2.5-flash",
+        default="google:gemini-3.8-flash",
     )
     vision_navigator_fallback = models.CharField(
         max_length=128,
-        default="openrouter:google/gemini-2.5-flash",
+        default="google:gemini-flash-latest",
     )
     vision_navigator_free_fallback = models.CharField(
         max_length=128,
         blank=True,
-        default="openrouter:openrouter/free",
+        default="google:gemini-3.8-flash",
     )
     planner_primary = models.CharField(
         max_length=128,
