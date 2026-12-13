@@ -539,7 +539,7 @@ def test_agent_chat_guarantees_create_target_and_auto_real_mode_when_funded(
 
 @pytest.mark.django_db
 def test_vision_navigator_always_pins_google_gemini_3_8_even_when_prefer_free_enabled():
-    from terbet_agent.agents import run_vision_navigator
+    from terbet_agent.agents import AgentRunOutcome, run_vision_navigator
     from terbet_agent.schemas import VisionAction
 
     AiPromptConfig.objects.create(
@@ -557,21 +557,30 @@ def test_vision_navigator_always_pins_google_gemini_3_8_even_when_prefer_free_en
         selected_game_name="Aviator",
         reason="Tap Aviator tile",
     )
+    fake_outcome = AgentRunOutcome(
+        output=fake_action,
+        model_used="google:gemini-3.8-flash",
+        prompt_tokens=100,
+        completion_tokens=40,
+        estimated_cost_usd=0.0001,
+        latency_ms=120,
+    )
 
-    with patch("terbet_agent.agents.run_with_failover") as mock_failover:
-        mock_failover.return_value = (fake_action, "google:gemini-3.8-flash", 100, 40, 0.0001)
-        action, model_used, *_ = run_vision_navigator(
-            screenshot_bytes=b"\xff\xd8\xff\xe0\xff\xd9",
+    with patch("terbet_agent.agents._execute_agent_sync", return_value=fake_outcome) as mock_exec:
+        outcome = run_vision_navigator(
+            image_bytes=b"\xff\xd8\xff\xe0\xff\xd9",
+            media_type="image/jpeg",
             target_game="AVIATOR",
             provider_id="FOOTBALL_COM",
             step_index=0,
         )
 
-    assert action.action == "TAP"
-    assert model_used == "google:gemini-3.8-flash"
-    _, kwargs = mock_failover.call_args
+    assert outcome.output.action == "TAP"
+    assert outcome.model_used == "google:gemini-3.8-flash"
+    _, kwargs = mock_exec.call_args
     assert kwargs["primary_spec"] == "google:gemini-3.8-flash"
     assert kwargs["prefer_free"] is False
+
 
 
 
