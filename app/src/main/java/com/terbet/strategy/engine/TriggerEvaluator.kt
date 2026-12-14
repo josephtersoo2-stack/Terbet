@@ -70,4 +70,34 @@ class TriggerEvaluator {
         if (strategy.skipInstantCrash != 1 || lastObservedCrash == null) return false
         return lastObservedCrash.compareTo(MoneyMath.INSTANT_CRASH_ODDS) <= 0
     }
+
+    /**
+     * Computes the active consecutive trigger streak from a newest-first history strip
+     * (index 0 = most recent crash), respecting skipInstantCrash and trigger direction.
+     * Used when arming mid-session so already-met conditions stake immediately.
+     */
+    fun computeCurrentStreakFromNewestFirstHistory(
+        newestFirstHistory: List<BigDecimal>,
+        strategy: StrategyEntity,
+        direction: String = "BELOW"
+    ): Int {
+        if (newestFirstHistory.isEmpty()) return 0
+        var streak = 0
+        for (crash in newestFirstHistory) {
+            if (strategy.skipInstantCrash == 1 && crash.compareTo(MoneyMath.INSTANT_CRASH_ODDS) <= 0) {
+                continue
+            }
+            val matches = if (direction.equals("ABOVE", ignoreCase = true)) {
+                crash >= strategy.waitBelowOdds
+            } else {
+                crash < strategy.waitBelowOdds
+            }
+            if (matches) {
+                streak++
+            } else {
+                break
+            }
+        }
+        return streak
+    }
 }

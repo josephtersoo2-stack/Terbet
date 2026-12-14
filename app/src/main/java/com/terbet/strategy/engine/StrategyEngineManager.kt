@@ -131,6 +131,7 @@ class StrategyEngineManager(
     private val naturalBreakUntilMs = ConcurrentHashMap<String, Long>()
     private val lastEntryDelayMsByTab = ConcurrentHashMap<String, Int>()
     private val configuredAutoCashoutByTab = ConcurrentHashMap<String, BigDecimal>()
+    private val configuredStakeByTab = ConcurrentHashMap<String, BigDecimal>()
     private val gameUiProfileByTab = ConcurrentHashMap<String, String>()
     private val autoCashoutVerifiedByTab = ConcurrentHashMap<String, Boolean>()
     private val lastDispatchedStakeByTab = ConcurrentHashMap<String, Pair<BigDecimal, HumanBetTimingPlan>>()
@@ -369,6 +370,9 @@ class StrategyEngineManager(
                 if (configuredOddsDec != null) {
                     configuredAutoCashoutByTab[event.tabId] = configuredOddsDec
                 }
+                if (configuredStakeDec != null) {
+                    configuredStakeByTab[event.tabId] = configuredStakeDec
+                }
                 val oddsLabel = configuredOddsDec?.let { MoneyMath.formatMultiplier(it) } ?: "—"
                 val stakePart = configuredStakeDec?.let { " • Stake ${MoneyMath.formatNaira(it)}" }.orEmpty()
                 val msg = if (event.autoCashoutEnabled) {
@@ -426,12 +430,15 @@ class StrategyEngineManager(
             runCatching { ExecutionMode.valueOf(it) }.getOrDefault(ExecutionMode.PAPER)
         } ?: ExecutionMode.PAPER
 
-        // Maintain rolling history window (up to 40 rounds for volatility meta-filter)
+        // Maintain chronological rolling history window (oldest -> newest, up to 40 rounds)
         val historyBuffer = rollingHistoryByTab.computeIfAbsent(tabId) {
-            parseHistoryJson(runtime?.recentMultipliersJson).toMutableList()
+            parseHistoryJson(runtime?.recentMultipliersJson).take(MAX_ROLLING_HISTORY).reversed().toMutableList()
         }
         if (domHistory.isNotEmpty() && historyBuffer.isEmpty()) {
-            historyBuffer.addAll(domHistory.take(MAX_ROLLING_HISTORY))
+            historyBuffer.addAll(domHistory.take(MAX_ROLLING_HISTORY).reversed())
+        }
+        if (domHistory.isNotEmpty() && lastCrashByTab[tabId] == null) {
+            lastCrashByTab[tabId] = domHistory.first()
         }
 
         // Persist real sportsbook wallet balance immediately whenever scraped from lobby or game header
@@ -1611,6 +1618,7 @@ class StrategyEngineManager(
             autoCashoutVerifiedByTab[tabId] = true
             autoConfiguredOnReadyTabs[tabId] = true
             configuredAutoCashoutByTab[tabId] = primaryOdds
+            configuredStakeByTab[tabId] = primaryStake
             val now = System.currentTimeMillis()
             val msg = "Calibrated Game UI Ready • Stake ${MoneyMath.formatNaira(primaryStake)} • Auto Cash Out ${MoneyMath.formatMultiplier(primaryOdds)} ON"
             updateTelemetry(tabId) { prev ->
@@ -1720,23 +1728,170 @@ class StrategyEngineManager(
         heartbeatWatchdog.registerArmedTab(tabId)
         logEvent(tabId, now, message, isError = false)
         externalScope.launch {
-            refreshSnapshotFromDb(tabId, statusOverride = message)
-            if (autoCashoutVerifiedByTab[tabId] != true) {
+            val mutex = tabMutexes.computeIfAbsent(tabId) { Mutex() }
+            var needsUiSync = false
+
+            mutex.withLock {
+                val tab = database.workspaceDao().getTabById(tabId)
+                var runtime = database.workspaceDao().getRuntimeState(tabId)
+                val strategy = runtime?.let { database.strategyDao().getById(it.strategyId) }
+
+                if (tab != null && runtime != null && strategy != null) {
+                    val extra = progressionCalculator.parseExtra(strategy.extraConfigJson)
+                    val mode = runCatching { ExecutionMode.valueOf(tab.executionMode) }
+                        .getOrDefault(ExecutionMode.PAPER)
+                    val tel = _liveTelemetry.value[tabId]
+                    val newestFirstHistory = tel?.recentMultipliers.orEmpty()
+                        .ifEmpty { parseHistoryJson(runtime.recentMultipliersJson) }
+
+                    val syncedStake = if (runtime.currentStep <= 1 || runtime.currentStake <= MoneyMath.ZERO) {
+                        MoneyMath.clampStake(strategy.baseStake)
+                    } else {
+                        runtime.currentStake
+                    }
+                    val seededStreak = if (runtime.currentStep <= 1 && newestFirstHistory.isNotEmpty()) {
+                        maxOf(
+                            runtime.triggerStreakCount,
+                            triggerEvaluator.computeCurrentStreakFromNewestFirstHistory(
+                                newestFirstHistory = newestFirstHistory,
+                                strategy = strategy,
+                                direction = extra.triggerDirection
+                            )
+                        )
+                    } else {
+                        runtime.triggerStreakCount
+                    }
+                    if (newestFirstHistory.isNotEmpty() && lastCrashByTab[tabId] == null) {
+                        lastCrashByTab[tabId] = newestFirstHistory.first()
+                    }
+                    if (syncedStake.compareTo(runtime.currentStake) != 0 || seededStreak != runtime.triggerStreakCount) {
+                        runtime = runtime.copy(
+                            currentStake = syncedStake,
+                            triggerStreakCount = seededStreak,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        database.workspaceDao().upsertRuntimeState(runtime)
+                        if (seededStreak > 0) {
+                            logEvent(
+                                tabId,
+                                System.currentTimeMillis(),
+                                "Synced live streak from history: $seededStreak/${strategy.consecutiveRounds} • Stake ${MoneyMath.formatNaira(syncedStake)}",
+                                isError = false
+                            )
+                        }
+                    }
+
+                    refreshSnapshotFromDb(tabId, statusOverride = message)
+
+                    needsUiSync = mode == ExecutionMode.REAL && (
+                        autoCashoutVerifiedByTab[tabId] != true ||
+                            configuredAutoCashoutByTab[tabId]?.compareTo(strategy.targetOdds) != 0 ||
+                            configuredStakeByTab[tabId]?.compareTo(runtime.currentStake) != 0
+                        )
+                } else {
+                    refreshSnapshotFromDb(tabId, statusOverride = message)
+                }
+            }
+
+            // Run Game UI setup OUTSIDE tabMutex so incoming GameUiConfigured bridge events complete without deadlocking
+            if (needsUiSync) {
                 configureGameUiForTab(tabId)
             }
-            val tab = database.workspaceDao().getTabById(tabId)
-            val snap = _snapshots.value[tabId]
-            realtimeManager?.emitStateEvent(
-                eventType = "SESSION_STARTED",
-                status = "RUNNING",
-                providerId = tab?.providerId.orEmpty(),
-                gameId = tab?.gameId.orEmpty(),
-                strategyName = snap?.strategyName.orEmpty(),
-                executionMode = tab?.executionMode,
-                liveBalance = snap?.activeBalance?.toPlainString(),
-                sessionProfit = snap?.sessionProfit?.toPlainString(),
-                message = message
-            )
+
+            mutex.withLock {
+                val tab = database.workspaceDao().getTabById(tabId)
+                val freshRuntime = database.workspaceDao().getRuntimeState(tabId)
+                val strategy = freshRuntime?.let { database.strategyDao().getById(it.strategyId) }
+                if (tab != null && freshRuntime != null && strategy != null) {
+                    val extra = progressionCalculator.parseExtra(strategy.extraConfigJson)
+                    val mode = runCatching { ExecutionMode.valueOf(tab.executionMode) }
+                        .getOrDefault(ExecutionMode.PAPER)
+                    val latestTel = _liveTelemetry.value[tabId]
+                    val newestFirstHistory = latestTel?.recentMultipliers.orEmpty()
+                        .ifEmpty { parseHistoryJson(freshRuntime.recentMultipliersJson) }
+
+                    // If the game is already inside an open betting window (WAITING or IDLE with Bet panel ready),
+                    // evaluate triggers and stake immediately instead of forcing the user to wait an extra round!
+                    val inOpenBetWindow = latestTel != null &&
+                        latestTel.iframeConnected &&
+                        (latestTel.phase == "WAITING" || (latestTel.phase == "IDLE" && latestTel.betPanelReady))
+                    if (inOpenBetWindow &&
+                        freshRuntime.isRunning == 1 &&
+                        freshRuntime.needsResumeConfirmation == 0 &&
+                        dispatchedThisRound[tabId] != true
+                    ) {
+                        val activeBalance = when (mode) {
+                            ExecutionMode.PAPER -> paperBalanceByTab.computeIfAbsent(tabId) { DEFAULT_PAPER_BALANCE }
+                            ExecutionMode.REAL -> latestTel.realWalletBalance
+                                ?: latestTel.liveBalance
+                                ?: freshRuntime.lastKnownBalance
+                        }
+                        val historyWindow = rollingHistoryByTab[tabId]?.toList()
+                            ?: newestFirstHistory.reversed()
+                        evaluateAndExecuteWaitingEntry(
+                            tabId = tabId,
+                            runtime = freshRuntime,
+                            strategy = strategy,
+                            extra = extra,
+                            mode = mode,
+                            domBalance = latestTel.realWalletBalance,
+                            activeBalance = activeBalance,
+                            historyWindow = historyWindow,
+                            nowMs = System.currentTimeMillis()
+                        )
+                    }
+                }
+
+                val finalTab = database.workspaceDao().getTabById(tabId)
+                val snap = _snapshots.value[tabId]
+                realtimeManager?.emitStateEvent(
+                    eventType = "SESSION_STARTED",
+                    status = "RUNNING",
+                    providerId = finalTab?.providerId.orEmpty(),
+                    gameId = finalTab?.gameId.orEmpty(),
+                    strategyName = snap?.strategyName.orEmpty(),
+                    executionMode = finalTab?.executionMode,
+                    liveBalance = snap?.activeBalance?.toPlainString(),
+                    sessionProfit = snap?.sessionProfit?.toPlainString(),
+                    message = message
+                )
+            }
+        }
+    }
+
+    /**
+     * Propagates Strategy Studio edits (such as reducing Base Stake from ₦20 -> ₦10 or changing Auto Cash Out odds)
+     * immediately to any open tabs assigned to that strategy so Step 1 Next Stake, HUD, and Game UI stay in sync.
+     */
+    suspend fun onStrategyUpdated(strategyId: String, newBaseStake: BigDecimal) {
+        val now = System.currentTimeMillis()
+        val clampedStake = MoneyMath.clampStake(newBaseStake)
+        val candidateTabIds = (tabManager.getOpenTabIds() + _snapshots.value.keys).distinct()
+        for (tabId in candidateTabIds) {
+            val mutex = tabMutexes.computeIfAbsent(tabId) { Mutex() }
+            var shouldConfigureUi = false
+            mutex.withLock {
+                val runtime = database.workspaceDao().getRuntimeState(tabId) ?: return@withLock
+                if (runtime.strategyId != strategyId) return@withLock
+                val tab = database.workspaceDao().getTabById(tabId)
+                if (runtime.currentStep <= 1 && runtime.currentStake.compareTo(clampedStake) != 0) {
+                    database.workspaceDao().upsertRuntimeState(
+                        runtime.copy(currentStake = clampedStake, updatedAt = now)
+                    )
+                }
+                autoConfiguredOnReadyTabs.remove(tabId)
+                autoCashoutVerifiedByTab.remove(tabId)
+                configuredStakeByTab.remove(tabId)
+                configuredAutoCashoutByTab.remove(tabId)
+                refreshSnapshotFromDb(
+                    tabId,
+                    statusOverride = "Strategy updated • Base stake ${MoneyMath.formatNaira(clampedStake)}"
+                )
+                shouldConfigureUi = runtime.isRunning == 1 && tab?.executionMode == ExecutionMode.REAL.name
+            }
+            if (shouldConfigureUi) {
+                configureGameUiForTab(tabId)
+            }
         }
     }
 
@@ -1803,6 +1958,7 @@ class StrategyEngineManager(
         autoCashoutVerifiedByTab.remove(tabId)
         autoConfiguredOnReadyTabs.remove(tabId)
         configuredAutoCashoutByTab.remove(tabId)
+        configuredStakeByTab.remove(tabId)
         logEvent(tabId, now, message, isError = false)
         externalScope.launch {
             refreshSnapshotFromDb(tabId, statusOverride = message)
@@ -1821,6 +1977,7 @@ class StrategyEngineManager(
         autoCashoutVerifiedByTab.remove(tabId)
         autoConfiguredOnReadyTabs.remove(tabId)
         configuredAutoCashoutByTab.remove(tabId)
+        configuredStakeByTab.remove(tabId)
         gameUiProfileByTab.remove(tabId)
         lastDispatchedStakeByTab.remove(tabId)
         pendingGameUiSetup.remove(tabId)?.cancel()
@@ -1833,6 +1990,7 @@ class StrategyEngineManager(
                 gameUiProfileLabel = null,
                 autoCashoutVerified = false,
                 configuredAutoCashoutOdds = null,
+                configuredStake = null,
                 lastEventMessage = "Navigating to $url",
                 logs = appendLog(prev.logs, now, "Navigating to $url")
             )
@@ -1850,6 +2008,7 @@ class StrategyEngineManager(
         naturalBreakUntilMs.remove(tabId)
         lastEntryDelayMsByTab.remove(tabId)
         configuredAutoCashoutByTab.remove(tabId)
+        configuredStakeByTab.remove(tabId)
         gameUiProfileByTab.remove(tabId)
         autoCashoutVerifiedByTab.remove(tabId)
         autoConfiguredOnReadyTabs.remove(tabId)

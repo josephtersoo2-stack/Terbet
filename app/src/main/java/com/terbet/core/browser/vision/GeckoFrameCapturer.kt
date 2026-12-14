@@ -117,17 +117,31 @@ class GeckoFrameCapturer : FrameCaptureProvider {
             val charMap = runCatching { KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD) }.getOrNull()
                 ?: return@withContext false
 
-            // Clear any pre-existing search text naturally (Ctrl+A -> Backspace)
-            val clearTs = SystemClock.uptimeMillis()
+            // Clear any pre-existing digits reliably on mobile GeckoView:
+            // Ctrl+A + Backspace, then MOVE_END + 14x Backspace + 6x Forward-Delete so stale digits can never remain!
             runCatching {
+                val clearTs = SystemClock.uptimeMillis()
                 geckoView.dispatchKeyEvent(KeyEvent(clearTs, clearTs, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A, 0, KeyEvent.META_CTRL_ON))
                 geckoView.dispatchKeyEvent(KeyEvent(clearTs, clearTs + 25L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A, 0, KeyEvent.META_CTRL_ON))
-                delay(45L)
-                val delTs = SystemClock.uptimeMillis()
-                geckoView.dispatchKeyEvent(KeyEvent(delTs, delTs, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL, 0))
-                geckoView.dispatchKeyEvent(KeyEvent(delTs, delTs + 25L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL, 0))
+                delay(40L)
+                val endTs = SystemClock.uptimeMillis()
+                geckoView.dispatchKeyEvent(KeyEvent(endTs, endTs, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MOVE_END, 0))
+                geckoView.dispatchKeyEvent(KeyEvent(endTs, endTs + 20L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MOVE_END, 0))
+                delay(30L)
+                repeat(14) {
+                    val delTs = SystemClock.uptimeMillis()
+                    geckoView.dispatchKeyEvent(KeyEvent(delTs, delTs, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL, 0))
+                    geckoView.dispatchKeyEvent(KeyEvent(delTs, delTs + 16L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL, 0))
+                    delay((18L..32L).random())
+                }
+                repeat(6) {
+                    val fwdTs = SystemClock.uptimeMillis()
+                    geckoView.dispatchKeyEvent(KeyEvent(fwdTs, fwdTs, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_FORWARD_DEL, 0))
+                    geckoView.dispatchKeyEvent(KeyEvent(fwdTs, fwdTs + 16L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_FORWARD_DEL, 0))
+                    delay((16L..26L).random())
+                }
             }
-            delay((120L..190L).random())
+            delay((110L..180L).random())
 
             for (ch in clean) {
                 val events = charMap.getEvents(charArrayOf(ch)) ?: continue

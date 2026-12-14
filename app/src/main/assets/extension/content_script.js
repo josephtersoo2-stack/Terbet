@@ -36,15 +36,14 @@
   const DEFAULT_SELECTORS = {
     multiplier: [
       ".crash-multiplier",
-      ".payouts-wrapper .payout",
+      ".stage-board .payout",
+      ".stage-board [class*='multiplier']",
       ".payout-value",
       ".multiplier-readout",
       ".coefficient",
       ".coeff-value",
-      ".stage-board .payout",
       "[data-testid='multiplier']",
-      "[class*='multiplier']",
-      "[class*='payout']"
+      "[class*='multiplier']"
     ],
     balance: [
       ".wallet-balance",
@@ -561,7 +560,69 @@
     }
   }
 
+  // History-strip head tracker for canvas-rendered crash games (e.g., Spribe Aviator)
+  // Detects every finished round the exact millisecond its crash pill prepends to the history bar,
+  // emits CRASHED with the exact multiplier, then transitions cleanly into the WAITING betting window.
+  let historyTrackerInitialized = false;
+  let lastHistoryHeadNode = null;
+  let lastHistoryHeadSig = "";
+  let syntheticPhase = null; // "CRASHED" | "WAITING" | null
+  let syntheticCrashValue = null;
+  let lastCrashDetectedTs = 0;
+  let waitingTransitionTimer = null;
+
+  function isInsideHistoryOrBetsList(el) {
+    if (!el || !el.closest) return false;
+    try {
+      return Boolean(
+        el.closest(
+          ".payouts-block, .payouts-wrapper, .result-history, .history-list, " +
+          "[class*='payouts-block'], [class*='payouts-wrapper'], [class*='history'], " +
+          "[class*='previous'], app-bets-widget, app-all-bets, app-my-bets, app-top-bets, table"
+        )
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
+   * Finds ONLY the live stage/flying multiplier element — strictly excluding history strip pills
+   * and bet tables so a static historical pill (e.g. 8.24x) can NEVER pin the phase to RUNNING!
+   */
+  function findLiveStageMultiplierEl() {
+    const list = getSelectors("multiplier");
+    for (const sel of list) {
+      try {
+        const nodes = document.querySelectorAll(sel);
+        for (const el of nodes) {
+          if (!isElementVisible(el)) continue;
+          if (isInsideHistoryOrBetsList(el) || isInsideBetOrInputControl(el)) continue;
+          const m = parseMultiplier(el.textContent);
+          if (m !== null) return el;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
   function detectPhase(multEl, multVal) {
+    const now = Date.now();
+    if (syntheticPhase === "CRASHED" && now - lastCrashDetectedTs < 950) {
+      return "CRASHED";
+    }
+    if (syntheticPhase === "WAITING" && now - lastCrashDetectedTs < 5400) {
+      // Only leave WAITING early if a genuine live stage multiplier starts ticking up
+      if (multEl && multVal !== null && multVal > 1.03) {
+        syntheticPhase = null;
+        return "RUNNING";
+      }
+      return "WAITING";
+    }
+    if (syntheticPhase !== null && now - lastCrashDetectedTs >= 5400) {
+      syntheticPhase = null;
+    }
+
     const crashedEl = queryFirst("crashedIndicator");
     if (crashedEl && crashedEl.offsetParent !== null) {
       return "CRASHED";
@@ -586,7 +647,7 @@
     ) {
       return "WAITING";
     }
-    if (multVal !== null && multVal > 1.0) {
+    if (multEl && multVal !== null && multVal > 1.0) {
       return "RUNNING";
     }
     return "WAITING";
@@ -597,7 +658,7 @@
     if (!force && now - lastEmitTs < 80) return;
 
     const inGame = detectedGame || isCrashGameFrame();
-    const multEl = inGame ? queryFirst("multiplier") : null;
+    const multEl = inGame ? findLiveStageMultiplierEl() : null;
     const balVal = findHeaderBalanceValue();
     const historyNodes = inGame ? queryAll("historyItems") : [];
 
@@ -608,18 +669,57 @@
       if (m !== null) history.push(m);
     }
 
+    // Detect newly completed round from history strip head prepending (essential for Spribe Aviator canvas)
+    if (inGame && history.length > 0) {
+      const headNode = historyNodes[0] || null;
+      const headSig = history.slice(0, 6).join(",");
+      if (!historyTrackerInitialized) {
+        historyTrackerInitialized = true;
+        lastHistoryHeadNode = headNode;
+        lastHistoryHeadSig = headSig;
+      } else if (headSig !== lastHistoryHeadSig || (headNode && headNode !== lastHistoryHeadNode)) {
+        const prevParts = lastHistoryHeadSig ? lastHistoryHeadSig.split(",") : [];
+        const shiftedForward =
+          prevParts.length === 0 ||
+          String(history[0]) !== prevParts[0] ||
+          (history.length >= 2 && String(history[1]) === prevParts[0]);
+        lastHistoryHeadNode = headNode;
+        lastHistoryHeadSig = headSig;
+        if (shiftedForward) {
+          syntheticCrashValue = history[0];
+          lastCrashDetectedTs = now;
+          syntheticPhase = "CRASHED";
+          clearTimeout(waitingTransitionTimer);
+          waitingTransitionTimer = setTimeout(() => {
+            if (Date.now() - lastCrashDetectedTs >= 600) {
+              syntheticPhase = "WAITING";
+              readTelemetryAndEmit(true);
+            }
+          }, 720);
+        }
+      }
+    }
+
     if (multVal === null && balVal === null && history.length === 0 && !inGame) {
       return;
     }
 
     const phase = inGame ? detectPhase(multEl, multVal) : "IDLE";
+    const reportedMult =
+      phase === "CRASHED" && syntheticCrashValue !== null
+        ? syntheticCrashValue
+        : multVal !== null
+          ? multVal
+          : history.length > 0 && phase === "WAITING"
+            ? history[0]
+            : 1.0;
     const panelReady = inGame ? isBetPanelVisiblyReady() : false;
     const gameTitle = detectActiveGameTitle();
     const snapshot = {
       type: "TELEMETRY_UPDATE",
       tabId: "session",
       phase: phase,
-      multiplier: multVal !== null ? multVal : 1.0,
+      multiplier: reportedMult,
       balance: balVal,
       history: history,
       frameUrl: window.location.href,
@@ -1345,6 +1445,97 @@
     }
   }
 
+  function parseBetButtonAmount(betBtn) {
+    if (!betBtn) return null;
+    const txt = (betBtn.innerText || betBtn.textContent || "").replace(/\s+/g, " ").trim();
+    const match = txt.match(/([\d,]+(?:\.\d{1,2})?)/);
+    return match ? parseNumericText(match[1]) : null;
+  }
+
+  function setNativeInputVal(inputEl, valueStr) {
+    const proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
+    const valueSetter = proto && Object.getOwnPropertyDescriptor(proto, "value")
+      ? Object.getOwnPropertyDescriptor(proto, "value").set
+      : null;
+    try {
+      if (valueSetter) valueSetter.call(inputEl, String(valueStr));
+      else inputEl.value = String(valueStr);
+    } catch (_) {
+      inputEl.value = String(valueStr);
+    }
+  }
+
+  /**
+   * Completely clears every existing digit in an Angular/React/Spribe numeric input by:
+   * 1. Tapping any adjacent clear ('x') button if visible.
+   * 2. Moving the caret to the end and sending genuine Backspace keystrokes for every digit.
+   * 3. Running a select-all + delete fallback if a framework mask re-injected digits.
+   */
+  async function clearInputCompletely(inputEl, clearBtnEl) {
+    if (!inputEl) return;
+    if (clearBtnEl && isElementVisible(clearBtnEl)) {
+      await dispatchHumanClickAsync(clearBtnEl, null, null);
+      await sleepMs(gaussianDelayMs(90, 170));
+      try { inputEl.focus(); } catch (_) {}
+    }
+
+    // Move caret to end so Backspace erases from the rightmost character leftward
+    try {
+      inputEl.focus();
+      const len = String(inputEl.value || "").length;
+      if (typeof inputEl.setSelectionRange === "function") {
+        inputEl.setSelectionRange(len, len);
+      }
+    } catch (_) {}
+
+    const maxBackspaces = Math.max(String(inputEl.value || "").length + 4, 12);
+    for (let i = 0; i < maxBackspaces; i++) {
+      const cur = String(inputEl.value || "");
+      if (cur.length === 0) break;
+      try {
+        inputEl.focus();
+        if (typeof inputEl.setSelectionRange === "function") {
+          inputEl.setSelectionRange(cur.length, cur.length);
+        }
+        inputEl.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Backspace", code: "Backspace", keyCode: 8, which: 8 }));
+        inputEl.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, data: null, inputType: "deleteContentBackward" }));
+      } catch (_) {}
+
+      const nextVal = cur.slice(0, -1);
+      setNativeInputVal(inputEl, nextVal);
+
+      try {
+        inputEl.dispatchEvent(new InputEvent("input", { bubbles: true, data: null, inputType: "deleteContentBackward" }));
+      } catch (_) {
+        inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      try {
+        inputEl.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, cancelable: true, key: "Backspace", code: "Backspace", keyCode: 8, which: 8 }));
+      } catch (_) {}
+
+      await sleepMs(gaussianDelayMs(24, 52));
+    }
+
+    // Final guarantee sweep if any framework mask left residual characters
+    if (String(inputEl.value || "").length > 0) {
+      try {
+        inputEl.focus();
+        if (typeof inputEl.select === "function") inputEl.select();
+        else if (typeof inputEl.setSelectionRange === "function") {
+          inputEl.setSelectionRange(0, String(inputEl.value || "").length);
+        }
+        try { document.execCommand("selectAll", false, null); } catch (_) {}
+        try { document.execCommand("delete", false, null); } catch (_) {}
+        setNativeInputVal(inputEl, "");
+        inputEl.dispatchEvent(new InputEvent("input", { bubbles: true, data: null, inputType: "deleteContentBackward" }));
+        inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+      } catch (_) {
+        setInputValue(inputEl, "");
+      }
+      await sleepMs(gaussianDelayMs(70, 130));
+    }
+  }
+
   async function typeNumericValueHumanLike(inputEl, targetText, baseCharDelayMs, clearBtnEl) {
     if (!inputEl || !targetText) return false;
     try {
@@ -1353,39 +1544,16 @@
 
     await dispatchHumanClickAsync(inputEl, null, null);
     try { inputEl.focus(); } catch (_) {}
-    await sleepMs(gaussianDelayMs(110, 230));
+    await sleepMs(gaussianDelayMs(95, 190));
 
-    // Clear existing value like a real player (prefer adjacent clear 'x' button if present)
-    if (clearBtnEl && isElementVisible(clearBtnEl)) {
-      await dispatchHumanClickAsync(clearBtnEl, null, null);
-      await sleepMs(gaussianDelayMs(90, 180));
-      try { inputEl.focus(); } catch (_) {}
-    } else {
-      try {
-        if (typeof inputEl.select === "function") inputEl.select();
-        else if (typeof inputEl.setSelectionRange === "function") {
-          inputEl.setSelectionRange(0, String(inputEl.value || "").length);
-        }
-      } catch (_) {}
-      try {
-        inputEl.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Backspace", code: "Backspace", keyCode: 8 }));
-      } catch (_) {}
-      setInputValue(inputEl, "");
-      try {
-        inputEl.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, cancelable: true, key: "Backspace", code: "Backspace", keyCode: 8 }));
-      } catch (_) {}
-      await sleepMs(gaussianDelayMs(100, 210));
-    }
-
-    const proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
-    const valueSetter = proto && Object.getOwnPropertyDescriptor(proto, "value")
-      ? Object.getOwnPropertyDescriptor(proto, "value").set
-      : null;
+    // Step 1: Erase every existing digit completely before typing a single character
+    await clearInputCompletely(inputEl, clearBtnEl);
 
     const delayBase = Number.isFinite(Number(baseCharDelayMs)) && Number(baseCharDelayMs) >= 40
       ? Number(baseCharDelayMs)
-      : gaussianDelayMs(95, 145);
+      : gaussianDelayMs(90, 140);
 
+    // Step 2: Type target digits cleanly from an empty buffer (never concatenating onto stale DOM value)
     let typed = "";
     for (let i = 0; i < targetText.length; i++) {
       const ch = targetText[i];
@@ -1397,12 +1565,7 @@
       } catch (_) {}
 
       typed += ch;
-      try {
-        if (valueSetter) valueSetter.call(inputEl, typed);
-        else inputEl.value = typed;
-      } catch (_) {
-        inputEl.value = typed;
-      }
+      setNativeInputVal(inputEl, typed);
 
       try {
         inputEl.dispatchEvent(new InputEvent("input", { bubbles: true, data: ch, inputType: "insertText" }));
@@ -1413,18 +1576,53 @@
         inputEl.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, cancelable: true, key: ch, keyCode, which: keyCode }));
       } catch (_) {}
 
-      const minStep = ch === "." ? Math.round(delayBase * 1.15) : Math.round(delayBase * 0.68);
-      const maxStep = ch === "." ? Math.round(delayBase * 1.75) : Math.round(delayBase * 1.48);
+      const minStep = ch === "." ? Math.round(delayBase * 1.1) : Math.round(delayBase * 0.65);
+      const maxStep = ch === "." ? Math.round(delayBase * 1.65) : Math.round(delayBase * 1.38);
       let pause = gaussianDelayMs(minStep, maxStep);
-      // Occasional organic micro-hesitation (~15% chance)
-      if (Math.random() < 0.15) pause += gaussianDelayMs(60, 140);
+      if (Math.random() < 0.12) pause += gaussianDelayMs(50, 120);
       await sleepMs(pause);
     }
 
+    // Step 3: Commit value to Angular/React form controls (Spribe updates "Bet X NGN" on change/blur)
     try {
+      inputEl.dispatchEvent(new Event("input", { bubbles: true }));
       inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+      inputEl.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
+      inputEl.blur();
     } catch (_) {}
+    await sleepMs(gaussianDelayMs(95, 160));
     return true;
+  }
+
+  /**
+   * Clears, types, and strictly verifies a numeric input (stake or auto cash out odds).
+   * Retries up to 3 times if the game framework mis-formatted or appended digits (e.g., 50 -> 1050).
+   * Also verifies the live Bet button amount when [verifyBtnEl] is supplied.
+   */
+  async function setAndVerifyNumericInput(inputEl, expectedNum, formattedText, tolerance, baseCharDelayMs, clearBtnEl, verifyBtnEl) {
+    if (!inputEl || !formattedText || !Number.isFinite(expectedNum)) {
+      return { ok: false, actual: null };
+    }
+    const maxAttempts = 3;
+    let lastActual = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      await typeNumericValueHumanLike(inputEl, formattedText, baseCharDelayMs, clearBtnEl);
+      lastActual = parseNumericText(inputEl.value);
+      const inputOk = lastActual !== null && Math.abs(lastActual - expectedNum) <= tolerance;
+      let btnOk = true;
+      if (verifyBtnEl) {
+        const btnAmt = parseBetButtonAmount(verifyBtnEl);
+        if (btnAmt !== null && Math.abs(btnAmt - expectedNum) > tolerance) {
+          btnOk = false;
+        }
+      }
+      if (inputOk && btnOk) {
+        return { ok: true, actual: lastActual };
+      }
+      // If framework resisted on attempt 1-2, hard-reset via selectAll + execCommand + native setter before next pass
+      await sleepMs(gaussianDelayMs(110, 190));
+    }
+    return { ok: false, actual: lastActual };
   }
 
   function resolveBetPanelContainer(panel) {
@@ -1663,11 +1861,13 @@
     if (txt.includes("cancel") || txt.includes("cash out") || txt.includes("cashout") || txt.includes("waiting")) {
       return { ok: false, reason: `Button already in '${txt.slice(0, 24)}' state` };
     }
-    const multEl = queryFirst("multiplier");
-    const multVal = multEl ? parseMultiplier(multEl.textContent) : null;
-    const phase = detectPhase(multEl, multVal);
-    if (phase === "RUNNING") {
-      return { ok: false, reason: "Round already started flying (RUNNING) before entry completed" };
+    const inPostCrashWindow = lastCrashDetectedTs > 0 && (Date.now() - lastCrashDetectedTs) < 5400;
+    if (!inPostCrashWindow) {
+      const multEl = findLiveStageMultiplierEl();
+      const multVal = multEl ? parseMultiplier(multEl.textContent) : null;
+      if (multEl && multVal !== null && multVal > 1.05) {
+        return { ok: false, reason: "Round already started flying (RUNNING) before entry completed" };
+      }
     }
     return { ok: true, reason: "" };
   }
@@ -1720,33 +1920,65 @@
         autoCashoutEnabled = true;
       }
 
-      // 4. Clear and type target odds character-by-character into Auto Cash Out input
+      // 4. Clear, type, and strictly verify target odds in Auto Cash Out input
       let configuredOddsNum = null;
       if (controls.inputEl && oddsStr) {
-        const currentVal = parseNumericText(controls.inputEl.value);
         const targetNum = parseFloat(oddsStr);
-        if (currentVal === null || Math.abs(currentVal - targetNum) >= 0.005) {
-          await typeNumericValueHumanLike(controls.inputEl, oddsStr, charDelayMs, controls.clearBtnEl);
-          await sleepMs(gaussianDelayMs(160, 300));
+        const currentVal = parseNumericText(controls.inputEl.value);
+        if (currentVal !== null && Math.abs(currentVal - targetNum) < 0.005) {
+          configuredOddsNum = currentVal;
+        } else {
+          const verifiedOdds = await setAndVerifyNumericInput(
+            controls.inputEl,
+            targetNum,
+            oddsStr,
+            0.005,
+            charDelayMs,
+            controls.clearBtnEl,
+            null
+          );
+          if (verifiedOdds.ok) {
+            configuredOddsNum = verifiedOdds.actual;
+          }
         }
-        configuredOddsNum = parseNumericText(controls.inputEl.value) || targetNum;
-        panelLastConfiguredOdds[panel] = configuredOddsNum;
+        if (configuredOddsNum !== null) {
+          panelLastConfiguredOdds[panel] = configuredOddsNum;
+        }
       }
 
-      // 5. Also type strategy Base Stake into the panel stake input so Bet panel matches strategy immediately
+      // 5. Clear, type, and strictly verify strategy Base Stake in stake input + Bet button
       const stakeEl = findStakeInputInPanel(root, panel);
+      const betBtn = findBetButtonInPanel(root, panel);
       let configuredStakeNum = null;
       if (stakeEl && stakeStr) {
         const currentStakeVal = parseNumericText(stakeEl.value);
-        if (currentStakeVal === null || Math.abs(currentStakeVal - stakeNum) >= 0.01) {
-          await typeNumericValueHumanLike(stakeEl, stakeStr, charDelayMs, null);
-          await sleepMs(gaussianDelayMs(150, 260));
+        const currentBtnAmt = parseBetButtonAmount(betBtn);
+        const alreadyExact =
+          currentStakeVal !== null &&
+          Math.abs(currentStakeVal - stakeNum) < 0.01 &&
+          (currentBtnAmt === null || Math.abs(currentBtnAmt - stakeNum) < 0.01);
+        if (alreadyExact) {
+          configuredStakeNum = currentStakeVal;
+        } else {
+          const verifiedStake = await setAndVerifyNumericInput(
+            stakeEl,
+            stakeNum,
+            stakeStr,
+            0.01,
+            charDelayMs,
+            null,
+            betBtn
+          );
+          if (verifiedStake.ok) {
+            configuredStakeNum = verifiedStake.actual;
+          }
         }
-        configuredStakeNum = parseNumericText(stakeEl.value) || stakeNum;
       }
 
-      const hasStakeAndBet = Boolean(stakeEl && findBetButtonInPanel(root, panel));
-      const ready = hasStakeAndBet && (configuredOddsNum !== null || !oddsStr);
+      const hasStakeAndBet = Boolean(stakeEl && betBtn);
+      const oddsReady = !oddsStr || configuredOddsNum !== null;
+      const stakeReady = !stakeStr || configuredStakeNum !== null;
+      const ready = hasStakeAndBet && oddsReady && stakeReady;
       const stakeBadge = configuredStakeNum !== null ? ` • Stake ₦${formatStakeForTyping(configuredStakeNum)}` : "";
 
       sendNative({
@@ -1763,7 +1995,7 @@
         ready: ready,
         message: ready
           ? `${profile.label} ready${stakeBadge} • Auto Cash Out ${oddsStr || "—"}x`
-          : `${profile.label} partial setup — calibrate Game Controls if needed`,
+          : `${profile.label} setup mismatch — verify stake/odds or calibrate controls`,
         timestamp: Date.now()
       });
     } catch (err) {
@@ -1843,22 +2075,65 @@
         if (controls.inputEl && Number.isFinite(desiredOdds)) {
           const curOdds = parseNumericText(controls.inputEl.value);
           if (curOdds === null || Math.abs(curOdds - desiredOdds) >= 0.005) {
-            await typeNumericValueHumanLike(
+            const oddsCheck = await setAndVerifyNumericInput(
               controls.inputEl,
+              desiredOdds,
               formatOddsForTyping(desiredOdds),
+              0.005,
               cmd.charDelayMs,
-              controls.clearBtnEl
+              controls.clearBtnEl,
+              null
             );
-            panelLastConfiguredOdds[panel] = desiredOdds;
-            await sleepMs(gaussianDelayMs(140, 260));
+            if (!oddsCheck.ok) {
+              sendNative({
+                type: "BET_ABORTED_LATE",
+                tabId: "session",
+                panel: panel,
+                stake: Number(cmd.stake || 0),
+                reason: `Auto Cash Out verification failed (expected ${formatOddsForTyping(desiredOdds)}x, saw ${oddsCheck.actual ?? "empty"})`,
+                timestamp: Date.now()
+              });
+              return;
+            }
+            panelLastConfiguredOdds[panel] = oddsCheck.actual;
+            await sleepMs(gaussianDelayMs(120, 220));
           }
         }
       }
 
-      // 3. Manually type stake amount digit-by-digit with randomized human typing rhythm
-      const stakeStr = formatStakeForTyping(cmd.stake);
-      if (stakeEl && stakeStr) {
-        await typeNumericValueHumanLike(stakeEl, stakeStr, cmd.charDelayMs, null);
+      // 3. Erase old digits completely, type exact strategy stake, and VERIFY both input & Bet button before clicking!
+      const desiredStake = Number(cmd.stake);
+      const stakeStr = formatStakeForTyping(desiredStake);
+      if (stakeEl && stakeStr && Number.isFinite(desiredStake) && desiredStake > 0) {
+        const curStakeVal = parseNumericText(stakeEl.value);
+        const curBtnAmt = parseBetButtonAmount(betBtn);
+        const alreadyExact =
+          curStakeVal !== null &&
+          Math.abs(curStakeVal - desiredStake) < 0.01 &&
+          (curBtnAmt === null || Math.abs(curBtnAmt - desiredStake) < 0.01);
+
+        if (!alreadyExact) {
+          const stakeCheck = await setAndVerifyNumericInput(
+            stakeEl,
+            desiredStake,
+            stakeStr,
+            0.01,
+            cmd.charDelayMs,
+            null,
+            betBtn
+          );
+          if (!stakeCheck.ok) {
+            sendNative({
+              type: "BET_ABORTED_LATE",
+              tabId: "session",
+              panel: panel,
+              stake: desiredStake,
+              reason: `Stake verification mismatch (expected ₦${stakeStr}, saw ${stakeCheck.actual ?? "empty"}) — aborted for safety`,
+              timestamp: Date.now()
+            });
+            return;
+          }
+        }
       }
 
       // 4. Natural pause after typing before pressing Bet
@@ -1867,7 +2142,25 @@
         : gaussianDelayMs(290, 640);
       await sleepMs(preClickPause);
 
-      // 5. Final phase-safety check right before clicking Bet so late rounds abort cleanly
+      // 5. Final stake + phase safety gate right before clicking Bet (never risk clicking a wrong stake!)
+      if (stakeEl && Number.isFinite(desiredStake) && desiredStake > 0) {
+        const finalInputStake = parseNumericText(stakeEl.value);
+        const finalBtnStake = parseBetButtonAmount(betBtn);
+        const inputMismatch = finalInputStake === null || Math.abs(finalInputStake - desiredStake) >= 0.01;
+        const btnMismatch = finalBtnStake !== null && Math.abs(finalBtnStake - desiredStake) >= 0.01;
+        if (inputMismatch || btnMismatch) {
+          sendNative({
+            type: "BET_ABORTED_LATE",
+            tabId: "session",
+            panel: panel,
+            stake: desiredStake,
+            reason: `Final stake guard blocked mismatch (expected ₦${stakeStr}, input=${finalInputStake}, btn=${finalBtnStake})`,
+            timestamp: Date.now()
+          });
+          return;
+        }
+      }
+
       const finalSafety = isBetButtonSafeToClick(betBtn);
       if (!finalSafety.ok) {
         sendNative({

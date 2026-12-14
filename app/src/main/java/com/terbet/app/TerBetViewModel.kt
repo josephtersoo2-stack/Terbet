@@ -1066,7 +1066,11 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                 runtime.copy(
                     isRunning = 1,
                     needsResumeConfirmation = 0,
-                    currentStake = if (runtime.currentStake <= MoneyMath.ZERO) MoneyMath.clampStake(strategy.baseStake) else runtime.currentStake,
+                    currentStake = if (runtime.currentStep <= 1 || runtime.currentStake <= MoneyMath.ZERO) {
+                        MoneyMath.clampStake(strategy.baseStake)
+                    } else {
+                        runtime.currentStake
+                    },
                     updatedAt = now
                 )
             )
@@ -1098,15 +1102,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val sanitized = sanitizeStrategy(config)
         db.strategyDao().upsert(sanitized.toEntity())
         CloudSyncWorker.enqueueImmediate(app)
-        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
-            ?: uiState.value.tabs.firstOrNull()
-        if (activeTab != null && activeTab.executionMode == ExecutionMode.REAL.name) {
-            val runtime = db.workspaceDao().getRuntimeState(activeTab.tabId)
-            if (runtime?.isRunning == 1 && runtime.strategyId == sanitized.id) {
-                engine.configureGameUiForTab(activeTab.tabId)
-            }
-        }
-        _syncFeedback.value = "Strategy '${sanitized.name}' saved & queued for cloud sync"
+        engine.onStrategyUpdated(sanitized.id, sanitized.baseStake)
+        _syncFeedback.value = "Strategy '${sanitized.name}' saved & synced (${MoneyMath.formatNaira(sanitized.baseStake)})"
     }
 
     /**

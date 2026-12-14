@@ -93,4 +93,47 @@ class TriggerEvaluatorTest {
         val healthyHistory = List(10) { MoneyMath.ngn("1.20") } + List(10) { MoneyMath.ngn("2.10") }
         assertTrue(evaluator.passesVolatilityFilter(healthyHistory, strat, extra))
     }
+
+    @Test
+    fun computeCurrentStreakFromNewestFirstHistory_countsLeadingConsecutiveMatchesAndStopsAtBreak() {
+        val strat = volatilityStrategy(skipInstant = 1)
+        val history = listOf(
+            MoneyMath.ngn("1.41"),
+            MoneyMath.ngn("1.23"),
+            MoneyMath.ngn("7.02"),
+            MoneyMath.ngn("1.06"),
+            MoneyMath.ngn("1.03")
+        )
+        assertEquals(2, evaluator.computeCurrentStreakFromNewestFirstHistory(history, strat, "BELOW"))
+
+        // When the most recent pill already broke the streak (e.g. 8.24x), streak is 0
+        val brokenHistory = listOf(
+            MoneyMath.ngn("8.24"),
+            MoneyMath.ngn("1.23"),
+            MoneyMath.ngn("1.15")
+        )
+        assertEquals(0, evaluator.computeCurrentStreakFromNewestFirstHistory(brokenHistory, strat, "BELOW"))
+    }
+
+    @Test
+    fun computeCurrentStreakFromNewestFirstHistory_respectsSkipInstantCrashAndAboveDirection() {
+        val skipStrat = volatilityStrategy(skipInstant = 1)
+        val withInstantCrash = listOf(
+            MoneyMath.ngn("1.00"),
+            MoneyMath.ngn("1.32"),
+            MoneyMath.ngn("1.44"),
+            MoneyMath.ngn("2.50")
+        )
+        assertEquals(2, evaluator.computeCurrentStreakFromNewestFirstHistory(withInstantCrash, skipStrat, "BELOW"))
+
+        val countInstantStrat = volatilityStrategy(skipInstant = 0)
+        assertEquals(3, evaluator.computeCurrentStreakFromNewestFirstHistory(withInstantCrash, countInstantStrat, "BELOW"))
+
+        val aboveHistory = listOf(
+            MoneyMath.ngn("2.10"),
+            MoneyMath.ngn("3.40"),
+            MoneyMath.ngn("1.20")
+        )
+        assertEquals(2, evaluator.computeCurrentStreakFromNewestFirstHistory(aboveHistory, skipStrat, "ABOVE"))
+    }
 }
