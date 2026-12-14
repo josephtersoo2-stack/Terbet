@@ -287,34 +287,92 @@
   }
 
   /**
-   * Scrapes the top-bar real wallet balance (e.g. "NGN 2,065.80" or "2,065.80 NGN") even when
-   * selectors vary across Football.com lobby vs Spribe Aviator header.
+   * Scrapes the top-bar real wallet balance (e.g. "NGN 2,065.80" or "2,065.80 NGN") across
+   * both sportsbook lobbies (Football.com, SportyBet, Bet9ja) and crash-game iframes (Spribe Aviator).
    */
   function findHeaderBalanceValue() {
     const balEl = queryFirst("balance");
-    if (balEl) {
+    if (balEl && isElementVisible(balEl)) {
       const parsed = parseNumericText(balEl.textContent);
-      if (parsed !== null) return parsed;
+      if (parsed !== null && parsed >= 0 && parsed < 50000000) return parsed;
     }
+
+    const currencyRegex = /(?:(?:NGN|₦)\s*([\d,]+(?:\.\d{1,2})?)|([\d,]+(?:\.\d{1,2})?)\s*(?:NGN|₦))/i;
+
+    // Pass 1: Dedicated balance/wallet containers near the top bar
     try {
-      const nodes = document.querySelectorAll("header *, nav *, [class*='header'] *, [class*='top'] *, button, a, span, div");
-      let checked = 0;
-      for (const node of nodes) {
-        if (checked++ > 220) break;
-        if (node.children && node.children.length > 2) continue;
+      const priorityNodes = document.querySelectorAll(
+        "[class*='balance'], [class*='wallet'], [id*='balance'], [data-testid*='balance'], [class*='currency'], .amount"
+      );
+      for (const node of priorityNodes) {
         if (!isElementVisible(node)) continue;
         const rect = node.getBoundingClientRect();
-        if (rect.top > 130) continue; // Strictly top header strip
+        if (rect.top > 200 || rect.height > 72) continue;
         const txt = (node.textContent || "").replace(/\s+/g, " ").trim();
-        if (!txt || txt.length > 28) continue;
-        const m = txt.match(/^(?:(?:NGN|₦)\s*([\d,]+(?:\.\d{1,2})?)|([\d,]+(?:\.\d{1,2})?)\s*(?:NGN|₦))$/i);
+        if (!txt || txt.length > 36) continue;
+        if (/bonus|free|jackpot|win|prize|min|max/i.test(txt)) continue;
+        const m = txt.match(currencyRegex);
         if (m) {
           const val = parseNumericText(m[1] || m[2]);
-          if (val !== null) return val;
+          if (val !== null && val >= 0 && val < 50000000) return val;
+        }
+        // Some headers render just the numeric amount inside `.balance-amount`
+        if (/^[\d,]+(?:\.\d{1,2})?$/.test(txt)) {
+          const parentTxt = (node.parentElement && node.parentElement.textContent) || "";
+          if (/NGN|₦|USD|GHS|KES|balance|wallet/i.test(parentTxt) && !/bet\s+/i.test(parentTxt)) {
+            const val = parseNumericText(txt);
+            if (val !== null && val >= 0 && val < 50000000) return val;
+          }
+        }
+      }
+    } catch (_) {}
+
+    // Pass 2: Broader top-header scan (up to 650 nodes, top 190px)
+    try {
+      const nodes = document.querySelectorAll(
+        "header *, nav *, [class*='header'] *, [class*='top'] *, [class*='nav'] *, button, a, span, div"
+      );
+      let checked = 0;
+      for (const node of nodes) {
+        if (checked++ > 650) break;
+        if (node.children && node.children.length > 4) continue;
+        if (!isElementVisible(node)) continue;
+        const rect = node.getBoundingClientRect();
+        if (rect.top > 190 || rect.height > 64) continue;
+        const txt = (node.textContent || "").replace(/\s+/g, " ").trim();
+        if (!txt || txt.length > 34) continue;
+        if (/bonus|free|jackpot|bet\s+\d|stake/i.test(txt)) continue;
+        const m = txt.match(currencyRegex);
+        if (m) {
+          const val = parseNumericText(m[1] || m[2]);
+          if (val !== null && val >= 0 && val < 50000000) return val;
         }
       }
     } catch (_) {}
     return null;
+  }
+
+  /**
+   * True only when the crash game has finished its splash/loading screen and actually rendered
+   * visible interactive betting controls (stake input + bet action button).
+   */
+  function isBetPanelVisiblyReady() {
+    if (!detectedGame && !isCrashGameFrame()) return false;
+    try {
+      const stakeInput = findStakeInputHeuristic(1);
+      if (!stakeInput || !isElementVisible(stakeInput)) return false;
+      const betBtn = findBetButtonHeuristic(1);
+      if (betBtn && isElementVisible(betBtn)) return true;
+      // Also accept active Cancel / Cash Out buttons during a live round as proof the bet panel rendered
+      const controlRoot = document.querySelector("app-bet-control") || document;
+      const btns = Array.from(controlRoot.querySelectorAll("button")).filter((b) => isElementVisible(b));
+      return btns.some((b) => {
+        const t = (b.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+        return t === "bet" || t.startsWith("bet ") || t.includes("cash out") || t.includes("cancel");
+      });
+    } catch (_) {
+      return false;
+    }
   }
 
   /**
@@ -462,6 +520,7 @@
     }
 
     const phase = inGame ? detectPhase(multEl, multVal) : "IDLE";
+    const panelReady = inGame ? isBetPanelVisiblyReady() : false;
     const snapshot = {
       type: "TELEMETRY_UPDATE",
       tabId: "session",
@@ -472,10 +531,11 @@
       frameUrl: window.location.href,
       isIframe: isIframe,
       detectedGame: inGame,
+      betPanelReady: panelReady,
       timestamp: now
     };
 
-    const hash = `${snapshot.detectedGame}|${snapshot.phase}|${snapshot.multiplier}|${snapshot.balance}|${history.slice(0, 5).join(",")}`;
+    const hash = `${snapshot.detectedGame}|${snapshot.betPanelReady}|${snapshot.phase}|${snapshot.multiplier}|${snapshot.balance}|${history.slice(0, 5).join(",")}`;
     if (!force && hash === lastStateHash) return;
 
     lastStateHash = hash;

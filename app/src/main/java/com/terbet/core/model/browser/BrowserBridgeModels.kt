@@ -30,6 +30,7 @@ sealed class GameEvent {
         val frameUrl: String? = null,
         val isIframe: Boolean = false,
         val detectedGame: Boolean = false,
+        val betPanelReady: Boolean = false,
         val timestamp: Long = System.currentTimeMillis()
     ) : GameEvent()
 
@@ -271,5 +272,6 @@ data class LiveTabTelemetry(
     val logs: List<HudLogEntry> = emptyList(),
     val gameUiProfileLabel: String? = null,
     val autoCashoutVerified: Boolean = false,
-    val configuredAutoCashoutOdds: BigDecimal? = null
+    val configuredAutoCashoutOdds: BigDecimal? = null,
+    val betPanelReady: Boolean = false
 )

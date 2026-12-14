@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.TrackChanges
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -124,6 +125,7 @@ fun BrowserScreen(
     onSetExecutionMode: (String, ExecutionMode) -> Unit,
     onAssignStrategy: (String) -> Unit,
     onToggleBot: () -> Unit,
+    onConfigureGameUi: () -> Unit = {},
     onResumeDesync: (String) -> Unit,
     onResetPaperWallet: () -> Unit,
     onActivateOledDim: () -> Unit,
@@ -812,6 +814,8 @@ fun BrowserScreen(
                         val totalSteps = activeMission.steps.size.coerceAtLeast(1)
                         val isAttention = activeMission.isPausedForUser ||
                             activeMission.steps.any { it.status == com.terbet.strategy.autopilot.MissionStepStatus.FAILED }
+                        val isMonitoringLive = activeMission.isRunning &&
+                            currentStep?.step?.command.equals("MONITOR_SESSION", ignoreCase = true)
 
                         Surface(
                             modifier = Modifier
@@ -825,7 +829,7 @@ fun BrowserScreen(
                             },
                             border = BorderStroke(
                                 1.dp,
-                                if (isAttention) ext.dangerCrimson else ext.profitEmerald.copy(alpha = 0.7f)
+                                if (isAttention) ext.dangerCrimson else ext.profitEmerald.copy(alpha = if (isMonitoringLive) 0.9f else 0.7f)
                             )
                         ) {
                             Row(
@@ -835,16 +839,28 @@ fun BrowserScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(
-                                    imageVector = if (isAttention) Icons.Filled.Warning else Icons.Filled.SmartToy,
-                                    contentDescription = "Autonomous mission status",
-                                    tint = if (isAttention) Color.White else ext.profitEmerald,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                Box {
+                                    Icon(
+                                        imageVector = if (isAttention) Icons.Filled.Warning else Icons.Filled.SmartToy,
+                                        contentDescription = "Autonomous mission status",
+                                        tint = if (isAttention) Color.White else ext.profitEmerald,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    if (isMonitoringLive) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(ext.profitEmerald)
+                                        )
+                                    }
+                                }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = when {
                                             activeMission.isPausedForUser -> "AI Mission Paused • Action Needed"
+                                            isMonitoringLive -> "AI Mission Live • Monitoring Session"
                                             activeMission.isRunning -> "AI Mission ($completedCount/$totalSteps) • ${currentStep?.label ?: "Running"}"
                                             activeMission.isFinished -> "AI Mission ($completedCount/$totalSteps) • Finished"
                                             else -> "AI Mission ($completedCount/$totalSteps)"
@@ -864,7 +880,7 @@ fun BrowserScreen(
                                     if (sub.isNotBlank()) {
                                         Text(
                                             text = sub,
-                                            style = MaterialTheme.typography.bodySmall,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                                             color = if (isAttention) Color.White.copy(alpha = 0.92f) else ext.textSecondary,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis
@@ -1149,6 +1165,40 @@ fun BrowserScreen(
                             }
 
                             if (!hudExpanded) {
+                                if (!isBotRunning && (iframeAttached || telemetry.betPanelReady || currentMode == ExecutionMode.REAL)) {
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    OutlinedButton(
+                                        onClick = onConfigureGameUi,
+                                        enabled = !state.isConfiguringGameUi,
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (autoCashoutVerified) ext.profitEmerald.copy(alpha = 0.7f) else ext.warningAmber.copy(alpha = 0.7f)
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        modifier = Modifier
+                                            .height(38.dp)
+                                            .testTag("hud_compact_setup_ui_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (autoCashoutVerified) Icons.Filled.CheckCircle else Icons.Filled.Tune,
+                                            contentDescription = "Apply strategy settings to live game UI",
+                                            tint = if (autoCashoutVerified) ext.profitEmerald else ext.warningAmber,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = when {
+                                                state.isConfiguringGameUi -> "…"
+                                                autoCashoutVerified -> "UI ✓"
+                                                else -> "Setup UI"
+                                            },
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (autoCashoutVerified) ext.profitEmerald else ext.textPrimary,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
                                 Spacer(modifier = Modifier.width(6.dp))
                                 OutlinedButton(
                                     onClick = onToggleBot,
@@ -1470,7 +1520,7 @@ fun BrowserScreen(
                             }
 
                             // Game UI Controller & Active Recovery Status Strip
-                            if (currentMode == ExecutionMode.REAL || isInRecovery) {
+                            if (iframeAttached || telemetry.betPanelReady || currentMode == ExecutionMode.REAL || isInRecovery) {
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
                                     color = when {
@@ -1523,7 +1573,7 @@ fun BrowserScreen(
                                                 }
                                                 else -> {
                                                     val oddsStr = activeStrategy?.let { MoneyMath.formatMultiplier(it.targetOdds) } ?: "—"
-                                                    "Game UI • Auto $oddsStr configures on Arm"
+                                                    "Game UI • Tap Setup UI for Auto $oddsStr"
                                                 }
                                             }
                                             Text(
@@ -1541,8 +1591,36 @@ fun BrowserScreen(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
-                                        if (currentMode == ExecutionMode.REAL) {
-                                            Spacer(modifier = Modifier.width(6.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (autoCashoutVerified) {
+                                                    ext.profitEmerald.copy(alpha = 0.16f)
+                                                } else {
+                                                    ext.profitEmerald
+                                                },
+                                                border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.7f)),
+                                                modifier = Modifier
+                                                    .clickable(enabled = !state.isConfiguringGameUi) {
+                                                        onConfigureGameUi()
+                                                    }
+                                                    .testTag("hud_setup_game_ui_button")
+                                            ) {
+                                                Text(
+                                                    text = when {
+                                                        state.isConfiguringGameUi -> "Applying…"
+                                                        autoCashoutVerified -> "Re-apply"
+                                                        else -> "Setup UI"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                    color = if (autoCashoutVerified) ext.profitEmerald else Color.White,
+                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                                )
+                                            }
                                             Surface(
                                                 shape = RoundedCornerShape(8.dp),
                                                 color = MaterialTheme.colorScheme.surface,
@@ -1558,7 +1636,7 @@ fun BrowserScreen(
                                                     text = "Controls",
                                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                                     color = ext.textPrimary,
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
                                                 )
                                             }
                                         }

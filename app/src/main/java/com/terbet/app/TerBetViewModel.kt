@@ -164,7 +164,8 @@ data class TerBetUiState(
     val selectedTargetByTab: Map<String, String> = emptyMap(),
     val calibratedFingerprints: List<DomLobbyFingerprintEntity> = emptyList(),
     val calibrationTestFeedback: CalibrationTestFeedback? = null,
-    val lastInspectedSpatialHint: SpatialInspectionHint? = null
+    val lastInspectedSpatialHint: SpatialInspectionHint? = null,
+    val isConfiguringGameUi: Boolean = false
 )
 
 class TerBetViewModel(application: Application) : AndroidViewModel(application) {
@@ -185,6 +186,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private val _uploadingCloudCsv = MutableStateFlow(false)
     private val _calibrationTestFeedback = MutableStateFlow<CalibrationTestFeedback?>(null)
     private val _lastInspectedSpatialHint = MutableStateFlow<SpatialInspectionHint?>(null)
+    private val _isConfiguringGameUi = MutableStateFlow(false)
     private val _navigationRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val navigationRequests: SharedFlow<String> = _navigationRequests.asSharedFlow()
 
@@ -270,9 +272,10 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private val calibrationFlow = combine(
         db.domFingerprintDao().observeAllFingerprints(),
         _calibrationTestFeedback,
-        _lastInspectedSpatialHint
-    ) { fingerprints, testFeedback, inspectedHint ->
-        CalibrationBundle(fingerprints, testFeedback, inspectedHint)
+        _lastInspectedSpatialHint,
+        _isConfiguringGameUi
+    ) { fingerprints, testFeedback, inspectedHint, configuringGameUi ->
+        CalibrationBundle(fingerprints, testFeedback, inspectedHint, configuringGameUi)
     }
 
     private val phase6dCombinedFlow = combine(
@@ -341,7 +344,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             selectedTargetByTab = selectedTargets,
             calibratedFingerprints = phase6d.calibration.fingerprints,
             calibrationTestFeedback = phase6d.calibration.testFeedback,
-            lastInspectedSpatialHint = phase6d.calibration.inspectedHint
+            lastInspectedSpatialHint = phase6d.calibration.inspectedHint,
+            isConfiguringGameUi = phase6d.calibration.isConfiguringGameUi
         )
     }.stateIn(
         scope = viewModelScope,
@@ -834,6 +838,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setTabExecutionMode(tabId: String, mode: ExecutionMode) = viewModelScope.launch {
         val tab = uiState.value.tabs.firstOrNull { it.tabId == tabId } ?: return@launch
+        engine.setUserPaperModePin(tabId, pinnedToPaper = (mode == ExecutionMode.PAPER))
         db.workspaceDao().upsertTab(tab.copy(executionMode = mode.name, updatedAt = System.currentTimeMillis()))
         val msg = if (mode == ExecutionMode.REAL) {
             "REAL mode armed for ${tab.title} — DOM clicks enabled when Bot is Running"
@@ -842,6 +847,44 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         }
         engine.onExecutionModeChanged(tabId, mode, msg)
         _syncFeedback.value = msg
+    }
+
+    /**
+     * Manual 1-tap Game UI Activation:
+     * Configures the open crash game's UI (Auto tab, Auto Bet OFF, Auto Cash Out ON, target odds)
+     * according to the tab's currently selected strategy — WITHOUT arming the bot so the user
+     * can inspect the settings and tap Arm whenever ready.
+     */
+    fun configureActiveTabGameUi() = viewModelScope.launch {
+        if (_isConfiguringGameUi.value) return@launch
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull()
+        if (activeTab == null) {
+            _syncFeedback.value = "Open a crash game tab first"
+            return@launch
+        }
+        val runtime = db.workspaceDao().getRuntimeState(activeTab.tabId)
+        val strategyName = uiState.value.strategies.firstOrNull { it.id == runtime?.strategyId }?.name
+            ?: "Selected Strategy"
+
+        _isConfiguringGameUi.value = true
+        try {
+            when (val outcome = engine.configureGameUiForTab(activeTab.tabId, allowWhenDisarmed = true)) {
+                is com.terbet.strategy.engine.GameUiSetupOutcome.Configured -> {
+                    val oddsText = MoneyMath.formatMultiplier(outcome.targetOdds)
+                    val via = if (outcome.usedCalibratedFallback) "Calibrated Controls" else outcome.profileLabel
+                    _syncFeedback.value = "$strategyName UI applied ($via) • Auto Cash Out $oddsText ON — tap Arm when ready"
+                }
+                is com.terbet.strategy.engine.GameUiSetupOutcome.Partial -> {
+                    _syncFeedback.value = outcome.message
+                }
+                is com.terbet.strategy.engine.GameUiSetupOutcome.Unavailable -> {
+                    _syncFeedback.value = outcome.reason
+                }
+            }
+        } finally {
+            _isConfiguringGameUi.value = false
+        }
     }
 
     fun resetActivePaperWallet() {
@@ -1049,6 +1092,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             db.workspaceDao().setActiveTab(newTabId)
             created
         }
+
+        engine.setUserPaperModePin(targetTab.tabId, pinnedToPaper = true)
 
         val existingRuntime = db.workspaceDao().getRuntimeState(targetTab.tabId)
         val nextRuntime = existingRuntime?.copy(
@@ -2482,7 +2527,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private data class CalibrationBundle(
         val fingerprints: List<DomLobbyFingerprintEntity>,
         val testFeedback: CalibrationTestFeedback?,
-        val inspectedHint: SpatialInspectionHint?
+        val inspectedHint: SpatialInspectionHint?,
+        val isConfiguringGameUi: Boolean
     )
 
     private data class Phase6dBundle(

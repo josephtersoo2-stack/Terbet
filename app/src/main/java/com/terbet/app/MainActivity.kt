@@ -490,6 +490,7 @@ private fun TerBetRootHost(
                         onSetExecutionMode = viewModel::setTabExecutionMode,
                         onAssignStrategy = viewModel::assignStrategyToActiveTab,
                         onToggleBot = viewModel::toggleActiveTabBot,
+                        onConfigureGameUi = viewModel::configureActiveTabGameUi,
                         onResumeDesync = viewModel::resumeInterruptedSession,
                         onResetPaperWallet = viewModel::resetActivePaperWallet,
                         onActivateOledDim = { viewModel.setOledDimOverlayActive(true) },

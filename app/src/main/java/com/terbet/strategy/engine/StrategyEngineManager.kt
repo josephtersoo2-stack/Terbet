@@ -66,6 +66,17 @@ sealed interface DomSelfTestGateResult {
     data class Failed(val missingKeys: List<String>) : DomSelfTestGateResult
 }
 
+sealed interface GameUiSetupOutcome {
+    data class Configured(
+        val profileLabel: String,
+        val targetOdds: BigDecimal,
+        val usedCalibratedFallback: Boolean = false
+    ) : GameUiSetupOutcome
+
+    data class Partial(val message: String) : GameUiSetupOutcome
+    data class Unavailable(val reason: String) : GameUiSetupOutcome
+}
+
 data class AgentDecisionNotification(
     val action: MidGameActionDto,
     val modelUsed: String,
@@ -122,6 +133,19 @@ class StrategyEngineManager(
     private val gameUiProfileByTab = ConcurrentHashMap<String, String>()
     private val autoCashoutVerifiedByTab = ConcurrentHashMap<String, Boolean>()
     private val lastDispatchedStakeByTab = ConcurrentHashMap<String, Pair<BigDecimal, HumanBetTimingPlan>>()
+    private val userPinnedPaperTabs = ConcurrentHashMap<String, Boolean>()
+    private val autoConfiguredOnReadyTabs = ConcurrentHashMap<String, Boolean>()
+    private val pendingGameUiSetup = ConcurrentHashMap<String, CompletableDeferred<GameEvent.GameUiConfigured>>()
+
+    fun setUserPaperModePin(tabId: String, pinnedToPaper: Boolean) {
+        if (pinnedToPaper) {
+            userPinnedPaperTabs[tabId] = true
+        } else {
+            userPinnedPaperTabs.remove(tabId)
+        }
+    }
+
+    fun isUserPinnedToPaper(tabId: String): Boolean = userPinnedPaperTabs[tabId] == true
 
     private val _snapshots = MutableStateFlow<Map<String, TabRuntimeSnapshot>>(emptyMap())
     val snapshots: StateFlow<Map<String, TabRuntimeSnapshot>> = _snapshots.asStateFlow()
@@ -337,6 +361,7 @@ class StrategyEngineManager(
                     )
                 }
                 refreshSnapshotFromDb(event.tabId, statusOverride = msg)
+                pendingGameUiSetup.remove(event.tabId)?.complete(event)
             }
 
             is GameEvent.BetAbortedLate -> {
@@ -362,7 +387,7 @@ class StrategyEngineManager(
         val runtime = database.workspaceDao().getRuntimeState(tabId)
         val strategy = runtime?.let { database.strategyDao().getById(it.strategyId) }
 
-        val mode = tab?.executionMode?.let {
+        var mode = tab?.executionMode?.let {
             runCatching { ExecutionMode.valueOf(it) }.getOrDefault(ExecutionMode.PAPER)
         } ?: ExecutionMode.PAPER
 
@@ -381,6 +406,28 @@ class StrategyEngineManager(
             )
         }
 
+        // Auto-upgrade PAPER -> REAL as soon as a live funded wallet balance loads in lobby or game
+        // (unless the user explicitly pinned this tab to PAPER mode).
+        var switchedToRealNow = false
+        val minStakeRequired = strategy?.baseStake ?: MoneyMath.ngn(10)
+        if (tab != null && shouldAutoSwitchPaperToReal(
+                currentMode = mode,
+                detectedWalletBalance = domBalance,
+                minStakeRequired = minStakeRequired,
+                userPinnedToPaper = isUserPinnedToPaper(tabId)
+            )
+        ) {
+            database.workspaceDao().upsertTab(
+                tab.copy(executionMode = ExecutionMode.REAL.name, updatedAt = nowMs)
+            )
+            mode = ExecutionMode.REAL
+            switchedToRealNow = true
+            autoConfiguredOnReadyTabs.remove(tabId)
+            val switchMsg = "Live wallet ${MoneyMath.formatNaira(domBalance!!)} detected — switched to REAL mode"
+            logEvent(tabId, nowMs, switchMsg, isError = false)
+            refreshSnapshotFromDb(tabId, statusOverride = switchMsg)
+        }
+
         val activeBalance = when (mode) {
             ExecutionMode.PAPER -> paperBalanceByTab.computeIfAbsent(tabId) { DEFAULT_PAPER_BALANCE }
             ExecutionMode.REAL -> domBalance ?: runtime?.lastKnownBalance ?: MoneyMath.ZERO
@@ -391,6 +438,7 @@ class StrategyEngineManager(
             val resolvedRealWallet = domBalance ?: prev.realWalletBalance ?: runtime?.lastKnownBalance?.takeIf { it > MoneyMath.ZERO }
             prev.copy(
                 iframeConnected = prev.iframeConnected || event.detectedGame,
+                betPanelReady = prev.betPanelReady || (event.detectedGame && event.betPanelReady),
                 phase = if (event.detectedGame) event.phase else prev.phase,
                 liveMultiplier = if (event.detectedGame) liveMult else prev.liveMultiplier,
                 liveBalance = activeBalance,
@@ -402,6 +450,21 @@ class StrategyEngineManager(
 
         if (!event.detectedGame) return
         if (runtime == null || strategy == null) return
+
+        // Deferred Game UI Setup: as soon as the crash bet panel finishes rendering (after splash screen)
+        // or the tab auto-switches to REAL while armed, configure Auto + Auto Cash Out once automatically.
+        val isPanelReadyNow = event.betPanelReady || _liveTelemetry.value[tabId]?.betPanelReady == true
+        if (runtime.isRunning == 1 &&
+            mode == ExecutionMode.REAL &&
+            isPanelReadyNow &&
+            autoCashoutVerifiedByTab[tabId] != true &&
+            (switchedToRealNow || autoConfiguredOnReadyTabs.putIfAbsent(tabId, true) == null)
+        ) {
+            autoConfiguredOnReadyTabs[tabId] = true
+            externalScope.launch {
+                configureGameUiForTab(tabId, allowWhenDisarmed = false)
+            }
+        }
 
         // Phase 4 Crash Recovery: Reconcile any interrupted PENDING journal rows once on first real DOM balance
         if (domBalance != null && domBalance > MoneyMath.ZERO && reconciledTabs.putIfAbsent(tabId, true) == null) {
@@ -1361,26 +1424,39 @@ class StrategyEngineManager(
     }
 
     /**
-     * Upfront Game UI Setup ("Set Auto Cash Out on Arm"):
+     * Upfront Game UI Setup ("Set Auto Cash Out on Arm" & Manual "Setup UI"):
      * Switches the game bet panel to Auto (e.g., Spribe Aviator), ensures Auto Bet stays OFF,
      * turns Auto Cash Out ON, and types the strategy's target cashout odds using human cadence.
-     * Falls back to Tier-3 calibrated native taps if the DOM bridge cannot reach the panel.
+     * Awaits DOM confirmation and automatically falls back to Tier-3 calibrated native taps
+     * if the DOM bridge cannot reach or toggle the Auto Cash Out controls.
      */
-    suspend fun configureGameUiForTab(tabId: String) {
-        val tab = database.workspaceDao().getTabById(tabId) ?: return
-        if (tab.executionMode != ExecutionMode.REAL.name) return
-        val runtime = database.workspaceDao().getRuntimeState(tabId) ?: return
-        val strategy = database.strategyDao().getById(runtime.strategyId) ?: return
+    suspend fun configureGameUiForTab(
+        tabId: String,
+        allowWhenDisarmed: Boolean = false
+    ): GameUiSetupOutcome {
+        val tab = database.workspaceDao().getTabById(tabId)
+            ?: return GameUiSetupOutcome.Unavailable("No active browser tab found")
+        if (!allowWhenDisarmed && tab.executionMode != ExecutionMode.REAL.name) {
+            return GameUiSetupOutcome.Unavailable("Switch tab to REAL mode to apply live Game UI")
+        }
+        val runtime = database.workspaceDao().getRuntimeState(tabId)
+            ?: return GameUiSetupOutcome.Unavailable("No strategy runtime initialized for tab")
+        val strategy = database.strategyDao().getById(runtime.strategyId)
+            ?: return GameUiSetupOutcome.Unavailable("Select a strategy first before applying Game UI")
         val plannedBets = progressionCalculator.buildPlannedBets(
             strategy = strategy,
             currentStep = runtime.currentStep,
             currentStake = runtime.currentStake
         )
+        val primaryOdds = plannedBets.firstOrNull()?.targetOdds ?: strategy.targetOdds
         val profileHint = GameUiControlRegistry.resolveProfileHint(
             gameId = tab.gameId,
             iframeUrl = _liveTelemetry.value[tabId]?.iframeUrl
         )
         val timing = GameUiControlRegistry.nextTimingPlan(lastEntryDelayMsByTab[tabId])
+        val deferred = CompletableDeferred<GameEvent.GameUiConfigured>()
+        pendingGameUiSetup.put(tabId, deferred)?.cancel()
+
         var domSent = false
         plannedBets.forEach { bet ->
             val ok = tabManager.executeAutomation(
@@ -1396,7 +1472,8 @@ class StrategyEngineManager(
             )
             if (ok) domSent = true
         }
-        val primaryOdds = plannedBets.firstOrNull()?.targetOdds ?: strategy.targetOdds
+
+        var domResult: GameEvent.GameUiConfigured? = null
         if (domSent) {
             logEvent(
                 tabId,
@@ -1404,30 +1481,62 @@ class StrategyEngineManager(
                 "Configuring ${GameUiControlRegistry.profileDisplayName(profileHint)} • Auto Cash Out → ${MoneyMath.formatMultiplier(primaryOdds)}",
                 isError = false
             )
-        } else {
-            val configuredNative = calibratedGameUiFallback?.configureAutoCashout(
-                providerId = tab.providerId,
-                gameId = tab.gameId,
-                targetOdds = primaryOdds
-            ) == true
-            if (configuredNative) {
-                val profileName = GameUiControlRegistry.profileDisplayName(GameUiControlRegistry.PROFILE_CALIBRATED_NATIVE)
-                gameUiProfileByTab[tabId] = profileName
-                autoCashoutVerifiedByTab[tabId] = true
-                configuredAutoCashoutByTab[tabId] = primaryOdds
-                val now = System.currentTimeMillis()
-                val msg = "Calibrated Game UI Ready • Auto Cash Out ${MoneyMath.formatMultiplier(primaryOdds)} ON"
-                updateTelemetry(tabId) { prev ->
-                    prev.copy(
-                        gameUiProfileLabel = profileName,
-                        autoCashoutVerified = true,
-                        configuredAutoCashoutOdds = primaryOdds,
-                        lastEventMessage = msg,
-                        logs = appendLog(prev.logs, now, msg)
-                    )
-                }
-                refreshSnapshotFromDb(tabId, statusOverride = msg)
+            domResult = withTimeoutOrNull(2_800L) { deferred.await() }
+        }
+        pendingGameUiSetup.remove(tabId, deferred)
+
+        if (domResult?.autoCashoutEnabled == true) {
+            val resolvedProfile = domResult.profileLabel.ifBlank {
+                GameUiControlRegistry.profileDisplayName(domResult.profileId)
             }
+            val resolvedOdds = domResult.configuredOdds?.let { MoneyMath.ngn(it) } ?: primaryOdds
+            autoConfiguredOnReadyTabs[tabId] = true
+            return GameUiSetupOutcome.Configured(
+                profileLabel = resolvedProfile,
+                targetOdds = resolvedOdds,
+                usedCalibratedFallback = false
+            )
+        }
+
+        // Automatic Tier-3 fallback whenever DOM didn't respond or couldn't toggle Auto Cash Out
+        val configuredNative = calibratedGameUiFallback?.configureAutoCashout(
+            providerId = tab.providerId,
+            gameId = tab.gameId,
+            targetOdds = primaryOdds
+        ) == true
+        if (configuredNative) {
+            val profileName = GameUiControlRegistry.profileDisplayName(GameUiControlRegistry.PROFILE_CALIBRATED_NATIVE)
+            gameUiProfileByTab[tabId] = profileName
+            autoCashoutVerifiedByTab[tabId] = true
+            autoConfiguredOnReadyTabs[tabId] = true
+            configuredAutoCashoutByTab[tabId] = primaryOdds
+            val now = System.currentTimeMillis()
+            val msg = "Calibrated Game UI Ready • Auto Cash Out ${MoneyMath.formatMultiplier(primaryOdds)} ON"
+            updateTelemetry(tabId) { prev ->
+                prev.copy(
+                    gameUiProfileLabel = profileName,
+                    autoCashoutVerified = true,
+                    configuredAutoCashoutOdds = primaryOdds,
+                    lastEventMessage = msg,
+                    logs = appendLog(prev.logs, now, msg)
+                )
+            }
+            refreshSnapshotFromDb(tabId, statusOverride = msg)
+            return GameUiSetupOutcome.Configured(
+                profileLabel = profileName,
+                targetOdds = primaryOdds,
+                usedCalibratedFallback = true
+            )
+        }
+
+        return if (domResult != null) {
+            GameUiSetupOutcome.Partial(
+                domResult.message.ifBlank { "Auto Cash Out toggle not found — calibrate Game Controls" }
+            )
+        } else if (domSent) {
+            GameUiSetupOutcome.Unavailable("Game controls still loading — wait for Bet panel or tap Calibrator")
+        } else {
+            GameUiSetupOutcome.Unavailable("Open a crash game first (or calibrate Game Controls)")
         }
     }
 
@@ -1510,7 +1619,9 @@ class StrategyEngineManager(
         logEvent(tabId, now, message, isError = false)
         externalScope.launch {
             refreshSnapshotFromDb(tabId, statusOverride = message)
-            configureGameUiForTab(tabId)
+            if (autoCashoutVerifiedByTab[tabId] != true) {
+                configureGameUiForTab(tabId)
+            }
             val tab = database.workspaceDao().getTabById(tabId)
             val snap = _snapshots.value[tabId]
             realtimeManager?.emitStateEvent(
@@ -1588,6 +1699,7 @@ class StrategyEngineManager(
         winStreakByTab.remove(tabId)
         dispatchedThisRound.remove(tabId)
         autoCashoutVerifiedByTab.remove(tabId)
+        autoConfiguredOnReadyTabs.remove(tabId)
         configuredAutoCashoutByTab.remove(tabId)
         logEvent(tabId, now, message, isError = false)
         externalScope.launch {
@@ -1605,13 +1717,16 @@ class StrategyEngineManager(
         reconciledTabs.remove(tabId)
         watchdogPausedTabs.remove(tabId)
         autoCashoutVerifiedByTab.remove(tabId)
+        autoConfiguredOnReadyTabs.remove(tabId)
         configuredAutoCashoutByTab.remove(tabId)
         gameUiProfileByTab.remove(tabId)
         lastDispatchedStakeByTab.remove(tabId)
+        pendingGameUiSetup.remove(tabId)?.cancel()
         heartbeatWatchdog.recordTelemetryHeartbeat(tabId)
         updateTelemetry(tabId) { prev ->
             prev.copy(
                 iframeConnected = false,
+                betPanelReady = false,
                 iframeUrl = null,
                 gameUiProfileLabel = null,
                 autoCashoutVerified = false,
@@ -1628,12 +1743,15 @@ class StrategyEngineManager(
         watchdogPausedTabs.remove(tabId)
         heartbeatWatchdog.unregisterTab(tabId)
         pendingDomSelfTests.remove(tabId)?.cancel()
+        pendingGameUiSetup.remove(tabId)?.cancel()
         roundsPlayedByTab.remove(tabId)
         naturalBreakUntilMs.remove(tabId)
         lastEntryDelayMsByTab.remove(tabId)
         configuredAutoCashoutByTab.remove(tabId)
         gameUiProfileByTab.remove(tabId)
         autoCashoutVerifiedByTab.remove(tabId)
+        autoConfiguredOnReadyTabs.remove(tabId)
+        userPinnedPaperTabs.remove(tabId)
         lastDispatchedStakeByTab.remove(tabId)
         lastPhaseByTab.remove(tabId)
         lastCrashByTab.remove(tabId)
@@ -1773,5 +1891,23 @@ class StrategyEngineManager(
         private const val NATURAL_BREAK_MIN_MS = 120_000L
         private const val NATURAL_BREAK_MAX_MS = 240_000L
         val DEFAULT_PAPER_BALANCE: BigDecimal = MoneyMath.ngn(50000)
+
+        /**
+         * Determines whether a tab currently in PAPER mode should automatically upgrade to REAL
+         * when a live sportsbook wallet balance is detected (in lobby or inside the crash game).
+         * Respects explicit user pins back to PAPER mode.
+         */
+        fun shouldAutoSwitchPaperToReal(
+            currentMode: ExecutionMode,
+            detectedWalletBalance: BigDecimal?,
+            minStakeRequired: BigDecimal,
+            userPinnedToPaper: Boolean
+        ): Boolean {
+            if (currentMode != ExecutionMode.PAPER) return false
+            if (userPinnedToPaper) return false
+            if (detectedWalletBalance == null || detectedWalletBalance <= MoneyMath.ZERO) return false
+            val threshold = minStakeRequired.max(MoneyMath.ngn(10))
+            return detectedWalletBalance >= threshold
+        }
     }
 }

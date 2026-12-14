@@ -17,6 +17,7 @@ import com.terbet.core.model.TargetTimeframe
 import com.terbet.core.network.AutonomousStepDto
 import com.terbet.core.network.MidGameActionDto
 import com.terbet.strategy.engine.DomSelfTestGateResult
+import com.terbet.strategy.engine.GameUiSetupOutcome
 import com.terbet.strategy.engine.StrategyEngineManager
 import com.terbet.strategy.target.SplitAllocationInput
 import com.terbet.strategy.target.TargetPortfolioManager
@@ -71,7 +72,8 @@ private data class MissionRunContext(
     var providerId: String = "FOOTBALL_COM",
     var tabId: String? = null,
     var selectedGameId: String = "AVIATOR",
-    var selectedGameTitle: String? = null
+    var selectedGameTitle: String? = null,
+    var requestedPaperOnly: Boolean = false
 )
 
 /**
@@ -105,6 +107,7 @@ class AutonomousMissionExecutor(
     val missionState: StateFlow<AutonomousMissionState?> = _missionState.asStateFlow()
 
     private var activeJob: Job? = null
+    private var activeScope: CoroutineScope? = null
     private var lastContext = MissionRunContext()
     private var pausedResumeIndex: Int = 0
     private var activeAutonomyMode: AutonomyMode = AutonomyMode.FULL_AUTOPILOT
@@ -121,12 +124,14 @@ class AutonomousMissionExecutor(
     ) {
         if (steps.isEmpty()) return
         activeJob?.cancel()
+        activeScope = scope
         activeAutonomyMode = autonomyMode
         activeMartingalePolicy = martingaleSwitchPolicy
         pausedResumeIndex = 0
         lastContext = MissionRunContext(tabId = initialActiveTabId)
 
-        val progressList = steps.mapIndexed { idx, step ->
+        val effectiveSteps = withLiveSessionMonitor(steps)
+        val progressList = effectiveSteps.mapIndexed { idx, step ->
             MissionStepProgress(
                 index = idx,
                 step = step,
@@ -152,6 +157,7 @@ class AutonomousMissionExecutor(
         val current = _missionState.value ?: return
         if (!current.isPausedForUser || current.isRunning) return
         activeJob?.cancel()
+        activeScope = scope
         _missionState.update {
             it?.copy(isRunning = true, isPausedForUser = false, blockerMessage = null)
         }
@@ -161,8 +167,21 @@ class AutonomousMissionExecutor(
     }
 
     fun cancelMission() {
+        val tabIdToStop = lastContext.tabId ?: _missionState.value?.activeTabId
         activeJob?.cancel()
         activeJob = null
+        if (!tabIdToStop.isNullOrBlank()) {
+            activeScope?.launch(Dispatchers.IO) {
+                runCatching {
+                    val rt = database.workspaceDao().getRuntimeState(tabIdToStop)
+                    if (rt?.isRunning == 1) {
+                        val now = System.currentTimeMillis()
+                        database.workspaceDao().disarmTabBot(tabIdToStop, now)
+                        engine.onBotPaused(tabIdToStop, "Stopped with AI Mission")
+                    }
+                }
+            }
+        }
         _missionState.update { state ->
             state?.copy(
                 isRunning = false,
@@ -195,14 +214,15 @@ class AutonomousMissionExecutor(
         try {
             for (idx in startIndex until total) {
                 val step = _missionState.value?.steps?.getOrNull(idx)?.step ?: break
-                val safeInitialDetail = if (step.command.equals("LAUNCH_GAME_VISION", ignoreCase = true)) {
-                    "Preparing game navigation..."
-                } else {
-                    step.reason.ifBlank { "Executing..." }
+                val safeInitialDetail = when (step.command.trim().uppercase()) {
+                    "LAUNCH_GAME_VISION" -> "Preparing game navigation..."
+                    "START_AUTOPILOT" -> "Waiting for game controls & wallet balance..."
+                    "MONITOR_SESSION" -> "Monitoring live session until Target or Stop-Loss..."
+                    else -> step.reason.ifBlank { "Executing..." }
                 }
                 updateStep(idx, MissionStepStatus.RUNNING, safeInitialDetail)
 
-                val outcome = executeSingleStep(step)
+                val outcome = executeSingleStep(step, idx)
                 when (outcome) {
                     is StepExecutionOutcome.Success -> {
                         updateStep(idx, MissionStepStatus.COMPLETED, outcome.detail)
@@ -268,13 +288,14 @@ class AutonomousMissionExecutor(
         }
     }
 
-    private suspend fun executeSingleStep(step: AutonomousStepDto): StepExecutionOutcome {
+    private suspend fun executeSingleStep(step: AutonomousStepDto, stepIndex: Int): StepExecutionOutcome {
         return when (step.command.trim().uppercase()) {
             "CREATE_TARGET" -> handleCreateTarget(step)
             "CONFIGURE_STRATEGY" -> handleConfigureStrategy(step)
             "OPEN_PROVIDER" -> handleOpenProvider(step)
             "LAUNCH_GAME_VISION" -> handleLaunchGameVision(step)
-            "START_AUTOPILOT" -> handleStartAutopilot(step)
+            "START_AUTOPILOT" -> handleStartAutopilot(step, stepIndex)
+            "MONITOR_SESSION" -> handleMonitorLiveSession(stepIndex)
             "STOP_AUTOPILOT" -> handleStopAutopilot(step)
             "SWITCH_TAB", "ASSIGN_STRATEGY", "ADJUST_PARAMS", "PAUSE_TAB", "RESUME_TAB", "HOLD" ->
                 handleMidGameStep(step)
@@ -465,6 +486,9 @@ class AutonomousMissionExecutor(
             newTabId
         }
         database.workspaceDao().setActiveTab(tabId)
+        val explicitPaper = step.executionMode.equals(ExecutionMode.PAPER.name, ignoreCase = true)
+        engine.setUserPaperModePin(tabId, pinnedToPaper = explicitPaper)
+        lastContext.requestedPaperOnly = explicitPaper
 
         if (strategy != null) {
             val existingRt = database.workspaceDao().getRuntimeState(tabId)
@@ -638,7 +662,10 @@ class AutonomousMissionExecutor(
         }
     }
 
-    private suspend fun handleStartAutopilot(step: AutonomousStepDto): StepExecutionOutcome {
+    private suspend fun handleStartAutopilot(
+        step: AutonomousStepDto,
+        stepIndex: Int
+    ): StepExecutionOutcome {
         val tabId = step.tabId?.takeIf { it.isNotBlank() }
             ?: lastContext.tabId
             ?: database.workspaceDao().observeTabs().first().firstOrNull { it.isActiveTab == 1 }?.tabId
@@ -648,32 +675,48 @@ class AutonomousMissionExecutor(
             ?: return StepExecutionOutcome.Failed("Tab $tabId not found")
         val strategy = resolveStrategy(step.strategyId ?: lastContext.strategyId)
             ?: return StepExecutionOutcome.Failed("No strategy available to arm Autopilot")
-        val now = System.currentTimeMillis()
+        val explicitPaper = step.executionMode.equals(ExecutionMode.PAPER.name, ignoreCase = true)
+        lastContext.requestedPaperOnly = explicitPaper
+        engine.setUserPaperModePin(tabId, pinnedToPaper = explicitPaper)
 
-        // Automatically use REAL mode when live sportsbook wallet balance is funded (unless PAPER explicitly requested)
+        val gameLabel = lastContext.selectedGameTitle ?: tab.title
+        // Wait patiently past Spribe/provider splash screens until the live bet panel & wallet balance load
+        awaitGameUiAndBalanceReady(
+            tabId = tabId,
+            gameTitle = gameLabel,
+            stepIndex = stepIndex,
+            timeoutMs = 22_000L
+        )
+
+        val now = System.currentTimeMillis()
+        // Re-evaluate execution mode AFTER the live game & wallet balance finished loading
+        val refreshedTab = database.workspaceDao().getTabById(tabId) ?: tab
         val effectiveMode = resolveAutoExecutionMode(
             requestedMode = step.executionMode,
-            providerId = tab.providerId,
+            providerId = refreshedTab.providerId,
             tabId = tabId,
             strategy = strategy,
-            fallbackMode = tab.executionMode
+            fallbackMode = refreshedTab.executionMode
         )
-        if (effectiveMode != tab.executionMode) {
-            database.workspaceDao().upsertTab(tab.copy(executionMode = effectiveMode, updatedAt = now))
+        if (effectiveMode != refreshedTab.executionMode) {
+            database.workspaceDao().upsertTab(refreshedTab.copy(executionMode = effectiveMode, updatedAt = now))
         }
 
         val existingRt = database.workspaceDao().getRuntimeState(tabId)
-        val runtimeToArm = existingRt?.copy(
+        val detectedBalance = engine.liveTelemetry.value[tabId]?.realWalletBalance
+            ?: existingRt?.lastKnownBalance
+            ?: MoneyMath.ZERO
+        val runtimePrepared = existingRt?.copy(
             strategyId = strategy.id,
             targetSplitId = lastContext.splitId ?: existingRt.targetSplitId,
             currentStake = MoneyMath.clampStake(strategy.baseStake),
-            isRunning = 1,
+            lastKnownBalance = if (detectedBalance > MoneyMath.ZERO) detectedBalance else existingRt.lastKnownBalance,
             needsResumeConfirmation = 0,
             updatedAt = now
         ) ?: BotRuntimeStateEntity(
             tabId = tabId,
-            providerId = tab.providerId,
-            gameId = tab.gameId,
+            providerId = refreshedTab.providerId,
+            gameId = refreshedTab.gameId,
             strategyId = strategy.id,
             targetSplitId = lastContext.splitId,
             currentStep = 1,
@@ -684,13 +727,15 @@ class AutonomousMissionExecutor(
             sessionProfit = MoneyMath.ZERO,
             sessionMaxDrawdown = MoneyMath.ZERO,
             deepestStepReached = 0,
-            isRunning = 1,
+            isRunning = 0,
             needsResumeConfirmation = 0,
-            lastKnownBalance = MoneyMath.ZERO,
+            lastKnownBalance = detectedBalance,
             updatedAt = now
         )
+        database.workspaceDao().upsertRuntimeState(runtimePrepared)
 
-        // Enforce Pre-Arm DOM Self-Test Gate before arming REAL stakes
+        // Enforce Pre-Arm DOM Self-Test Gate and configure live Game UI (Auto + Auto Cash Out) BEFORE arming
+        var uiSummary = "UI pending"
         if (effectiveMode == ExecutionMode.REAL.name) {
             when (val gate = engine.verifyDomBeforeRealArm(tabId)) {
                 is DomSelfTestGateResult.Failed -> {
@@ -701,16 +746,167 @@ class AutonomousMissionExecutor(
                 DomSelfTestGateResult.NoGameFrameAttached,
                 DomSelfTestGateResult.Passed -> Unit
             }
+
+            updateStep(
+                stepIndex,
+                MissionStepStatus.RUNNING,
+                "Setting up $gameLabel • Auto Cash Out ${MoneyMath.formatMultiplier(strategy.targetOdds)}..."
+            )
+            uiSummary = when (val uiOutcome = engine.configureGameUiForTab(tabId, allowWhenDisarmed = true)) {
+                is GameUiSetupOutcome.Configured -> {
+                    val via = if (uiOutcome.usedCalibratedFallback) "Calibrated" else uiOutcome.profileLabel
+                    "Auto Cash Out ${MoneyMath.formatMultiplier(uiOutcome.targetOdds)} ON ($via)"
+                }
+                is GameUiSetupOutcome.Partial -> uiOutcome.message
+                is GameUiSetupOutcome.Unavailable -> uiOutcome.reason
+            }
+            delay(550L)
+        } else {
+            uiSummary = "Paper dry-run (will auto-switch to REAL if wallet loads)"
         }
 
+        val armNow = System.currentTimeMillis()
         withContext(Dispatchers.Main) { onStartEngineService() }
-        database.workspaceDao().upsertRuntimeState(runtimeToArm)
-        database.workspaceDao().armTabBot(tabId, now)
-        engine.onBotArmed(tabId, "AI Autopilot armed (${strategy.name} • $effectiveMode)")
+        database.workspaceDao().upsertRuntimeState(runtimePrepared.copy(isRunning = 1, updatedAt = armNow))
+        database.workspaceDao().armTabBot(tabId, armNow)
+        engine.onBotArmed(tabId, "AI Autopilot live (${strategy.name} • $effectiveMode • $uiSummary)")
 
         return StepExecutionOutcome.Success(
-            "Autopilot armed on ${lastContext.selectedGameTitle ?: tab.title} (${strategy.name} • $effectiveMode)"
+            "Live on $gameLabel (${strategy.name} • $effectiveMode • $uiSummary)"
         )
+    }
+
+    /**
+     * Keeps the AI Mission active after the game opens and Autopilot is armed, continuously
+     * reflecting live P&L, wallet balance, mode upgrades (PAPER -> REAL), and recovery step
+     * progress until the session finishes (Take Profit / Target reached, Stop-Loss / Max Steps
+     * abort, or user manual stop).
+     */
+    private suspend fun handleMonitorLiveSession(stepIndex: Int): StepExecutionOutcome {
+        val tabId = lastContext.tabId
+            ?: database.workspaceDao().observeTabs().first().firstOrNull { it.isActiveTab == 1 }?.tabId
+            ?: return StepExecutionOutcome.Failed("No active tab to monitor")
+        val startedAtMs = System.currentTimeMillis()
+        var sawRunning = false
+        var lastDisplayedDetail = ""
+
+        while (true) {
+            val tab = database.workspaceDao().getTabById(tabId)
+                ?: return StepExecutionOutcome.Success("Game tab closed — session ended")
+            val rt = database.workspaceDao().getRuntimeState(tabId)
+            val snap = engine.snapshots.value[tabId]
+            val tel = engine.liveTelemetry.value[tabId]
+
+            if (rt?.isRunning == 1 || snap?.isRunning == true) {
+                sawRunning = true
+            }
+
+            // If a live funded balance arrives while monitoring in PAPER mode (and Paper wasn't explicitly requested),
+            // upgrade immediately to REAL and configure Game UI so live betting takes over seamlessly.
+            val walletBal = tel?.realWalletBalance ?: rt?.lastKnownBalance?.takeIf { it > MoneyMath.ZERO }
+            if (!lastContext.requestedPaperOnly &&
+                tab.executionMode == ExecutionMode.PAPER.name &&
+                walletBal != null &&
+                walletBal >= (rt?.currentStake?.max(MoneyMath.ngn(10)) ?: MoneyMath.ngn(10))
+            ) {
+                val now = System.currentTimeMillis()
+                database.workspaceDao().upsertTab(tab.copy(executionMode = ExecutionMode.REAL.name, updatedAt = now))
+                engine.onExecutionModeChanged(
+                    tabId,
+                    ExecutionMode.REAL,
+                    "Live wallet ${MoneyMath.formatNaira(walletBal)} detected — switched mission to REAL"
+                )
+                if (tel?.autoCashoutVerified != true) {
+                    engine.configureGameUiForTab(tabId, allowWhenDisarmed = false)
+                }
+            }
+
+            // Check whether the live bot has finished (Target hit, Stop-Loss, Max Steps, or manual pause)
+            val elapsedMs = System.currentTimeMillis() - startedAtMs
+            if ((sawRunning || elapsedMs > 4_000L) && (rt == null || rt.isRunning == 0)) {
+                val finalStatus = snap?.statusLog?.takeIf { it.isNotBlank() }
+                    ?: tel?.lastEventMessage?.takeIf { it.isNotBlank() }
+                    ?: "Session stopped"
+                val finalProfit = snap?.sessionProfit ?: rt?.sessionProfit ?: MoneyMath.ZERO
+                return classifySessionEndOutcome(finalStatus, finalProfit)
+            }
+
+            // Publish calm, scannable live status onto the AI Mission banner
+            val modeLabel = tab.executionMode
+            val walletText = walletBal?.let { "Wallet ${MoneyMath.formatNaira(it)}" } ?: "Reading wallet"
+            val profitText = "P&L ${MoneyMath.formatNaira(snap?.sessionProfit ?: rt?.sessionProfit ?: MoneyMath.ZERO, includePlusSign = true)}"
+            val stepText = if (snap != null && snap.currentStep > 1) {
+                "Recovery ${snap.currentStep}/${snap.maxSteps} (${MoneyMath.formatNaira(snap.nextStake)})"
+            } else if (snap != null) {
+                "Step ${snap.currentStep}/${snap.maxSteps}"
+            } else {
+                "Monitoring"
+            }
+            val liveDetail = "$modeLabel • $walletText • $profitText • $stepText"
+            if (liveDetail != lastDisplayedDetail) {
+                lastDisplayedDetail = liveDetail
+                updateStep(stepIndex, MissionStepStatus.RUNNING, liveDetail)
+            }
+
+            delay(1_000L)
+        }
+    }
+
+    private suspend fun awaitGameUiAndBalanceReady(
+        tabId: String,
+        gameTitle: String,
+        stepIndex: Int,
+        timeoutMs: Long = 22_000L
+    ) {
+        val startMs = System.currentTimeMillis()
+        var panelReadySinceMs: Long? = null
+        var lastStatus = ""
+
+        while (System.currentTimeMillis() - startMs < timeoutMs) {
+            val now = System.currentTimeMillis()
+            val tel = engine.liveTelemetry.value[tabId]
+            val panelReady = tel?.betPanelReady == true
+            val hasMultipliers = tel != null && (tel.liveMultiplier != null || tel.recentMultipliers.isNotEmpty())
+            val wallet = tel?.realWalletBalance?.takeIf { it > MoneyMath.ZERO }
+
+            if (panelReady && panelReadySinceMs == null) {
+                panelReadySinceMs = now
+            }
+
+            // Ideal condition: both the crash bet panel AND the live wallet balance are rendered
+            if (panelReady && wallet != null) {
+                updateStep(
+                    stepIndex,
+                    MissionStepStatus.RUNNING,
+                    "$gameTitle loaded (${MoneyMath.formatNaira(wallet)}) • Preparing controls..."
+                )
+                delay(900L)
+                return
+            }
+
+            // Fallback condition 1: Bet panel is visibly rendered for >= 3.5s (wallet might be 0 or hidden)
+            if (panelReady && panelReadySinceMs != null && (now - panelReadySinceMs >= 3_500L)) {
+                delay(450L)
+                return
+            }
+
+            // Fallback condition 2: Live multipliers + wallet streaming for >= 6s (e.g. canvas/custom game)
+            if (!panelReady && hasMultipliers && wallet != null && (now - startMs >= 6_000L)) {
+                delay(450L)
+                return
+            }
+
+            val nextStatus = when {
+                panelReady -> "$gameTitle controls ready • Reading wallet balance..."
+                hasMultipliers -> "$gameTitle stream detected • Waiting for bet panel..."
+                else -> "Waiting for $gameTitle to finish loading..."
+            }
+            if (nextStatus != lastStatus) {
+                lastStatus = nextStatus
+                updateStep(stepIndex, MissionStepStatus.RUNNING, nextStatus)
+            }
+            delay(350L)
+        }
     }
 
     private suspend fun handleStopAutopilot(step: AutonomousStepDto): StepExecutionOutcome {
@@ -868,7 +1064,7 @@ class AutonomousMissionExecutor(
         }
     }
 
-    private sealed interface StepExecutionOutcome {
+    internal sealed interface StepExecutionOutcome {
         data class Success(val detail: String) : StepExecutionOutcome
         data class PausedNeedsUser(val reason: String) : StepExecutionOutcome
         data class Failed(val reason: String) : StepExecutionOutcome
@@ -876,6 +1072,46 @@ class AutonomousMissionExecutor(
 
     companion object {
         private const val TAG = "TerBetMissionExec"
+
+        /**
+         * Ensures any mission that arms Autopilot automatically includes a final live
+         * `MONITOR_SESSION` phase so the AI Mission stays active until the game session
+         * finishes (Take Profit / Target hit, Stop-Loss / Max Steps abort, or manual stop).
+         */
+        fun withLiveSessionMonitor(steps: List<AutonomousStepDto>): List<AutonomousStepDto> {
+            val startsAutopilot = steps.any { it.command.equals("START_AUTOPILOT", ignoreCase = true) }
+            val alreadyMonitors = steps.any { it.command.equals("MONITOR_SESSION", ignoreCase = true) }
+            val endsWithStop = steps.lastOrNull()?.command?.equals("STOP_AUTOPILOT", ignoreCase = true) == true
+            if (!startsAutopilot || alreadyMonitors || endsWithStop) return steps
+            return steps + AutonomousStepDto(
+                command = "MONITOR_SESSION",
+                reason = "Monitor live session until Target or Stop-Loss"
+            )
+        }
+
+        internal fun classifySessionEndOutcome(
+            statusLog: String,
+            sessionProfit: BigDecimal
+        ): StepExecutionOutcome {
+            val lower = statusLog.lowercase()
+            return when {
+                lower.contains("stop-loss") ||
+                    lower.contains("stop loss") ||
+                    lower.contains("max steps") ||
+                    lower.contains("recovery limit") ||
+                    lower.contains("desync") ||
+                    lower.contains("insufficient") ||
+                    lower.contains("emergency") ||
+                    lower.contains("watchdog") -> StepExecutionOutcome.Failed(statusLog)
+                lower.contains("target") ||
+                    lower.contains("take profit") ||
+                    lower.contains("split locked") ||
+                    lower.contains("completed") -> StepExecutionOutcome.Success("Session complete! $statusLog")
+                else -> StepExecutionOutcome.Success(
+                    "Session ended (${MoneyMath.formatNaira(sessionProfit, includePlusSign = true)}) • $statusLog"
+                )
+            }
+        }
 
         fun formatStepLabel(step: AutonomousStepDto): String {
             return when (step.command.trim().uppercase()) {
@@ -910,7 +1146,8 @@ class AutonomousMissionExecutor(
                         "Enter ${ProviderPlaybookRegistry.resolveDisplayName(tg)}"
                     }
                 }
-                "START_AUTOPILOT" -> "Arm & start live Autopilot"
+                "START_AUTOPILOT" -> "Prepare game UI & arm Autopilot"
+                "MONITOR_SESSION" -> "Monitor live session to Target / Stop-Loss"
                 "STOP_AUTOPILOT" -> "Pause Autopilot"
                 "SWITCH_TAB" -> "Switch active game tab"
                 "ASSIGN_STRATEGY" -> "Assign strategy ${step.strategyId.orEmpty()}"
