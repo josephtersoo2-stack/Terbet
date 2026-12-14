@@ -61,57 +61,86 @@ jobs:
       - name: Assemble Release APK
         run: |
           VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          APK_NAME="TerBet-v1.0.0-b${VERSION_CODE}-release.apk"
           echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
-          ./gradlew :app:assembleRelease -PTERBET_VERSION_CODE="$VERSION_CODE" --no-daemon
+          echo "APK_NAME=$APK_NAME" >> "$GITHUB_ENV"
+          ./gradlew :app:assembleRelease -PTERBET_VERSION_CODE="$VERSION_CODE" --no-daemon --no-configuration-cache
 
-      - name: Verify Signed Release APK
+      - name: Align, Sign (v1+v2+v3), and Verify Release APK
         run: |
-          APK="app/build/outputs/apk/release/app-release.apk"
-          test -s "$APK"
+          RAW_APK="app/build/outputs/apk/release/app-release.apk"
+          test -s "$RAW_APK"
           BUILD_TOOLS=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
           echo "Using build-tools: $BUILD_TOOLS"
-          "$BUILD_TOOLS/zipalign" -c 4 "$APK"
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
-          "$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 10 || true
-
-      - name: Package APK & SHA-256 Checksum
-        run: |
           mkdir -p release-artifact
-          cp app/build/outputs/apk/release/app-release.apk release-artifact/TerBet-v1.0.0-release.apk
-          sha256sum release-artifact/TerBet-v1.0.0-release.apk > release-artifact/TerBet-v1.0.0-release.apk.sha256
+          ALIGNED_APK="release-artifact/aligned.apk"
+          FINAL_APK="release-artifact/${APK_NAME}"
+
+          # 1. Align strictly BEFORE signing (4-byte resources.arsc + 16KB page alignment)
+          "$BUILD_TOOLS/zipalign" -f -P 16 4 "$RAW_APK" "$ALIGNED_APK"
+
+          # 2. Sign with APK Signature Schemes v1 + v2 + v3 for full compatibility across all Android OEMs
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias upload \
+            --ks-pass "pass:$STORE_PASSWORD" \
+            --key-pass "pass:$KEY_PASSWORD" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$FINAL_APK" \
+            "$ALIGNED_APK"
+          rm -f "$ALIGNED_APK" release-artifact/*.idsig
+
+          # 3. Verify alignment, v1/v2/v3 cryptographic signatures, and manifest versionCode
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$FINAL_APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$FINAL_APK"
+          BADGING=$("$BUILD_TOOLS/aapt2" dump badging "$FINAL_APK")
+          echo "$BADGING" | head -n 10
+          echo "$BADGING" | grep -q "versionCode='${VERSION_CODE}'"
+
+          sha256sum "$FINAL_APK" > "${FINAL_APK}.sha256"
           ls -lh release-artifact/
-          cat release-artifact/TerBet-v1.0.0-release.apk.sha256
+          cat "${FINAL_APK}.sha256"
 
       - name: Publish Direct APK to GitHub Releases (No ZIP required)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          FINAL_APK="release-artifact/${APK_NAME}"
           if gh release view latest >/dev/null 2>&1; then
+            # Remove older APK assets so users always see only the latest unique build (avoids CDN/browser cache mixing)
+            OLD_ASSETS=$(gh release view latest --json assets --jq '.assets[].name' | grep -E '^TerBet-.*\.apk(\.sha256)?$' || true)
+            for asset in $OLD_ASSETS; do
+              gh release delete-asset latest "$asset" --yes || true
+            done
             gh release upload latest \
-              release-artifact/TerBet-v1.0.0-release.apk \
-              release-artifact/TerBet-v1.0.0-release.apk.sha256 \
+              "$FINAL_APK" \
+              "${FINAL_APK}.sha256" \
               --clobber
             gh release edit latest \
-              --notes "Direct Android APK download (no ZIP extraction needed). VersionCode ${VERSION_CODE}, commit ${GITHUB_SHA::7}."
+              --notes "Direct Android APK download (no ZIP extraction needed). Build ${VERSION_CODE} (${APK_NAME}), commit ${GITHUB_SHA::7}."
           else
             gh release create latest \
-              release-artifact/TerBet-v1.0.0-release.apk \
-              release-artifact/TerBet-v1.0.0-release.apk.sha256 \
+              "$FINAL_APK" \
+              "${FINAL_APK}.sha256" \
               --title "TerBet Latest APK" \
-              --notes "Direct Android APK download (no ZIP extraction needed). VersionCode ${VERSION_CODE}, commit ${GITHUB_SHA::7}." \
+              --notes "Direct Android APK download (no ZIP extraction needed). Build ${VERSION_CODE} (${APK_NAME}), commit ${GITHUB_SHA::7}." \
               --target "${GITHUB_SHA}"
           fi
 
       - name: Upload Direct Release APK Artifact (Unzipped)
         uses: actions/upload-artifact@v7
         with:
-          path: release-artifact/TerBet-v1.0.0-release.apk
+          name: terbet-release-apk-b${{ env.VERSION_CODE }}
+          path: release-artifact/${{ env.APK_NAME }}
           archive: false
           retention-days: 30
 
       - name: Upload APK SHA-256 Checksum
         uses: actions/upload-artifact@v7
         with:
-          path: release-artifact/TerBet-v1.0.0-release.apk.sha256
+          name: terbet-release-sha256-b${{ env.VERSION_CODE }}
+          path: release-artifact/${{ env.APK_NAME }}.sha256
           archive: false
           retention-days: 30

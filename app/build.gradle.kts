@@ -52,9 +52,9 @@ android {
 
   buildTypes {
     release {
-      isCrunchPngs = true
+      isCrunchPngs = false
       isMinifyEnabled = true
-      isShrinkResources = true
+      isShrinkResources = false
       ndk {
         abiFilters += listOf("arm64-v8a")
       }
