@@ -202,4 +202,109 @@ class GameUiControlProfilesTest {
         assertTrue(encodedCmd.contains("\"entryDelayMs\":1240"))
         assertTrue(encodedCmd.contains("\"verifyAutoCashout\":true"))
     }
+
+    @Test
+    fun minTableStakeFloorIsTenNairaAcrossMathAndProgression() {
+        assertEquals(MoneyMath.ngn("10.00"), MoneyMath.DEFAULT_MIN_TABLE_STAKE)
+        assertEquals(MoneyMath.ngn("10.00"), MoneyMath.clampStake(MoneyMath.ngn("10.00")))
+        assertEquals(MoneyMath.ngn("10.00"), MoneyMath.clampStake(MoneyMath.ngn("5.00")))
+        assertEquals(MoneyMath.ngn("15.00"), MoneyMath.clampStake(MoneyMath.ngn("15.00")))
+
+        val ladder = ProgressionCalculator().defaultRecoveryLadder(MoneyMath.ngn("10.00"), MoneyMath.ngn("1.50"))
+        assertEquals(10.0, ladder.first().stake, 0.001)
+    }
+
+    @Test
+    fun providerPlaybookRegistry_autoDetectsCrashGamesAndIgnoresGenericLobby() {
+        val spribe = com.terbet.core.browser.vision.ProviderPlaybookRegistry.detectCrashGameFromHints(
+            iframeUrl = "https://launch.spribegaming.com/aviator?token=abc",
+            pageUrl = "https://www.football.com/ng/games"
+        )
+        assertEquals("AVIATOR", spribe?.gameId)
+        assertEquals("Aviator", spribe?.displayName)
+
+        val headerTitle = com.terbet.core.browser.vision.ProviderPlaybookRegistry.detectCrashGameFromHints(
+            iframeUrl = "https://cdn.provider.example/game/123",
+            pageUrl = "https://www.football.com/ng/games",
+            domTitle = "Super Hero"
+        )
+        assertEquals("SUPER_HERO", headerTitle?.gameId)
+
+        val jetx = com.terbet.core.browser.vision.ProviderPlaybookRegistry.detectCrashGameFromHints(
+            iframeUrl = "https://smartsoftgaming.com/jetx/play"
+        )
+        assertEquals("JETX", jetx?.gameId)
+
+        val genericLobby = com.terbet.core.browser.vision.ProviderPlaybookRegistry.detectCrashGameFromHints(
+            iframeUrl = null,
+            pageUrl = "https://www.football.com/ng/games",
+            domTitle = "Football.com Lobby"
+        )
+        assertEquals(null, genericLobby)
+    }
+
+    @Test
+    fun perGameCalibrations_stayIsolatedAcrossGamesUnderSameProvider() {
+        val entries = listOf(
+            DomLobbyFingerprintEntity(
+                providerId = "FOOTBALL_COM",
+                gameId = GameUiControlRegistry.anchorKey("AVIATOR", GameControlAnchor.STAKE_INPUT),
+                lobbyUrlPattern = "https://www.football.com/ng/games#v2&xy=200,500",
+                cssSelector = "",
+                textMatch = "10.00",
+                lastVerifiedAt = 1L
+            ),
+            DomLobbyFingerprintEntity(
+                providerId = "FOOTBALL_COM",
+                gameId = GameUiControlRegistry.anchorKey("AVIATOR", GameControlAnchor.BET_BUTTON),
+                lobbyUrlPattern = "https://www.football.com/ng/games#v2&xy=750,500",
+                cssSelector = "",
+                textMatch = "Bet",
+                lastVerifiedAt = 1L
+            ),
+            DomLobbyFingerprintEntity(
+                providerId = "FOOTBALL_COM",
+                gameId = GameUiControlRegistry.anchorKey("JETX", GameControlAnchor.STAKE_INPUT),
+                lobbyUrlPattern = "https://www.football.com/ng/games#v2&xy=180,620",
+                cssSelector = "",
+                textMatch = "Stake",
+                lastVerifiedAt = 2L
+            )
+        )
+
+        val aviator = GameUiControlRegistry.extractCalibratedControls("AVIATOR", entries)
+        val jetx = GameUiControlRegistry.extractCalibratedControls("JETX", entries)
+        assertEquals(2, aviator.calibratedCount)
+        assertEquals(1, jetx.calibratedCount)
+        assertEquals(200 to 500, aviator.points[GameControlAnchor.STAKE_INPUT])
+        assertEquals(180 to 620, jetx.points[GameControlAnchor.STAKE_INPUT])
+        assertTrue(aviator.hasMinimumBetControls)
+        assertFalse(jetx.hasMinimumBetControls)
+    }
+
+    @Test
+    fun bridgeCodec_decodesConfiguredStakeDetectedTitleAndDomSelfTestFrameInfo() {
+        val uiJson = """
+            {"type":"GAME_UI_CONFIGURED","tabId":"tab_1","panel":1,"profileId":"spribe_aviator","profileLabel":"Spribe Aviator","autoTabActive":true,"autoBetDisabled":true,"autoCashoutEnabled":true,"configuredOdds":1.5,"configuredStake":10.0,"ready":true,"message":"Ready"}
+        """.trimIndent()
+        val uiEvent = BrowserBridgeCodec.decodeEvent(uiJson) as? GameEvent.GameUiConfigured
+        assertNotNull(uiEvent)
+        assertEquals(10.0, uiEvent?.configuredStake ?: 0.0, 0.001)
+
+        val telemetryJson = """
+            {"type":"TELEMETRY_UPDATE","tabId":"tab_1","phase":"WAITING","multiplier":1.0,"balance":2065.8,"detectedGame":true,"betPanelReady":true,"detectedGameTitle":"Aviator"}
+        """.trimIndent()
+        val telEvent = BrowserBridgeCodec.decodeEvent(telemetryJson) as? GameEvent.TelemetryUpdate
+        assertNotNull(telEvent)
+        assertEquals("Aviator", telEvent?.detectedGameTitle)
+        assertEquals(2065.8, telEvent?.balance ?: 0.0, 0.001)
+
+        val selfTestJson = """
+            {"type":"DOM_SELF_TEST_RESULT","tabId":"tab_1","passed":true,"missingKeys":[],"frameUrl":"https://launch.spribegaming.com/aviator","isIframe":true}
+        """.trimIndent()
+        val selfTestEvent = BrowserBridgeCodec.decodeEvent(selfTestJson) as? GameEvent.DomSelfTestResult
+        assertNotNull(selfTestEvent)
+        assertTrue(selfTestEvent?.passed == true)
+        assertTrue(selfTestEvent?.isIframe == true)
+    }
 }

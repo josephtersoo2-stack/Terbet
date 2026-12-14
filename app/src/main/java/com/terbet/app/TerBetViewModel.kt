@@ -779,6 +779,59 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         db.workspaceDao().setActiveTab(tabId)
     }
 
+    fun selectGameForActiveTab(gameIdOrTitle: String) {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull()
+            ?: return
+        selectGameForTab(activeTab.tabId, gameIdOrTitle)
+    }
+
+    fun selectGameForTab(tabId: String, gameIdOrTitle: String) = viewModelScope.launch {
+        val tab = db.workspaceDao().getTabById(tabId) ?: return@launch
+        val site = uiState.value.sportsbooks.firstOrNull { it.providerId == tab.providerId }
+        val now = System.currentTimeMillis()
+        val raw = gameIdOrTitle.trim()
+        val isLobbyReset = raw.equals("LOBBY", ignoreCase = true) || raw.isBlank()
+
+        val nextGameId: String
+        val nextTitle: String
+        if (isLobbyReset) {
+            engine.clearTabGamePin(tabId)
+            nextGameId = "LOBBY"
+            nextTitle = "${site?.displayName ?: tab.providerId} Lobby"
+        } else {
+            nextGameId = ProviderPlaybookRegistry.normalizeGameId(raw)
+            nextTitle = ProviderPlaybookRegistry.resolveDisplayName(nextGameId)
+            engine.pinTabGame(tabId, nextGameId)
+        }
+
+        db.workspaceDao().upsertTab(
+            tab.copy(
+                gameId = nextGameId,
+                title = nextTitle,
+                updatedAt = now
+            )
+        )
+        db.workspaceDao().getRuntimeState(tabId)?.let { rt ->
+            db.workspaceDao().upsertRuntimeState(
+                rt.copy(
+                    gameId = nextGameId,
+                    updatedAt = now
+                )
+            )
+        }
+        engine.pushActiveOtaSelectorsToTab(tabId)
+        engine.onStrategyAssigned(
+            tabId,
+            if (isLobbyReset) "Reset tab to Lobby (Auto-detect enabled)" else "Active game set to $nextTitle"
+        )
+        _syncFeedback.value = if (isLobbyReset) {
+            "Tab set to Lobby (auto-detect enabled)"
+        } else {
+            "Active game: $nextTitle"
+        }
+    }
+
     fun closeTab(tabId: String) = viewModelScope.launch {
         val targetTab = uiState.value.tabs.firstOrNull { it.tabId == tabId } ?: return@launch
         val remaining = uiState.value.tabs.filter { it.tabId != tabId }
@@ -1398,13 +1451,21 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     fun launchTargetSession(
         targetId: String,
         preferredProviderId: String? = null,
+        preferredGameId: String? = null,
         onReady: () -> Unit = {}
     ) = viewModelScope.launch {
         val target = db.targetDao().getTargetById(targetId) ?: return@launch
         val splits = db.targetDao().getSplitsForTarget(targetId)
-        val nextSplit = splits.firstOrNull { it.status == SplitStatus.RUNNING.name }
-            ?: splits.firstOrNull { it.status == SplitStatus.WAITING.name }
-            ?: splits.firstOrNull { it.status != SplitStatus.COMPLETED.name }
+        val nextSplit = if (preferredGameId.isNullOrBlank()) {
+            splits.firstOrNull { it.status == SplitStatus.RUNNING.name }
+                ?: splits.firstOrNull { it.status == SplitStatus.WAITING.name }
+                ?: splits.firstOrNull { it.status != SplitStatus.COMPLETED.name }
+        } else {
+            splits.firstOrNull {
+                ProviderPlaybookRegistry.normalizeGameId(it.gameId) ==
+                    ProviderPlaybookRegistry.normalizeGameId(preferredGameId)
+            }
+        }
 
         if (nextSplit != null) {
             launchTargetSplitSession(nextSplit.id, onReady)
@@ -1424,8 +1485,28 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
 
         val now = System.currentTimeMillis()
         val providerId = chosenSite?.providerId ?: "FOOTBALL_COM"
+        val normalizedPreferredGame = preferredGameId
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && !it.equals("LOBBY", ignoreCase = true) }
+            ?.let { ProviderPlaybookRegistry.normalizeGameId(it) }
+        val resolvedGameId = normalizedPreferredGame ?: "LOBBY"
+        val resolvedTitle = if (normalizedPreferredGame != null) {
+            ProviderPlaybookRegistry.resolveDisplayName(normalizedPreferredGame)
+        } else {
+            "${chosenSite?.displayName ?: "Sportsbook"} Lobby"
+        }
+
         val existingProviderTab = currentState.tabs.firstOrNull { it.providerId == providerId }
         val tabId = if (existingProviderTab != null) {
+            if (normalizedPreferredGame != null) {
+                db.workspaceDao().upsertTab(
+                    existingProviderTab.copy(
+                        gameId = resolvedGameId,
+                        title = resolvedTitle,
+                        updatedAt = now
+                    )
+                )
+            }
             existingProviderTab.tabId
         } else {
             val newTabId = "tab_${UUID.randomUUID().toString().take(8)}"
@@ -1433,8 +1514,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                 BrowserTabEntity(
                     tabId = newTabId,
                     providerId = providerId,
-                    gameId = "LOBBY",
-                    title = "${chosenSite?.displayName ?: "Sportsbook"} Session",
+                    gameId = resolvedGameId,
+                    title = resolvedTitle,
                     currentUrl = chosenSite?.baseUrl ?: "https://www.football.com/ng/games",
                     iframeUrl = null,
                     sortOrder = currentState.tabs.size,
@@ -1446,9 +1527,15 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             newTabId
         }
         db.workspaceDao().setActiveTab(tabId)
+        if (normalizedPreferredGame != null) {
+            engine.pinTabGame(tabId, normalizedPreferredGame)
+        } else {
+            engine.clearTabGamePin(tabId)
+        }
 
         val existingRuntime = db.workspaceDao().getRuntimeState(tabId)
         val nextRuntime = existingRuntime?.copy(
+            gameId = if (normalizedPreferredGame != null) resolvedGameId else existingRuntime.gameId,
             strategyId = strategy.id,
             currentStep = 1,
             currentStake = MoneyMath.clampStake(strategy.baseStake),
@@ -1456,7 +1543,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         ) ?: BotRuntimeStateEntity(
             tabId = tabId,
             providerId = providerId,
-            gameId = existingProviderTab?.gameId ?: "LOBBY",
+            gameId = existingProviderTab?.gameId?.takeIf { normalizedPreferredGame == null } ?: resolvedGameId,
             strategyId = strategy.id,
             targetSplitId = null,
             currentStep = 1,

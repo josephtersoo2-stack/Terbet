@@ -31,17 +31,19 @@ class CalibratedGameUiFallback(
     }
 
     /**
-     * Configures Auto Tab + Auto Cash Out toggle & target odds using calibrated coordinates.
+     * Configures Auto Tab + Auto Cash Out toggle & target odds (and optionally strategy Base Stake)
+     * using calibrated coordinates.
      * Returns true if at least the Auto Cash Out odds input was calibrated and typed.
      */
     suspend fun configureAutoCashout(
         providerId: String,
         gameId: String,
         targetOdds: BigDecimal,
+        baseStake: BigDecimal? = null,
         random: Random = Random.Default
     ): Boolean {
         val set = getCalibratedSet(providerId, gameId)
-        if (!set.hasAutoCashoutControls) return false
+        if (!set.hasAutoCashoutControls && set.points[GameControlAnchor.STAKE_INPUT] == null) return false
 
         val timing = GameUiControlRegistry.nextTimingPlan(random = random)
         val jitter = timing.tapJitterNorm
@@ -59,15 +61,33 @@ class CalibratedGameUiFallback(
         }
 
         // 3. Auto Cash Out target odds input
-        val oddsPt = set.points[GameControlAnchor.AUTO_CASHOUT_INPUT] ?: return false
-        val tappedOdds = dispatchJitteredTap(oddsPt.first, oddsPt.second, jitter, random)
-        if (!tappedOdds) return false
+        var configuredOdds = false
+        set.points[GameControlAnchor.AUTO_CASHOUT_INPUT]?.let { oddsPt ->
+            val tappedOdds = dispatchJitteredTap(oddsPt.first, oddsPt.second, jitter, random)
+            if (tappedOdds) {
+                delay(random.nextLong(220L, 380L))
+                val oddsText = GameUiControlRegistry.formatHumanOdds(targetOdds)
+                configuredOdds = frameCapturer.dispatchNativeText(oddsText, submitEnter = false)
+                Log.i(TAG, "Calibrated native Auto Cash Out configured for $gameId -> ${oddsText}x (typed=$configuredOdds)")
+            }
+        }
 
-        delay(random.nextLong(220L, 380L))
-        val oddsText = GameUiControlRegistry.formatHumanOdds(targetOdds)
-        val typed = frameCapturer.dispatchNativeText(oddsText, submitEnter = false)
-        Log.i(TAG, "Calibrated native Auto Cash Out configured for $gameId -> ${oddsText}x (typed=$typed)")
-        return typed
+        // 4. Optional Strategy Base Stake input
+        var configuredStake = false
+        if (baseStake != null && baseStake > BigDecimal.ZERO) {
+            set.points[GameControlAnchor.STAKE_INPUT]?.let { stakePt ->
+                delay(random.nextLong(220L, 380L))
+                val tappedStake = dispatchJitteredTap(stakePt.first, stakePt.second, jitter, random)
+                if (tappedStake) {
+                    delay(random.nextLong(190L, 320L))
+                    val stakeText = GameUiControlRegistry.formatHumanStake(baseStake)
+                    configuredStake = frameCapturer.dispatchNativeText(stakeText, submitEnter = false)
+                    Log.i(TAG, "Calibrated native Base Stake configured for $gameId -> $stakeText (typed=$configuredStake)")
+                }
+            }
+        }
+
+        return configuredOdds || configuredStake
     }
 
     /**

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -109,7 +110,7 @@ fun TargetsAnalyticsScreen(
     onUpdateSplit: (splitId: String, allocated: BigDecimal, status: SplitStatus, strategyId: String?) -> Unit,
     onDeleteSplit: (String) -> Unit,
     onAddSplit: (targetId: String, providerId: String, gameName: String, allocatedAmount: BigDecimal, strategyId: String) -> Unit,
-    onLaunchTarget: (targetId: String) -> Unit,
+    onLaunchTarget: (targetId: String, gameId: String?) -> Unit,
     onLaunchSplit: (splitId: String) -> Unit,
     onOpenStrategy: (strategyId: String) -> Unit
 ) {
@@ -121,6 +122,7 @@ fun TargetsAnalyticsScreen(
     var editingSplit by remember { mutableStateOf<TargetSplit?>(null) }
     var showAddSplitDialog by remember { mutableStateOf(false) }
     var showNewTargetDialog by remember { mutableStateOf(false) }
+    var launchingTargetId by remember { mutableStateOf<String?>(null) }
     var inspectedHeatmapDay by remember { mutableStateOf<HeatmapDay?>(null) }
 
     val timeframeTargets = state.targets.filter { it.timeframe == selectedTimeframe }
@@ -474,7 +476,13 @@ fun TargetsAnalyticsScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
                     Button(
-                        onClick = { onLaunchTarget(activeTarget.id) },
+                        onClick = {
+                            if (activeTarget.splits.isNotEmpty()) {
+                                onLaunchTarget(activeTarget.id, null)
+                            } else {
+                                launchingTargetId = activeTarget.id
+                            }
+                        },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = ext.profitEmerald,
                             contentColor = Color.White
@@ -914,6 +922,106 @@ fun TargetsAnalyticsScreen(
             },
             confirmButton = {
                 TextButton(onClick = { inspectedHeatmapDay = null }) { Text("Close") }
+            }
+        )
+    }
+
+    // Dialog: Select Game Type before launching a Target into the Browser Lobby
+    launchingTargetId?.let { targetIdToLaunch ->
+        val activeProviderId = state.tabs.firstOrNull { it.isActiveTab == 1 }?.providerId
+            ?: state.sportsbooks.firstOrNull()?.providerId
+            ?: "FOOTBALL_COM"
+        val providerLabel = state.sportsbooks.firstOrNull { it.providerId == activeProviderId }?.displayName
+            ?: activeProviderId
+        val allGames = remember(activeProviderId, state.preferences.selectedCrashGames) {
+            ProviderPlaybookRegistry.gamesForProvider(
+                providerId = activeProviderId,
+                priorityGameIds = state.preferences.selectedCrashGames
+            )
+        }
+        var searchQuery by remember { mutableStateOf("") }
+        val filteredGames = remember(allGames, searchQuery) {
+            val q = searchQuery.trim().lowercase()
+            if (q.isEmpty()) allGames.take(18)
+            else allGames.filter { it.displayName.lowercase().contains(q) }.take(24)
+        }
+        AlertDialog(
+            onDismissRequest = { launchingTargetId = null },
+            title = { Text("Choose Game • $providerLabel") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Pick the crash game you are entering so TerBet loads the right game profile and calibrated controls.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search $providerLabel games...") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("launch_target_game_search")
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        filteredGames.forEach { entry ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = ext.surfaceInput,
+                                border = BorderStroke(1.dp, ext.borderSubtle),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onLaunchTarget(targetIdToLaunch, entry.gameId)
+                                        launchingTargetId = null
+                                    }
+                                    .testTag("launch_target_game_${entry.gameId.lowercase()}")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = entry.displayName,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = ext.textPrimary
+                                    )
+                                    Text(
+                                        text = entry.group,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ext.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onLaunchTarget(targetIdToLaunch, null)
+                        launchingTargetId = null
+                    },
+                    modifier = Modifier.testTag("launch_target_lobby_auto_button")
+                ) {
+                    Text("Lobby (Auto-detect)", color = ext.profitEmerald)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { launchingTargetId = null }) {
+                    Text("Cancel")
+                }
             }
         )
     }

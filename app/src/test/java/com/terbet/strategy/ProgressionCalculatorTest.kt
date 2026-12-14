@@ -195,8 +195,8 @@ class ProgressionCalculatorTest {
     }
 
     @Test
-    fun tableLimits_clampStakesBetween20And150000() {
-        assertEquals(MoneyMath.ngn("20.00"), MoneyMath.clampStake(MoneyMath.ngn("5.00")))
+    fun tableLimits_clampStakesBetween10And150000() {
+        assertEquals(MoneyMath.ngn("10.00"), MoneyMath.clampStake(MoneyMath.ngn("5.00")))
         assertEquals(MoneyMath.ngn("150000.00"), MoneyMath.clampStake(MoneyMath.ngn("250000.00")))
     }
 

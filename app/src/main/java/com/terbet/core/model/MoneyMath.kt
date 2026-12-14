@@ -18,7 +18,7 @@ object MoneyMath {
     val ONE: BigDecimal = BigDecimal.ONE.setScale(SCALE, ROUNDING)
     val INSTANT_CRASH_ODDS: BigDecimal = ONE
     val MIN_ODDS: BigDecimal = BigDecimal("1.01").setScale(SCALE, ROUNDING)
-    val DEFAULT_MIN_TABLE_STAKE: BigDecimal = BigDecimal("20.00").setScale(SCALE, ROUNDING)
+    val DEFAULT_MIN_TABLE_STAKE: BigDecimal = BigDecimal("10.00").setScale(SCALE, ROUNDING)
     val DEFAULT_MAX_TABLE_STAKE: BigDecimal = BigDecimal("150000.00").setScale(SCALE, ROUNDING)
 
     fun clampStake(

@@ -16,6 +16,7 @@ sealed class GameEvent {
         override val tabId: String = "session",
         val iframeUrl: String,
         val isIframe: Boolean = true,
+        val detectedGameTitle: String? = null,
         val timestamp: Long = System.currentTimeMillis()
     ) : GameEvent()
 
@@ -31,6 +32,7 @@ sealed class GameEvent {
         val isIframe: Boolean = false,
         val detectedGame: Boolean = false,
         val betPanelReady: Boolean = false,
+        val detectedGameTitle: String? = null,
         val timestamp: Long = System.currentTimeMillis()
     ) : GameEvent()
 
@@ -81,6 +83,8 @@ sealed class GameEvent {
         override val tabId: String = "session",
         val passed: Boolean = false,
         val missingKeys: List<String> = emptyList(),
+        val frameUrl: String? = null,
+        val isIframe: Boolean = false,
         val timestamp: Long = System.currentTimeMillis()
     ) : GameEvent()
 
@@ -164,6 +168,7 @@ sealed class GameEvent {
         val autoBetDisabled: Boolean = true,
         val autoCashoutEnabled: Boolean = false,
         val configuredOdds: Double? = null,
+        val configuredStake: Double? = null,
         val ready: Boolean = false,
         val message: String = "",
         val timestamp: Long = System.currentTimeMillis()
@@ -273,5 +278,6 @@ data class LiveTabTelemetry(
     val gameUiProfileLabel: String? = null,
     val autoCashoutVerified: Boolean = false,
     val configuredAutoCashoutOdds: BigDecimal? = null,
+    val configuredStake: BigDecimal? = null,
     val betPanelReady: Boolean = false
 )

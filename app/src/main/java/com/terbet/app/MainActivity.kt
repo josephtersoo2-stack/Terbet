@@ -475,6 +475,7 @@ private fun TerBetRootHost(
                         tabManager = viewModel.container.tabManager,
                         frameCapturer = viewModel.container.geckoFrameCapturer,
                         onSelectTab = viewModel::selectTab,
+                        onSelectActiveTabGame = viewModel::selectGameForActiveTab,
                         onCloseTab = viewModel::closeTab,
                         onAddGameTab = viewModel::addGameTabForActiveProvider,
                         onOpenSportsbook = viewModel::openSportsbookTab,
@@ -545,8 +546,8 @@ private fun TerBetRootHost(
                         onUpdateSplit = viewModel::updateSplitAllocation,
                         onDeleteSplit = viewModel::deleteTargetSplit,
                         onAddSplit = viewModel::addTargetSplit,
-                        onLaunchTarget = { targetId ->
-                            viewModel.launchTargetSession(targetId) {
+                        onLaunchTarget = { targetId, gameId ->
+                            viewModel.launchTargetSession(targetId = targetId, preferredGameId = gameId) {
                                 navigateToTab("browser")
                             }
                         },

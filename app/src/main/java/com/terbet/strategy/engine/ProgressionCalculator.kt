@@ -52,7 +52,7 @@ class ProgressionCalculator {
     fun encodeLadder(steps: List<CustomLadderStep>): String = json.encodeToString(steps)
 
     fun defaultRecoveryLadder(baseStake: BigDecimal, targetOdds: BigDecimal): List<CustomLadderStep> {
-        val base = baseStake.max(MoneyMath.ngn(20))
+        val base = baseStake.max(MoneyMath.DEFAULT_MIN_TABLE_STAKE)
         val odds = targetOdds.max(MoneyMath.MIN_ODDS)
         val multipliers = listOf("1.00", "2.00", "4.00", "8.00", "16.00")
         return multipliers.mapIndexed { idx, mult ->

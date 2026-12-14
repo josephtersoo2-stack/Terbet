@@ -112,6 +112,7 @@ fun BrowserScreen(
     tabManager: TabManager,
     frameCapturer: GeckoFrameCapturer? = null,
     onSelectTab: (String) -> Unit,
+    onSelectActiveTabGame: (String) -> Unit = {},
     onCloseTab: (String) -> Unit,
     onAddGameTab: (String) -> Unit,
     onOpenSportsbook: (SportsbookSiteEntity) -> Unit,
@@ -186,6 +187,7 @@ fun BrowserScreen(
     var strategyMenuExpanded by remember { mutableStateOf(false) }
     var showTargetPickerDialog by remember { mutableStateOf(false) }
     var showAddGameTabDialog by remember { mutableStateOf(false) }
+    var showActiveGamePickerDialog by remember { mutableStateOf(false) }
     var showSpatialCalibrator by remember { mutableStateOf(false) }
     var calibratorOpenInGameControls by remember { mutableStateOf(false) }
     var showCrashRosterDialog by remember { mutableStateOf(false) }
@@ -290,6 +292,7 @@ fun BrowserScreen(
                     tabTel?.iframeConnected == true || !tab.iframeUrl.isNullOrBlank() -> ext.warningAmber
                     else -> ext.textSecondary
                 }
+                val isLobbyTab = tab.gameId.equals("LOBBY", ignoreCase = true)
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = if (isSelected) MaterialTheme.colorScheme.surface else Color.Transparent,
@@ -298,13 +301,19 @@ fun BrowserScreen(
                         if (isSelected) ext.profitEmerald.copy(alpha = 0.6f) else ext.borderSubtle
                     ),
                     modifier = Modifier
-                        .clickable { onSelectTab(tab.tabId) }
+                        .clickable {
+                            if (isSelected) {
+                                showActiveGamePickerDialog = true
+                            } else {
+                                onSelectTab(tab.tabId)
+                            }
+                        }
                         .testTag("browser_tab_${tab.tabId}")
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Box(
                             modifier = Modifier
@@ -313,11 +322,19 @@ fun BrowserScreen(
                                 .background(dotColor)
                         )
                         Text(
-                            text = tab.title,
+                            text = if (isSelected && isLobbyTab) "${tab.title} • Pick Game" else tab.title,
                             style = MaterialTheme.typography.labelLarge,
                             color = if (isSelected) ext.textPrimary else ext.textSecondary,
                             maxLines = 1
                         )
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Filled.ExpandMore,
+                                contentDescription = "Pick active game for this tab",
+                                tint = if (isLobbyTab) ext.profitEmerald else ext.textSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                         Icon(
                             imageVector = Icons.Filled.Close,
                             contentDescription = "Close tab ${tab.title}",
@@ -790,6 +807,7 @@ fun BrowserScreen(
                         navOrderOverrides = state.preferences.providerNavOrderOverrides,
                         activeGameId = activeTab.gameId,
                         initialGameControlsMode = calibratorOpenInGameControls,
+                        onSelectGameForTab = onSelectActiveTabGame,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -1914,6 +1932,196 @@ fun BrowserScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showAddGameTabDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showActiveGamePickerDialog && activeTab != null) {
+        val providerLabel = activeSite?.displayName ?: activeProviderId
+        val providerGames = remember(activeProviderId, state.preferences.selectedCrashGames) {
+            ProviderPlaybookRegistry.gamesForProvider(
+                providerId = activeProviderId,
+                priorityGameIds = state.preferences.selectedCrashGames
+            )
+        }
+        var searchQuery by remember { mutableStateOf("") }
+        var customGameInput by remember { mutableStateOf("") }
+        val filteredGames = remember(providerGames, searchQuery) {
+            val q = searchQuery.trim().lowercase()
+            if (q.isEmpty()) providerGames
+            else providerGames.filter {
+                it.displayName.lowercase().contains(q) || it.gameId.lowercase().contains(q)
+            }
+        }
+        val currentGameNorm = remember(activeTab.gameId) {
+            HybridLobbyNavigator.normalizeGameId(activeTab.gameId)
+        }
+
+        AlertDialog(
+            onDismissRequest = { showActiveGamePickerDialog = false },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.SportsEsports,
+                        contentDescription = null,
+                        tint = ext.profitEmerald,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text("Active Game • $providerLabel")
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Tag which crash game is open in this tab so Setup UI, DOM checks, and per-game calibrations match automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search $providerLabel crash games...") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("active_game_picker_search")
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        // Reset to Auto-detect Lobby
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (currentGameNorm == "LOBBY") ext.profitEmerald.copy(alpha = 0.14f) else ext.surfaceInput,
+                            border = BorderStroke(
+                                1.dp,
+                                if (currentGameNorm == "LOBBY") ext.profitEmerald else ext.borderSubtle
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onSelectActiveTabGame("LOBBY")
+                                    showActiveGamePickerDialog = false
+                                }
+                                .testTag("active_game_picker_lobby")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "$providerLabel Lobby (Auto-detect)",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (currentGameNorm == "LOBBY") ext.profitEmerald else ext.textPrimary
+                                )
+                                if (currentGameNorm == "LOBBY") {
+                                    Icon(
+                                        imageVector = Icons.Filled.Check,
+                                        contentDescription = "Selected",
+                                        tint = ext.profitEmerald,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        filteredGames.forEach { entry ->
+                            val isCurrent = currentGameNorm == entry.gameId
+                            val calibratedSet = remember(providerCalibrations, entry.gameId) {
+                                com.terbet.core.browser.gameui.GameUiControlRegistry.extractCalibratedControls(
+                                    gameId = entry.gameId,
+                                    entries = providerCalibrations
+                                )
+                            }
+                            val savedControlsCount = calibratedSet.points.size
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isCurrent) ext.profitEmerald.copy(alpha = 0.14f) else ext.surfaceInput,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isCurrent) ext.profitEmerald else ext.borderSubtle
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onSelectActiveTabGame(entry.gameId)
+                                        showActiveGamePickerDialog = false
+                                    }
+                                    .testTag("active_game_picker_item_${entry.gameId.lowercase()}")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = entry.displayName,
+                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (isCurrent) ext.profitEmerald else ext.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = if (savedControlsCount > 0) {
+                                                "${entry.group} • $savedControlsCount/5 controls saved"
+                                            } else {
+                                                entry.group
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (savedControlsCount > 0) ext.profitEmerald else ext.textSecondary
+                                        )
+                                    }
+                                    if (isCurrent) {
+                                        Icon(
+                                            imageVector = Icons.Filled.CheckCircle,
+                                            contentDescription = "Active game",
+                                            tint = ext.profitEmerald,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = customGameInput,
+                        onValueChange = { customGameInput = it },
+                        label = { Text("Or type custom game name") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("active_game_picker_custom_input")
+                    )
+                }
+            },
+            confirmButton = {
+                if (customGameInput.isNotBlank()) {
+                    Button(
+                        onClick = {
+                            onSelectActiveTabGame(customGameInput.trim())
+                            showActiveGamePickerDialog = false
+                        },
+                        modifier = Modifier.testTag("active_game_picker_custom_confirm")
+                    ) {
+                        Text("Use Custom")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showActiveGamePickerDialog = false }) { Text("Close") }
             }
         )
     }

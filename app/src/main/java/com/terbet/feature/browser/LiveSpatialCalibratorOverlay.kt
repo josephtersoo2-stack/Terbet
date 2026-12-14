@@ -20,10 +20,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -37,9 +39,11 @@ import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.VerticalAlignBottom
 import androidx.compose.material.icons.filled.VerticalAlignTop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -49,6 +53,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -129,6 +134,7 @@ fun LiveSpatialCalibratorOverlay(
     navOrderOverrides: Map<String, List<LobbyNavStrategy>> = emptyMap(),
     activeGameId: String = "AVIATOR",
     initialGameControlsMode: Boolean = false,
+    onSelectGameForTab: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onClose)
@@ -137,13 +143,18 @@ fun LiveSpatialCalibratorOverlay(
     val playbook = remember(providerId, currentUrl, navOrderOverrides) {
         ProviderPlaybookRegistry.resolvePlaybook(providerId, currentUrl, navOrderOverrides)
     }
-    val normalizedGameId = remember(activeGameId) {
+    val initialNormalizedGameId = remember(activeGameId) {
         val norm = HybridLobbyNavigator.normalizeGameId(activeGameId)
         if (norm.isBlank() || norm == "LOBBY" || norm == "AUTO_DISCOVER" || norm == "PAPER_TEST") "AVIATOR" else norm
     }
-    val gameDisplayTitle = remember(normalizedGameId) {
-        HybridLobbyNavigator.prettyGameTitle(normalizedGameId)
+    var calibratingGameId by remember(providerId, initialNormalizedGameId) {
+        mutableStateOf(initialNormalizedGameId)
     }
+    val normalizedGameId = calibratingGameId
+    val gameDisplayTitle = remember(normalizedGameId) {
+        ProviderPlaybookRegistry.resolveDisplayName(normalizedGameId)
+    }
+    var showCalibratorGamePicker by remember { mutableStateOf(false) }
 
     var scopeMode by remember(initialGameControlsMode) {
         mutableStateOf(if (initialGameControlsMode) CalibratorScopeMode.GAME_CONTROLS else CalibratorScopeMode.LOBBY_SPOTS)
@@ -151,7 +162,7 @@ fun LiveSpatialCalibratorOverlay(
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var selectedTargetKey by remember(playbook.providerId, normalizedGameId, initialGameControlsMode) {
         mutableStateOf(
-            if (initialGameControlsMode) {
+            if (initialGameControlsMode || scopeMode == CalibratorScopeMode.GAME_CONTROLS) {
                 GameUiControlRegistry.anchorKey(normalizedGameId, GameControlAnchor.AUTO_TAB)
             } else {
                 playbook.recommendedCalibrationTargets.firstOrNull() ?: "AVIATOR"
@@ -726,6 +737,73 @@ fun LiveSpatialCalibratorOverlay(
                         }
                     }
 
+                    // Per-Game Selector Bar in Game Controls Mode (separate calibration per provider game)
+                    if (scopeMode == CalibratorScopeMode.GAME_CONTROLS) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = ext.surfaceInput,
+                            border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showCalibratorGamePicker = true }
+                                .testTag("calibrator_game_picker_bar")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.SportsEsports,
+                                    contentDescription = "Choose game to calibrate",
+                                    tint = ext.profitEmerald,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Calibrating: $gameDisplayTitle",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                        color = ext.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "$providerDisplayName • $gameControlsSavedCount/5 controls saved • Tap to switch game",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ext.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = ext.profitEmerald.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.45f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = "Pick Game",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = ext.profitEmerald
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Filled.ExpandMore,
+                                            contentDescription = null,
+                                            tint = ext.profitEmerald,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Environment-Aware Target Selector Chips Strip
                     Row(
                         modifier = Modifier
@@ -1148,6 +1226,161 @@ fun LiveSpatialCalibratorOverlay(
                     }
                 }
             }
+        }
+
+        if (showCalibratorGamePicker) {
+            val providerGames = remember(providerId, selectedCrashGames) {
+                ProviderPlaybookRegistry.gamesForProvider(
+                    providerId = providerId,
+                    priorityGameIds = selectedCrashGames
+                )
+            }
+            var searchQuery by remember { mutableStateOf("") }
+            var customGameName by remember { mutableStateOf("") }
+            val filteredGames = remember(providerGames, searchQuery) {
+                val q = searchQuery.trim().lowercase()
+                if (q.isEmpty()) providerGames
+                else providerGames.filter {
+                    it.displayName.lowercase().contains(q) || it.gameId.lowercase().contains(q)
+                }
+            }
+
+            AlertDialog(
+                onDismissRequest = { showCalibratorGamePicker = false },
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SportsEsports,
+                            contentDescription = null,
+                            tint = ext.profitEmerald,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text("Calibrate Game • $providerDisplayName")
+                    }
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Choose which $providerDisplayName game you are configuring. Each game keeps its own separate 5-control calibration.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.textSecondary
+                        )
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = { Text("Search $providerDisplayName games...") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("calibrator_game_picker_search")
+                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            filteredGames.forEach { entry ->
+                                val isCurrent = normalizedGameId == entry.gameId
+                                val savedCount = remember(calibratedEntries, entry.gameId) {
+                                    GameUiControlRegistry.extractCalibratedControls(
+                                        gameId = entry.gameId,
+                                        entries = calibratedEntries
+                                    ).points.size
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isCurrent) ext.profitEmerald.copy(alpha = 0.14f) else ext.surfaceInput,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isCurrent) ext.profitEmerald else ext.borderSubtle
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            calibratingGameId = entry.gameId
+                                            selectedTargetKey = GameUiControlRegistry.anchorKey(
+                                                entry.gameId,
+                                                GameControlAnchor.AUTO_TAB
+                                            )
+                                            onSelectGameForTab(entry.gameId)
+                                            showCalibratorGamePicker = false
+                                        }
+                                        .testTag("calibrator_game_option_${entry.gameId.lowercase()}")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = entry.displayName,
+                                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                color = if (isCurrent) ext.profitEmerald else ext.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${entry.group} • $savedCount/5 saved",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (savedCount > 0) ext.profitEmerald else ext.textSecondary
+                                            )
+                                        }
+                                        if (isCurrent) {
+                                            Icon(
+                                                imageVector = Icons.Filled.CheckCircle,
+                                                contentDescription = "Selected game",
+                                                tint = ext.profitEmerald,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = customGameName,
+                            onValueChange = { customGameName = it },
+                            label = { Text("Or enter custom game name") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("calibrator_game_picker_custom_input")
+                        )
+                    }
+                },
+                confirmButton = {
+                    if (customGameName.isNotBlank()) {
+                        Button(
+                            onClick = {
+                                val norm = ProviderPlaybookRegistry.normalizeGameId(customGameName)
+                                calibratingGameId = norm
+                                selectedTargetKey = GameUiControlRegistry.anchorKey(
+                                    norm,
+                                    GameControlAnchor.AUTO_TAB
+                                )
+                                onSelectGameForTab(norm)
+                                showCalibratorGamePicker = false
+                            },
+                            modifier = Modifier.testTag("calibrator_game_picker_custom_confirm")
+                        ) {
+                            Text("Select Game")
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showCalibratorGamePicker = false }) {
+                        Text("Close")
+                    }
+                }
+            )
         }
     }
 }

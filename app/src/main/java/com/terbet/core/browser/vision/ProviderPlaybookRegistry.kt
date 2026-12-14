@@ -171,11 +171,19 @@ object ProviderPlaybookRegistry {
         CrashGameEntry("ZOMBIE_MANOR", "Zombie Manor", "Zombie Manor", "Action")
     )
 
+    private val UNIVERSAL_EXTRA_CRASH_GAMES: List<CrashGameEntry> = listOf(
+        CrashGameEntry("JETX", "JetX", "JetX", "Classic"),
+        CrashGameEntry("SPACE_XY", "Space XY", "Space XY", "Classic")
+    )
+
+    private val ALL_KNOWN_CRASH_GAMES: List<CrashGameEntry> =
+        FOOTBALL_COM_CRASH_GAMES + UNIVERSAL_EXTRA_CRASH_GAMES
+
     private val catalogById: Map<String, CrashGameEntry> =
-        FOOTBALL_COM_CRASH_GAMES.associateBy { it.gameId }
+        ALL_KNOWN_CRASH_GAMES.associateBy { it.gameId }
 
     private val catalogByLowerName: Map<String, CrashGameEntry> =
-        FOOTBALL_COM_CRASH_GAMES.associateBy { it.displayName.lowercase() }
+        ALL_KNOWN_CRASH_GAMES.associateBy { it.displayName.lowercase() }
 
     private val footballComPlaybook = ProviderPlaybook(
         providerId = "FOOTBALL_COM",
@@ -394,6 +402,86 @@ object ProviderPlaybookRegistry {
 
     fun resolveDisplayName(idOrName: String): String =
         findGame(idOrName)?.displayName ?: resolveExactSearchQuery(idOrName)
+
+    /**
+     * Returns the full crash game catalog ordered for the given provider, putting the user's
+     * active/recommended games first while keeping all catalog titles searchable.
+     */
+    fun gamesForProvider(providerId: String, priorityGameIds: List<String> = emptyList()): List<CrashGameEntry> {
+        val playbook = resolvePlaybook(providerId)
+        val recommendedIds = (priorityGameIds + playbook.recommendedCalibrationTargets)
+            .map { normalizeGameId(it) }
+            .filterNot { isSearchAnchorKey(it) || it == ANCHOR_CRASH_MENU || it == "LOBBY" }
+            .distinct()
+        val recommendedEntries = recommendedIds.map { id ->
+            catalogById[id] ?: CrashGameEntry(id, resolveDisplayName(id), resolveExactSearchQuery(id), "Featured")
+        }
+        val recommendedSet = recommendedEntries.map { it.gameId }.toSet()
+        return recommendedEntries + ALL_KNOWN_CRASH_GAMES.filterNot { it.gameId in recommendedSet }
+    }
+
+    /**
+     * Automatically identifies a crash game from a live iframe URL, page URL, or DOM header title.
+     * Returns null when the signals only describe a generic sportsbook lobby page.
+     */
+    fun detectCrashGameFromHints(
+        iframeUrl: String? = null,
+        pageUrl: String? = null,
+        domTitle: String? = null
+    ): CrashGameEntry? {
+        // 1. Direct DOM title match (e.g. header bar displaying "Aviator" or "Super Hero")
+        val cleanTitle = domTitle?.trim().orEmpty()
+        if (cleanTitle.isNotEmpty() && !isGenericLobbyTitle(cleanTitle)) {
+            findGame(cleanTitle)?.let { return it }
+            // Check exact word containment against catalog names (longest names first to avoid "Rush" matching "Deep Rush")
+            val lowerTitle = cleanTitle.lowercase()
+            sortedCatalogByNameLength.firstOrNull { entry ->
+                lowerTitle == entry.displayName.lowercase() ||
+                    Regex("\\b${Regex.escape(entry.displayName.lowercase())}\\b").containsMatchIn(lowerTitle)
+            }?.let { return it }
+        }
+
+        // 2. Live iframe / game URL slug inspection
+        val combinedUrl = listOfNotNull(iframeUrl, pageUrl)
+            .joinToString(" ")
+            .lowercase()
+        if (combinedUrl.isNotBlank()) {
+            // Spribe Aviator special host/path token
+            if (combinedUrl.contains("spribe") || combinedUrl.contains("aviator")) {
+                return catalogById["AVIATOR"]
+            }
+            if (combinedUrl.contains("jetx") || combinedUrl.contains("jet-x") || combinedUrl.contains("smartsoft")) {
+                return catalogById["JETX"]
+            }
+            if (combinedUrl.contains("spacexy") || combinedUrl.contains("space-xy") || combinedUrl.contains("bgaming")) {
+                return catalogById["SPACE_XY"]
+            }
+            val normalizedUrl = combinedUrl.replace(Regex("[^a-z0-9]+"), " ")
+            val compactUrl = combinedUrl.replace(Regex("[^a-z0-9]+"), "")
+            sortedCatalogByNameLength.firstOrNull { entry ->
+                val slugSpaces = entry.displayName.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+                val slugCompact = slugSpaces.replace(" ", "")
+                slugCompact.length >= 4 && (
+                    Regex("\\b${Regex.escape(slugSpaces)}\\b").containsMatchIn(normalizedUrl) ||
+                        compactUrl.contains(slugCompact)
+                    )
+            }?.let { return it }
+        }
+
+        return null
+    }
+
+    private val sortedCatalogByNameLength: List<CrashGameEntry> by lazy {
+        ALL_KNOWN_CRASH_GAMES.sortedByDescending { it.displayName.length }
+    }
+
+    private fun isGenericLobbyTitle(raw: String): Boolean {
+        val lower = raw.trim().lowercase()
+        return lower in setOf(
+            "football.com", "football.com lobby", "sportybet", "sportybet lobby",
+            "bet9ja", "bet9ja lobby", "lobby", "games", "all games", "crash", "casino", "home"
+        ) || lower.endsWith(" lobby")
+    }
 
     fun isSearchAnchorKey(key: String): Boolean {
         val norm = key.trim().uppercase()

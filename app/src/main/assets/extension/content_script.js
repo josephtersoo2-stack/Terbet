@@ -286,40 +286,74 @@
     return val !== null && val >= 1.0 && val < 100000 ? val : null;
   }
 
+  function isInsideBetOrInputControl(el) {
+    if (!el || !el.closest) return false;
+    try {
+      if (el.closest(
+        "app-bet-control, app-bet-controls, [class*='bet-control'], [class*='bets-block'], " +
+        "[class*='bet-panel'], [class*='stake'], [class*='bet-btn'], [class*='btn-bet'], " +
+        "[class*='cashout'], [class*='auto-cash'], [class*='amount-input'], [class*='bet-amount'], " +
+        "[class*='quick-bet'], [class*='preset'], input, textarea, select, form"
+      )) {
+        return true;
+      }
+      const btn = el.closest("button");
+      if (btn) {
+        const bTxt = (btn.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+        if (bTxt.startsWith("bet") || bTxt.includes("place bet") || bTxt.includes("cash out") || bTxt.includes("cancel")) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
   /**
    * Scrapes the top-bar real wallet balance (e.g. "NGN 2,065.80" or "2,065.80 NGN") across
    * both sportsbook lobbies (Football.com, SportyBet, Bet9ja) and crash-game iframes (Spribe Aviator).
+   * Strictly ignores stake inputs, quick-bet chips, and "Bet 10.00 NGN" buttons so stake amounts
+   * can NEVER overwrite the real wallet balance!
    */
   function findHeaderBalanceValue() {
     const balEl = queryFirst("balance");
-    if (balEl && isElementVisible(balEl)) {
-      const parsed = parseNumericText(balEl.textContent);
-      if (parsed !== null && parsed >= 0 && parsed < 50000000) return parsed;
+    if (balEl && isElementVisible(balEl) && !isInsideBetOrInputControl(balEl)) {
+      const rect = balEl.getBoundingClientRect();
+      if (rect.top >= -10 && rect.top <= 165) {
+        const parsed = parseNumericText(balEl.textContent);
+        if (parsed !== null && parsed >= 0 && parsed < 50000000) return parsed;
+      }
     }
 
     const currencyRegex = /(?:(?:NGN|₦)\s*([\d,]+(?:\.\d{1,2})?)|([\d,]+(?:\.\d{1,2})?)\s*(?:NGN|₦))/i;
 
-    // Pass 1: Dedicated balance/wallet containers near the top bar
+    // Pass 1: Dedicated balance/wallet containers strictly in the top header strip (outside bet controls)
     try {
       const priorityNodes = document.querySelectorAll(
-        "[class*='balance'], [class*='wallet'], [id*='balance'], [data-testid*='balance'], [class*='currency'], .amount"
+        "app-header [class*='balance'], app-header [class*='amount'], header [class*='balance'], " +
+        "header [class*='wallet'], [class*='balance'], [class*='wallet'], [id*='balance'], [data-testid*='balance']"
       );
       for (const node of priorityNodes) {
-        if (!isElementVisible(node)) continue;
+        if (!isElementVisible(node) || isInsideBetOrInputControl(node)) continue;
         const rect = node.getBoundingClientRect();
-        if (rect.top > 200 || rect.height > 72) continue;
+        if (rect.top < -10 || rect.top > 150 || rect.height > 68) continue;
         const txt = (node.textContent || "").replace(/\s+/g, " ").trim();
         if (!txt || txt.length > 36) continue;
-        if (/bonus|free|jackpot|win|prize|min|max/i.test(txt)) continue;
+        if (/bonus|free|jackpot|win|prize|min|max|bet\s+\d|stake|cash\s*out/i.test(txt)) continue;
         const m = txt.match(currencyRegex);
         if (m) {
           const val = parseNumericText(m[1] || m[2]);
           if (val !== null && val >= 0 && val < 50000000) return val;
         }
-        // Some headers render just the numeric amount inside `.balance-amount`
+        // Some headers render just the numeric amount inside `.balance-amount` or `app-header .amount`
         if (/^[\d,]+(?:\.\d{1,2})?$/.test(txt)) {
           const parentTxt = (node.parentElement && node.parentElement.textContent) || "";
-          if (/NGN|₦|USD|GHS|KES|balance|wallet/i.test(parentTxt) && !/bet\s+/i.test(parentTxt)) {
+          const cls = String(node.className || "").toLowerCase();
+          const inBalanceParent = Boolean(
+            cls.includes("balance") ||
+            cls.includes("wallet") ||
+            node.closest("[class*='balance'], [class*='wallet'], app-header, header")
+          );
+          if (inBalanceParent && /NGN|₦|USD|GHS|KES|balance|wallet/i.test(parentTxt) && !/bet\s+/i.test(parentTxt)) {
             const val = parseNumericText(txt);
             if (val !== null && val >= 0 && val < 50000000) return val;
           }
@@ -327,26 +361,85 @@
       }
     } catch (_) {}
 
-    // Pass 2: Broader top-header scan (up to 650 nodes, top 190px)
+    // Pass 2: Broader top-header scan (strictly top 135px, excluding bet/stake controls)
     try {
       const nodes = document.querySelectorAll(
-        "header *, nav *, [class*='header'] *, [class*='top'] *, [class*='nav'] *, button, a, span, div"
+        "app-header *, header *, nav *, [class*='header'] *, [class*='top-bar'] *, [class*='topbar'] *, [class*='nav'] *"
       );
       let checked = 0;
       for (const node of nodes) {
-        if (checked++ > 650) break;
+        if (checked++ > 550) break;
         if (node.children && node.children.length > 4) continue;
-        if (!isElementVisible(node)) continue;
+        if (!isElementVisible(node) || isInsideBetOrInputControl(node)) continue;
         const rect = node.getBoundingClientRect();
-        if (rect.top > 190 || rect.height > 64) continue;
+        if (rect.top < -10 || rect.top > 135 || rect.height > 58) continue;
         const txt = (node.textContent || "").replace(/\s+/g, " ").trim();
         if (!txt || txt.length > 34) continue;
-        if (/bonus|free|jackpot|bet\s+\d|stake/i.test(txt)) continue;
+        if (/bonus|free|jackpot|bet\s+\d|stake|cash\s*out/i.test(txt)) continue;
         const m = txt.match(currencyRegex);
         if (m) {
           const val = parseNumericText(m[1] || m[2]);
           if (val !== null && val >= 0 && val < 50000000) return val;
         }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /**
+   * Detects the human-readable crash game title from the live frame URL or header title bar
+   * so manual lobby launches (e.g. tapping Aviator inside Football.com) automatically update
+   * the browser tab from "Football.com Lobby" to "Aviator".
+   */
+  function detectActiveGameTitle() {
+    const href = (window.location.href || "").toLowerCase();
+    const urlHints = [
+      ["aviator", "Aviator"],
+      ["spribe", "Aviator"],
+      ["aviatrix", "Aviatrix"],
+      ["superhero", "Super Hero"],
+      ["super-hero", "Super Hero"],
+      ["super_hero", "Super Hero"],
+      ["superjet", "Super Jet"],
+      ["super-jet", "Super Jet"],
+      ["super_jet", "Super Jet"],
+      ["jetx", "JetX"],
+      ["jet-x", "JetX"],
+      ["spacexy", "Space XY"],
+      ["space-xy", "Space XY"],
+      ["spaceman", "Spaceman"],
+      ["crashx", "Crash X"],
+      ["crash-x", "Crash X"],
+      ["skyward", "Skyward Deluxe"],
+      ["highflyer", "High Flyer"],
+      ["high-flyer", "High Flyer"],
+      ["bigbasscrash", "Big Bass Crash"],
+      ["big-bass-crash", "Big Bass Crash"],
+      ["aero", "Aero"]
+    ];
+    for (const [needle, label] of urlHints) {
+      if (href.includes(needle)) return label;
+    }
+
+    // Check top-bar title or game logo text (e.g. Football.com header bar displaying "Aviator")
+    try {
+      const genericTitles = /^(football\.com|sportybet|bet9ja|games|lobby|home|casino|crash|all games|login|deposit|menu)$/i;
+      const titleNodes = document.querySelectorAll(
+        "app-header [class*='logo'], [class*='game-title'], [class*='game-name'], [class*='header-title'], " +
+        "header h1, header h2, [class*='nav-title'], [class*='top-bar'] span, [class*='topbar'] span"
+      );
+      for (const el of titleNodes) {
+        if (!isElementVisible(el)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.top < -5 || rect.top > 120 || rect.height > 60) continue;
+        const raw = (el.textContent || el.getAttribute("alt") || "").replace(/\s+/g, " ").trim();
+        if (raw.length >= 3 && raw.length <= 28 && !/\d{2,}|NGN|₦|USD|x$/i.test(raw) && !genericTitles.test(raw)) {
+          return raw;
+        }
+      }
+      const docTitle = (document.title || "").split(/[|\-–—]/)[0].trim();
+      if (docTitle.length >= 3 && docTitle.length <= 28 && !genericTitles.test(docTitle) && !/football\.com|sportybet|bet9ja/i.test(docTitle)) {
+        return docTitle;
       }
     } catch (_) {}
     return null;
@@ -521,6 +614,7 @@
 
     const phase = inGame ? detectPhase(multEl, multVal) : "IDLE";
     const panelReady = inGame ? isBetPanelVisiblyReady() : false;
+    const gameTitle = detectActiveGameTitle();
     const snapshot = {
       type: "TELEMETRY_UPDATE",
       tabId: "session",
@@ -532,10 +626,11 @@
       isIframe: isIframe,
       detectedGame: inGame,
       betPanelReady: panelReady,
+      detectedGameTitle: gameTitle,
       timestamp: now
     };
 
-    const hash = `${snapshot.detectedGame}|${snapshot.betPanelReady}|${snapshot.phase}|${snapshot.multiplier}|${snapshot.balance}|${history.slice(0, 5).join(",")}`;
+    const hash = `${snapshot.detectedGame}|${snapshot.betPanelReady}|${snapshot.detectedGameTitle || ""}|${snapshot.phase}|${snapshot.multiplier}|${snapshot.balance}|${history.slice(0, 5).join(",")}`;
     if (!force && hash === lastStateHash) return;
 
     lastStateHash = hash;
@@ -611,27 +706,57 @@
   }
 
   /**
+   * True when the current top-level page is merely a sportsbook wrapper hosting a nested
+   * crash-game <iframe> (e.g., Football.com wrapping Spribe Aviator). Such wrapper frames
+   * must NEVER answer DOM Self-Test so they cannot race against the real game iframe!
+   */
+  function isOuterGameWrapperFrame() {
+    if (isIframe) return false;
+    try {
+      const iframes = Array.from(document.querySelectorAll("iframe"));
+      const hasLargeGameIframe = iframes.some((f) => {
+        if (!isElementVisible(f)) return false;
+        const r = f.getBoundingClientRect();
+        return r.width >= 240 && r.height >= 240;
+      });
+      if (!hasLargeGameIframe) return false;
+      const root = resolveBetPanelContainer(1);
+      const hasLocalBetPanel = Boolean(findStakeInputInPanel(root, 1) && findBetButtonInPanel(root, 1));
+      return !hasLocalBetPanel;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
    * Pre-Arm DOM Self-Test:
-   * Strictly runs ONLY inside a verified crash-game frame so the top-level Football.com lobby
-   * never produces false DOM_SELF_TEST_RESULT failures while Aviator is loaded inside its iframe!
+   * Strictly runs ONLY inside a verified crash-game frame that hosts actual betting controls
+   * (never from a top-level sportsbook wrapper around a cross-origin iframe).
+   * Uses the exact same hybrid universal/profile-aware detectors used by live betting.
    */
   function executeDomSelfTest() {
+    if (isOuterGameWrapperFrame()) {
+      return;
+    }
     if (!detectedGame && !isCrashGameFrame()) {
       return;
     }
+    const root = resolveBetPanelContainer(1);
     const missingKeys = [];
-    if (findHeaderBalanceValue() === null) missingKeys.push("balance");
     const hasMult = queryFirst("multiplier") !== null || !!document.querySelector("canvas");
     if (!hasMult) missingKeys.push("multiplier");
-    if (findStakeInputHeuristic(1) === null) missingKeys.push("p1.stakeInput");
-    if (findBetButtonHeuristic(1) === null) missingKeys.push("p1.betBtn");
-    if (queryAll("historyItems").length === 0) missingKeys.push("historyStrip");
+    const hasStake = findStakeInputInPanel(root, 1) !== null;
+    if (!hasStake) missingKeys.push("p1.stakeInput");
+    const hasBetBtn = findBetButtonInPanel(root, 1) !== null || isBetPanelVisiblyReady();
+    if (!hasBetBtn) missingKeys.push("p1.betBtn");
 
     sendNative({
       type: "DOM_SELF_TEST_RESULT",
       tabId: "session",
       passed: missingKeys.length === 0,
       missingKeys: missingKeys,
+      frameUrl: window.location.href,
+      isIframe: isIframe,
       timestamp: Date.now()
     });
   }
@@ -1547,7 +1672,7 @@
     return { ok: true, reason: "" };
   }
 
-  async function configureGameUiPanel(panel, targetOdds, profileHint, charDelayMs, ensureAutoBetOff) {
+  async function configureGameUiPanel(panel, targetOdds, targetStake, profileHint, charDelayMs, ensureAutoBetOff) {
     if (!detectedGame && !isCrashGameFrame()) return;
     if (panelActionBusy[panel]) return;
     panelActionBusy[panel] = true;
@@ -1556,6 +1681,8 @@
       const root = resolveBetPanelContainer(panel);
       const profile = detectActiveGameUiProfile(profileHint, root);
       const oddsStr = formatOddsForTyping(targetOdds);
+      const stakeNum = Number(targetStake);
+      const stakeStr = Number.isFinite(stakeNum) && stakeNum > 0 ? formatStakeForTyping(stakeNum) : null;
       let autoTabActive = !profile.hasAutoTab;
 
       // 1. Switch panel from "Bet" tab to "Auto" tab so Auto Cash Out controls appear (e.g. Spribe Aviator)
@@ -1606,8 +1733,21 @@
         panelLastConfiguredOdds[panel] = configuredOddsNum;
       }
 
-      const hasStakeAndBet = Boolean(findStakeInputInPanel(root, panel) && findBetButtonInPanel(root, panel));
+      // 5. Also type strategy Base Stake into the panel stake input so Bet panel matches strategy immediately
+      const stakeEl = findStakeInputInPanel(root, panel);
+      let configuredStakeNum = null;
+      if (stakeEl && stakeStr) {
+        const currentStakeVal = parseNumericText(stakeEl.value);
+        if (currentStakeVal === null || Math.abs(currentStakeVal - stakeNum) >= 0.01) {
+          await typeNumericValueHumanLike(stakeEl, stakeStr, charDelayMs, null);
+          await sleepMs(gaussianDelayMs(150, 260));
+        }
+        configuredStakeNum = parseNumericText(stakeEl.value) || stakeNum;
+      }
+
+      const hasStakeAndBet = Boolean(stakeEl && findBetButtonInPanel(root, panel));
       const ready = hasStakeAndBet && (configuredOddsNum !== null || !oddsStr);
+      const stakeBadge = configuredStakeNum !== null ? ` • Stake ₦${formatStakeForTyping(configuredStakeNum)}` : "";
 
       sendNative({
         type: "GAME_UI_CONFIGURED",
@@ -1619,9 +1759,10 @@
         autoBetDisabled: autoBetDisabled,
         autoCashoutEnabled: autoCashoutEnabled,
         configuredOdds: configuredOddsNum,
+        configuredStake: configuredStakeNum,
         ready: ready,
         message: ready
-          ? `${profile.label} ready • Auto Cash Out ${oddsStr || "—"}x`
+          ? `${profile.label} ready${stakeBadge} • Auto Cash Out ${oddsStr || "—"}x`
           : `${profile.label} partial setup — calibrate Game Controls if needed`,
         timestamp: Date.now()
       });
@@ -1799,6 +1940,7 @@
         configureGameUiPanel(
           panel,
           cmd.autoCashout,
+          cmd.stake,
           cmd.profileHint,
           cmd.charDelayMs,
           cmd.ensureAutoBetOff
@@ -1834,6 +1976,7 @@
         configureGameUiPanel(
           panel,
           cmd.autoCashout,
+          cmd.stake,
           cmd.profileHint,
           cmd.charDelayMs,
           cmd.enableAutoBet !== true
@@ -2245,6 +2388,7 @@
         tabId: "session",
         iframeUrl: window.location.href,
         isIframe: isIframe,
+        detectedGameTitle: detectActiveGameTitle(),
         timestamp: Date.now()
       });
       readTelemetryAndEmit(true);

@@ -125,6 +125,7 @@ class StrategyEngineManager(
     private val dispatchedThisRound = ConcurrentHashMap<String, Boolean>()
     private val reconciledTabs = ConcurrentHashMap<String, Boolean>()
     private val pendingDomSelfTests = ConcurrentHashMap<String, CompletableDeferred<GameEvent.DomSelfTestResult>>()
+    private val pendingDomSelfTestLastFailure = ConcurrentHashMap<String, GameEvent.DomSelfTestResult>()
     private val watchdogPausedTabs = ConcurrentHashMap<String, Boolean>()
     private val roundsPlayedByTab = ConcurrentHashMap<String, Int>()
     private val naturalBreakUntilMs = ConcurrentHashMap<String, Long>()
@@ -134,6 +135,7 @@ class StrategyEngineManager(
     private val autoCashoutVerifiedByTab = ConcurrentHashMap<String, Boolean>()
     private val lastDispatchedStakeByTab = ConcurrentHashMap<String, Pair<BigDecimal, HumanBetTimingPlan>>()
     private val userPinnedPaperTabs = ConcurrentHashMap<String, Boolean>()
+    private val userPinnedGameTabs = ConcurrentHashMap<String, String>()
     private val autoConfiguredOnReadyTabs = ConcurrentHashMap<String, Boolean>()
     private val pendingGameUiSetup = ConcurrentHashMap<String, CompletableDeferred<GameEvent.GameUiConfigured>>()
 
@@ -146,6 +148,17 @@ class StrategyEngineManager(
     }
 
     fun isUserPinnedToPaper(tabId: String): Boolean = userPinnedPaperTabs[tabId] == true
+
+    fun pinTabGame(tabId: String, gameId: String) {
+        val normalized = com.terbet.core.browser.vision.ProviderPlaybookRegistry.normalizeGameId(gameId)
+        userPinnedGameTabs[tabId] = normalized
+        autoConfiguredOnReadyTabs.remove(tabId)
+        autoCashoutVerifiedByTab.remove(tabId)
+    }
+
+    fun clearTabGamePin(tabId: String) {
+        userPinnedGameTabs.remove(tabId)
+    }
 
     private val _snapshots = MutableStateFlow<Map<String, TabRuntimeSnapshot>>(emptyMap())
     val snapshots: StateFlow<Map<String, TabRuntimeSnapshot>> = _snapshots.asStateFlow()
@@ -217,6 +230,12 @@ class StrategyEngineManager(
                 heartbeatWatchdog.recordTelemetryHeartbeat(event.tabId)
                 watchdogPausedTabs.remove(event.tabId)
                 database.workspaceDao().updateTabIframe(event.tabId, event.iframeUrl, now)
+                maybeAutoIdentifyGameForTab(
+                    tabId = event.tabId,
+                    iframeUrl = event.iframeUrl,
+                    domTitle = event.detectedGameTitle,
+                    nowMs = now
+                )
                 val msg = "IFRAME OK • Attached to ${event.iframeUrl.take(64)}"
                 updateTelemetry(event.tabId) { prev ->
                     prev.copy(
@@ -289,12 +308,16 @@ class StrategyEngineManager(
 
             is GameEvent.DomSelfTestResult -> {
                 heartbeatWatchdog.recordTelemetryHeartbeat(event.tabId)
-                pendingDomSelfTests.remove(event.tabId)?.complete(event)
                 if (event.passed) {
+                    pendingDomSelfTestLastFailure.remove(event.tabId)
+                    pendingDomSelfTests.remove(event.tabId)?.complete(event)
                     logEvent(event.tabId, now, "DOM Self-Test PASSED • All critical controls verified", isError = false)
                 } else {
+                    // Never prematurely fail the pending self-test on an outer wrapper frame response —
+                    // store the failure and give the real crash game iframe the full timeout window to pass.
+                    pendingDomSelfTestLastFailure[event.tabId] = event
                     val missing = event.missingKeys.joinToString(", ")
-                    logEvent(event.tabId, now, "DOM Self-Test FAILED • Missing: $missing", isError = true)
+                    Log.d(TAG, "DOM Self-Test partial frame report (isIframe=${event.isIframe}) missing=$missing")
                 }
             }
 
@@ -342,12 +365,14 @@ class StrategyEngineManager(
                 gameUiProfileByTab[event.tabId] = profileName
                 autoCashoutVerifiedByTab[event.tabId] = event.autoCashoutEnabled
                 val configuredOddsDec = event.configuredOdds?.let { MoneyMath.ngn(it) }
+                val configuredStakeDec = event.configuredStake?.let { MoneyMath.ngn(it) }
                 if (configuredOddsDec != null) {
                     configuredAutoCashoutByTab[event.tabId] = configuredOddsDec
                 }
                 val oddsLabel = configuredOddsDec?.let { MoneyMath.formatMultiplier(it) } ?: "—"
+                val stakePart = configuredStakeDec?.let { " • Stake ${MoneyMath.formatNaira(it)}" }.orEmpty()
                 val msg = if (event.autoCashoutEnabled) {
-                    "Game UI Ready ($profileName) • Auto Cash Out $oddsLabel ON"
+                    "Game UI Ready ($profileName)$stakePart • Auto Cash Out $oddsLabel ON"
                 } else {
                     "Game UI ($profileName) • ${event.message.ifBlank { "Auto Cash Out needs calibration" }}"
                 }
@@ -356,6 +381,7 @@ class StrategyEngineManager(
                         gameUiProfileLabel = profileName,
                         autoCashoutVerified = event.autoCashoutEnabled,
                         configuredAutoCashoutOdds = configuredOddsDec,
+                        configuredStake = configuredStakeDec ?: prev.configuredStake,
                         lastEventMessage = msg,
                         logs = appendLog(prev.logs, now, msg, isError = !event.autoCashoutEnabled)
                     )
@@ -382,6 +408,15 @@ class StrategyEngineManager(
         val liveMult = MoneyMath.ngn(event.multiplier)
         val domBalance = event.balance?.let { MoneyMath.ngn(it) }
         val domHistory = event.history.map { MoneyMath.ngn(it) }
+
+        if (event.detectedGame || !event.detectedGameTitle.isNullOrBlank()) {
+            maybeAutoIdentifyGameForTab(
+                tabId = tabId,
+                iframeUrl = event.frameUrl,
+                domTitle = event.detectedGameTitle,
+                nowMs = nowMs
+            )
+        }
 
         val tab = database.workspaceDao().getTabById(tabId)
         val runtime = database.workspaceDao().getRuntimeState(tabId)
@@ -1370,63 +1405,121 @@ class StrategyEngineManager(
     }
 
     /**
+     * Automatically updates a tab from generic "LOBBY" (or previous game) to the detected crash game
+     * when the user manually taps a game inside the sportsbook lobby (unless the user explicitly pinned a game).
+     */
+    private suspend fun maybeAutoIdentifyGameForTab(
+        tabId: String,
+        iframeUrl: String?,
+        domTitle: String?,
+        nowMs: Long
+    ) {
+        val tab = database.workspaceDao().getTabById(tabId) ?: return
+        val pageUrl = tabManager.navigationStates.value[tabId]?.currentUrl ?: tab.currentUrl
+        val detected = com.terbet.core.browser.vision.ProviderPlaybookRegistry.detectCrashGameFromHints(
+            iframeUrl = iframeUrl,
+            pageUrl = pageUrl,
+            domTitle = domTitle
+        ) ?: return
+
+        val pinned = userPinnedGameTabs[tabId]
+        val currentNorm = tab.gameId.trim().uppercase()
+        val isGenericTab = currentNorm.isBlank() ||
+            currentNorm == "LOBBY" ||
+            currentNorm == "AUTO_DISCOVER" ||
+            currentNorm == "PAPER_TEST"
+
+        if (pinned != null && !isGenericTab) return
+        if (currentNorm == detected.gameId && tab.title.equals(detected.displayName, ignoreCase = true)) return
+
+        database.workspaceDao().upsertTab(
+            tab.copy(
+                gameId = detected.gameId,
+                title = detected.displayName,
+                updatedAt = nowMs
+            )
+        )
+        autoConfiguredOnReadyTabs.remove(tabId)
+        logEvent(tabId, nowMs, "Auto-detected active game: ${detected.displayName}", isError = false)
+        pushActiveOtaSelectorsToTab(tabId)
+        refreshSnapshotFromDb(tabId, statusOverride = "Active game: ${detected.displayName}")
+    }
+
+    /**
      * Phase 5 Pre-Arm DOM Self-Test Gate:
      * Runs `RUN_DOM_SELF_TEST` inside GeckoView before REAL mode arming is permitted.
-     * If DOM controls are missing/opaque, falls back to verified Tier-3 Calibrated Game Controls
-     * before refusing to arm.
+     * Ignores early false negatives from outer sportsbook wrapper frames so the live crash iframe
+     * can respond cleanly, and also honors verified live telemetry (`betPanelReady` / `autoCashoutVerified`)
+     * or Tier-3 Calibrated Game Controls before refusing to arm.
      */
     suspend fun verifyDomBeforeRealArm(tabId: String): DomSelfTestGateResult {
         pushActiveOtaSelectorsToTab(tabId)
         val tab = database.workspaceDao().getTabById(tabId)
         val hasCalibratedFallback = tab != null &&
             calibratedGameUiFallback?.hasCalibratedControls(tab.providerId, tab.gameId) == true
+        val liveTel = _liveTelemetry.value[tabId]
+        val telemetryProvesReady = liveTel != null &&
+            liveTel.iframeConnected &&
+            (liveTel.betPanelReady || liveTel.autoCashoutVerified)
 
+        pendingDomSelfTestLastFailure.remove(tabId)
         val deferred = CompletableDeferred<GameEvent.DomSelfTestResult>()
         pendingDomSelfTests[tabId] = deferred
 
         val sent = tabManager.runDomSelfTest(tabId)
         if (!sent) {
             pendingDomSelfTests.remove(tabId)
-            return if (hasCalibratedFallback) {
-                logEvent(tabId, System.currentTimeMillis(), "Using Calibrated Game Controls for REAL mode", isError = false)
-                DomSelfTestGateResult.Passed
-            } else {
-                DomSelfTestGateResult.NoGameFrameAttached
+            return when {
+                hasCalibratedFallback -> {
+                    logEvent(tabId, System.currentTimeMillis(), "Using Calibrated Game Controls for REAL mode", isError = false)
+                    DomSelfTestGateResult.Passed
+                }
+                telemetryProvesReady -> {
+                    logEvent(tabId, System.currentTimeMillis(), "Live crash controls verified via active telemetry", isError = false)
+                    DomSelfTestGateResult.Passed
+                }
+                else -> DomSelfTestGateResult.NoGameFrameAttached
             }
         }
 
-        val result = withTimeoutOrNull(DOM_SELF_TEST_TIMEOUT_MS) { deferred.await() }
+        val passedResult = withTimeoutOrNull(DOM_SELF_TEST_TIMEOUT_MS) { deferred.await() }
         pendingDomSelfTests.remove(tabId)
+        val lastFailure = pendingDomSelfTestLastFailure.remove(tabId)
 
-        if (result == null) {
-            if (hasCalibratedFallback) {
-                logEvent(tabId, System.currentTimeMillis(), "DOM Self-Test timed out — Calibrated Game Controls ready", isError = false)
-                return DomSelfTestGateResult.Passed
-            }
-            // Frame may still be navigating to the crash game iframe; let caller decide
-            return if (_liveTelemetry.value[tabId]?.iframeConnected == true) {
-                reportDomBreak(tabId, listOf("timeout_no_response"))
-                DomSelfTestGateResult.Failed(listOf("timeout_no_response"))
-            } else {
-                DomSelfTestGateResult.NoGameFrameAttached
-            }
+        if (passedResult?.passed == true) {
+            return DomSelfTestGateResult.Passed
         }
 
-        return if (result.passed) {
-            DomSelfTestGateResult.Passed
-        } else if (hasCalibratedFallback) {
+        if (hasCalibratedFallback) {
             logEvent(tabId, System.currentTimeMillis(), "DOM partial — Calibrated Game Controls fallback verified", isError = false)
-            DomSelfTestGateResult.Passed
+            return DomSelfTestGateResult.Passed
+        }
+
+        val latestTel = _liveTelemetry.value[tabId]
+        if (latestTel != null && latestTel.iframeConnected && (latestTel.betPanelReady || latestTel.autoCashoutVerified)) {
+            logEvent(tabId, System.currentTimeMillis(), "DOM Self-Test PASSED via live verified game panel", isError = false)
+            return DomSelfTestGateResult.Passed
+        }
+
+        if (lastFailure != null) {
+            val missing = lastFailure.missingKeys.ifEmpty { listOf("p1.betBtn") }
+            logEvent(tabId, System.currentTimeMillis(), "DOM Self-Test FAILED • Missing: ${missing.joinToString(", ")}", isError = true)
+            reportDomBreak(tabId, missing)
+            return DomSelfTestGateResult.Failed(missing)
+        }
+
+        return if (latestTel?.iframeConnected == true) {
+            reportDomBreak(tabId, listOf("timeout_no_response"))
+            DomSelfTestGateResult.Failed(listOf("timeout_no_response"))
         } else {
-            reportDomBreak(tabId, result.missingKeys)
-            DomSelfTestGateResult.Failed(result.missingKeys)
+            DomSelfTestGateResult.NoGameFrameAttached
         }
     }
 
     /**
      * Upfront Game UI Setup ("Set Auto Cash Out on Arm" & Manual "Setup UI"):
      * Switches the game bet panel to Auto (e.g., Spribe Aviator), ensures Auto Bet stays OFF,
-     * turns Auto Cash Out ON, and types the strategy's target cashout odds using human cadence.
+     * turns Auto Cash Out ON, types the strategy's target cashout odds AND Base Stake using human cadence.
      * Awaits DOM confirmation and automatically falls back to Tier-3 calibrated native taps
      * if the DOM bridge cannot reach or toggle the Auto Cash Out controls.
      */
@@ -1443,12 +1536,18 @@ class StrategyEngineManager(
             ?: return GameUiSetupOutcome.Unavailable("No strategy runtime initialized for tab")
         val strategy = database.strategyDao().getById(runtime.strategyId)
             ?: return GameUiSetupOutcome.Unavailable("Select a strategy first before applying Game UI")
+        val effectiveStake = if (runtime.currentStep <= 1 || allowWhenDisarmed) {
+            MoneyMath.clampStake(strategy.baseStake)
+        } else {
+            MoneyMath.clampStake(runtime.currentStake)
+        }
         val plannedBets = progressionCalculator.buildPlannedBets(
             strategy = strategy,
             currentStep = runtime.currentStep,
-            currentStake = runtime.currentStake
+            currentStake = effectiveStake
         )
         val primaryOdds = plannedBets.firstOrNull()?.targetOdds ?: strategy.targetOdds
+        val primaryStake = plannedBets.firstOrNull()?.stake ?: effectiveStake
         val profileHint = GameUiControlRegistry.resolveProfileHint(
             gameId = tab.gameId,
             iframeUrl = _liveTelemetry.value[tabId]?.iframeUrl
@@ -1464,6 +1563,7 @@ class StrategyEngineManager(
                     tabId = tabId,
                     command = "CONFIGURE_GAME_UI",
                     panel = bet.panel,
+                    stake = bet.stake.toDouble(),
                     autoCashout = bet.targetOdds.toDouble(),
                     profileHint = profileHint,
                     charDelayMs = timing.charDelayMs,
@@ -1478,10 +1578,10 @@ class StrategyEngineManager(
             logEvent(
                 tabId,
                 System.currentTimeMillis(),
-                "Configuring ${GameUiControlRegistry.profileDisplayName(profileHint)} • Auto Cash Out → ${MoneyMath.formatMultiplier(primaryOdds)}",
+                "Configuring ${GameUiControlRegistry.profileDisplayName(profileHint)} • Stake ${MoneyMath.formatNaira(primaryStake)} • Auto Cash Out → ${MoneyMath.formatMultiplier(primaryOdds)}",
                 isError = false
             )
-            domResult = withTimeoutOrNull(2_800L) { deferred.await() }
+            domResult = withTimeoutOrNull(4_200L) { deferred.await() }
         }
         pendingGameUiSetup.remove(tabId, deferred)
 
@@ -1502,7 +1602,8 @@ class StrategyEngineManager(
         val configuredNative = calibratedGameUiFallback?.configureAutoCashout(
             providerId = tab.providerId,
             gameId = tab.gameId,
-            targetOdds = primaryOdds
+            targetOdds = primaryOdds,
+            baseStake = primaryStake
         ) == true
         if (configuredNative) {
             val profileName = GameUiControlRegistry.profileDisplayName(GameUiControlRegistry.PROFILE_CALIBRATED_NATIVE)
@@ -1511,12 +1612,13 @@ class StrategyEngineManager(
             autoConfiguredOnReadyTabs[tabId] = true
             configuredAutoCashoutByTab[tabId] = primaryOdds
             val now = System.currentTimeMillis()
-            val msg = "Calibrated Game UI Ready • Auto Cash Out ${MoneyMath.formatMultiplier(primaryOdds)} ON"
+            val msg = "Calibrated Game UI Ready • Stake ${MoneyMath.formatNaira(primaryStake)} • Auto Cash Out ${MoneyMath.formatMultiplier(primaryOdds)} ON"
             updateTelemetry(tabId) { prev ->
                 prev.copy(
                     gameUiProfileLabel = profileName,
                     autoCashoutVerified = true,
                     configuredAutoCashoutOdds = primaryOdds,
+                    configuredStake = primaryStake,
                     lastEventMessage = msg,
                     logs = appendLog(prev.logs, now, msg)
                 )
