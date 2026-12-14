@@ -12,7 +12,9 @@
   let otaSelectors = null;
   let reconnectTimer = null;
   let activeCalibrationTarget = null;
-  let calibrationClickHandler = null;
+  let calibrationListeners = [];
+  let calibrationOverlayEl = null;
+  let calibrationSuppressUntil = 0;
 
   // Baseline multi-provider crash game CSS selectors (dynamically overridden by APPLY_OTA_SELECTORS from Kotlin)
   const DEFAULT_SELECTORS = {
@@ -852,48 +854,162 @@
   }
 
   // =========================================================================
-  // 1-TAP CALIBRATION MODE (USER TAPS REAL ELEMENT TO SAVE $0 SHORTCUT)
+  // ADVANCED 1-TAP CALIBRATION & LIVE TEST ENGINE (TOUCH + POINTER + RETICLE)
   // =========================================================================
 
-  function stopCalibrationCapture() {
-    if (calibrationClickHandler) {
-      document.removeEventListener("click", calibrationClickHandler, true);
-      calibrationClickHandler = null;
+  function removeCalibrationOverlay() {
+    if (calibrationOverlayEl && calibrationOverlayEl.parentNode) {
+      try { calibrationOverlayEl.parentNode.removeChild(calibrationOverlayEl); } catch (_) {}
     }
+    calibrationOverlayEl = null;
+  }
+
+  function showCalibrationOverlay(targetKey) {
+    removeCalibrationOverlay();
+    try {
+      const overlay = document.createElement("div");
+      overlay.id = "__terbet_cal_frame__";
+      overlay.style.cssText = [
+        "position:fixed",
+        "inset:0",
+        "z-index:2147483645",
+        "pointer-events:none",
+        "border:3px solid rgba(16,185,129,0.92)",
+        "box-shadow:inset 0 0 24px rgba(16,185,129,0.28)",
+        "box-sizing:border-box"
+      ].join(";");
+      document.documentElement.appendChild(overlay);
+      calibrationOverlayEl = overlay;
+    } catch (_) {}
+  }
+
+  function flashTargetReticle(px, py, rect, labelText, colorHex) {
+    try {
+      const color = colorHex || "#10B981";
+      const wrap = document.createElement("div");
+      wrap.style.cssText = "position:fixed;inset:0;z-index:2147483646;pointer-events:none;";
+
+      if (rect && rect.width > 4 && rect.height > 4) {
+        const box = document.createElement("div");
+        box.style.cssText = [
+          "position:fixed",
+          `left:${Math.max(0, rect.left - 3)}px`,
+          `top:${Math.max(0, rect.top - 3)}px`,
+          `width:${Math.max(12, rect.width + 6)}px`,
+          `height:${Math.max(12, rect.height + 6)}px`,
+          `border:3px solid ${color}`,
+          "border-radius:10px",
+          `box-shadow:0 0 18px ${color}88`,
+          "box-sizing:border-box"
+        ].join(";");
+        wrap.appendChild(box);
+      }
+
+      const dot = document.createElement("div");
+      dot.style.cssText = [
+        "position:fixed",
+        `left:${Math.max(6, Math.min(window.innerWidth - 6, px)) - 12}px`,
+        `top:${Math.max(6, Math.min(window.innerHeight - 6, py)) - 12}px`,
+        "width:24px",
+        "height:24px",
+        "border-radius:50%",
+        `border:3px solid ${color}`,
+        `background:${color}33`,
+        "box-sizing:border-box"
+      ].join(";");
+      wrap.appendChild(dot);
+
+      if (labelText) {
+        const badge = document.createElement("div");
+        badge.textContent = labelText;
+        const badgeTop = Math.max(14, Math.min(window.innerHeight - 44, py - 38));
+        const badgeLeft = Math.max(12, Math.min(window.innerWidth - 190, px - 60));
+        badge.style.cssText = [
+          "position:fixed",
+          `left:${badgeLeft}px`,
+          `top:${badgeTop}px`,
+          `background:${color}`,
+          "color:#FFFFFF",
+          "font:700 12px/1.2 -apple-system,BlinkMacSystemFont,sans-serif",
+          "padding:5px 10px",
+          "border-radius:999px",
+          "box-shadow:0 4px 12px rgba(0,0,0,0.45)",
+          "white-space:nowrap"
+        ].join(";");
+        wrap.appendChild(badge);
+      }
+
+      document.documentElement.appendChild(wrap);
+      setTimeout(() => {
+        try { if (wrap.parentNode) wrap.parentNode.removeChild(wrap); } catch (_) {}
+      }, 1350);
+    } catch (_) {}
+  }
+
+  function stopCalibrationCapture() {
+    for (const item of calibrationListeners) {
+      try { document.removeEventListener(item.type, item.fn, true); } catch (_) {}
+    }
+    calibrationListeners = [];
     activeCalibrationTarget = null;
+    removeCalibrationOverlay();
   }
 
   function startCalibrationCapture(targetKey) {
     stopCalibrationCapture();
     activeCalibrationTarget = String(targetKey || "AVIATOR");
-    calibrationClickHandler = (event) => {
+    showCalibrationOverlay(activeCalibrationTarget);
+
+    let capturedOnce = false;
+
+    const suppressEvent = (ev) => {
+      if (Date.now() < calibrationSuppressUntil || activeCalibrationTarget) {
+        try {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+        } catch (_) {}
+      }
+    };
+
+    const captureAtPoint = (clientX, clientY, rawEvent) => {
+      if (capturedOnce || !activeCalibrationTarget) return;
+      capturedOnce = true;
+      calibrationSuppressUntil = Date.now() + 550;
+
       try {
-        event.preventDefault();
-        event.stopImmediatePropagation();
+        rawEvent.preventDefault();
+        rawEvent.stopImmediatePropagation();
       } catch (_) {}
 
-      const rawTarget = event.target;
-      const clickable = (rawTarget && rawTarget.closest)
-        ? (rawTarget.closest("a, button, [role='button'], [class*='game'], [class*='card'], [class*='item'], li") || rawTarget)
-        : rawTarget;
+      const hit = document.elementFromPoint(clientX, clientY) || rawEvent.target;
+      const clickable = (hit && hit.closest)
+        ? (hit.closest("a, button, input, select, [role='button'], [role='option'], [class*='game'], [class*='card'], [class*='item'], [class*='select'], [class*='dropdown'], li") || hit)
+        : hit;
 
-      if (!clickable || clickable.nodeType !== 1) return;
+      if (!clickable || clickable.nodeType !== 1) {
+        stopCalibrationCapture();
+        return;
+      }
 
       const rect = clickable.getBoundingClientRect();
-      const xNorm = Math.round(((rect.left + rect.width / 2) / Math.max(1, window.innerWidth)) * 1000);
-      const yNorm = Math.round(((rect.top + rect.height / 2) / Math.max(1, window.innerHeight)) * 1000);
+      const tapX = Number.isFinite(clientX) && clientX > 0 ? clientX : (rect.left + rect.width / 2);
+      const tapY = Number.isFinite(clientY) && clientY > 0 ? clientY : (rect.top + rect.height / 2);
+      const xNorm = Math.round((tapX / Math.max(1, window.innerWidth)) * 1000);
+      const yNorm = Math.round((tapY / Math.max(1, window.innerHeight)) * 1000);
       const cssSelector = buildStableSelector(clickable);
       const textMatch = extractElementLabel(clickable);
       const savedTargetKey = activeCalibrationTarget;
 
-      // Visual emerald confirmation flash on the calibrated element
-      const prevOutline = clickable.style.outline;
-      clickable.style.outline = "3px solid #10B981";
-      setTimeout(() => {
-        try { clickable.style.outline = prevOutline; } catch (_) {}
-      }, 900);
+      flashTargetReticle(tapX, tapY, rect, `✓ Calibrated ${savedTargetKey.replace(/_/g, " ")}`, "#10B981");
 
-      stopCalibrationCapture();
+      // Keep brief click/touchend suppressor alive so the captured tap never triggers site navigation
+      const cleanupDelay = 450;
+      activeCalibrationTarget = null;
+      removeCalibrationOverlay();
+      setTimeout(() => {
+        stopCalibrationCapture();
+      }, cleanupDelay);
+
       sendNative({
         type: "CALIBRATION_CAPTURED",
         tabId: "session",
@@ -905,7 +1021,35 @@
         timestamp: Date.now()
       });
     };
-    document.addEventListener("click", calibrationClickHandler, true);
+
+    const onPointerDown = (ev) => {
+      if (ev.isPrimary === false) return;
+      captureAtPoint(ev.clientX, ev.clientY, ev);
+    };
+    const onTouchStart = (ev) => {
+      const t = ev.touches && ev.touches[0];
+      if (!t) return;
+      captureAtPoint(t.clientX, t.clientY, ev);
+    };
+    const onClick = (ev) => {
+      if (!capturedOnce) {
+        captureAtPoint(ev.clientX, ev.clientY, ev);
+      } else {
+        suppressEvent(ev);
+      }
+    };
+
+    const regs = [
+      { type: "pointerdown", fn: onPointerDown, opts: { capture: true, passive: false } },
+      { type: "touchstart", fn: onTouchStart, opts: { capture: true, passive: false } },
+      { type: "pointerup", fn: suppressEvent, opts: { capture: true, passive: false } },
+      { type: "touchend", fn: suppressEvent, opts: { capture: true, passive: false } },
+      { type: "click", fn: onClick, opts: { capture: true, passive: false } }
+    ];
+    for (const r of regs) {
+      document.addEventListener(r.type, r.fn, r.opts);
+      calibrationListeners.push({ type: r.type, fn: r.fn });
+    }
   }
 
   function handleCommand(rawMsg) {
@@ -1045,33 +1189,69 @@
         break;
       }
 
+      case "TEST_CALIBRATION":
       case "TAP_LEARNED_FINGERPRINT": {
         if (isIframe) return;
-        let targetEl = findElementByFingerprint(cmd.cssSelector, cmd.textMatch);
-        // Normalized coordinate fallback if saved via calibration
-        if (!targetEl && cmd.xNorm !== undefined && cmd.xNorm !== null && cmd.yNorm !== undefined && cmd.yNorm !== null) {
-          const px = Math.max(0, Math.min(window.innerWidth - 1, Math.round((Number(cmd.xNorm) / 1000) * window.innerWidth)));
-          const py = Math.max(0, Math.min(window.innerHeight - 1, Math.round((Number(cmd.yNorm) / 1000) * window.innerHeight)));
-          const hit = document.elementFromPoint(px, py);
-          if (hit) {
-            targetEl = hit.closest("a, button, [role='button'], [class*='game'], [class*='card'], [class*='item']") || hit;
+        const isTest = cmd.command === "TEST_CALIBRATION";
+        let targetEl = null;
+        let matchMethod = "";
+
+        if (cmd.cssSelector && typeof cmd.cssSelector === "string" && cmd.cssSelector.trim().length > 0) {
+          try {
+            const direct = document.querySelector(cmd.cssSelector);
+            if (direct && isElementVisible(direct)) {
+              targetEl = direct;
+              matchMethod = "CSS";
+            }
+          } catch (_) {}
+        }
+        if (!targetEl && cmd.textMatch && typeof cmd.textMatch === "string" && cmd.textMatch.trim().length > 0) {
+          targetEl = findElementByFingerprint("", cmd.textMatch);
+          if (targetEl) matchMethod = "LABEL";
+        }
+        let fallbackPx = null;
+        let fallbackPy = null;
+        if (cmd.xNorm !== undefined && cmd.xNorm !== null && cmd.yNorm !== undefined && cmd.yNorm !== null) {
+          fallbackPx = Math.max(0, Math.min(window.innerWidth - 1, Math.round((Number(cmd.xNorm) / 1000) * window.innerWidth)));
+          fallbackPy = Math.max(0, Math.min(window.innerHeight - 1, Math.round((Number(cmd.yNorm) / 1000) * window.innerHeight)));
+          if (!targetEl) {
+            const hit = document.elementFromPoint(fallbackPx, fallbackPy);
+            if (hit) {
+              targetEl = hit.closest("a, button, input, select, [role='button'], [role='option'], [class*='game'], [class*='card'], [class*='item'], [class*='select'], [class*='dropdown'], li") || hit;
+              matchMethod = "COORDS";
+            }
           }
         }
+
         if (targetEl) {
           try {
             targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
           } catch (_) {}
+          const rect = targetEl.getBoundingClientRect();
+          const cx = rect.width > 0 ? (rect.left + rect.width / 2) : (fallbackPx || window.innerWidth / 2);
+          const cy = rect.height > 0 ? (rect.top + rect.height / 2) : (fallbackPy || window.innerHeight / 2);
+          if (isTest) {
+            const targetName = (cmd.calibrationTarget || cmd.textMatch || "Target").replace(/_/g, " ");
+            flashTargetReticle(cx, cy, rect, `✓ TEST HIT (${matchMethod}) • ${targetName}`, "#06B6D4");
+          }
           setTimeout(() => {
+            if (targetEl.tagName === "INPUT" || targetEl.tagName === "TEXTAREA") {
+              try { targetEl.focus(); } catch (_) {}
+            }
             dispatchHumanClick(targetEl);
+            const label = extractElementLabel(targetEl) || cmd.textMatch || cmd.cssSelector || "";
             sendNative({
               type: "FINGERPRINT_TAP_RESULT",
               tabId: "session",
               found: true,
-              selector: cmd.cssSelector || buildStableSelector(targetEl),
+              selector: `${matchMethod}: ${label || buildStableSelector(targetEl)}`,
               timestamp: Date.now()
             });
-          }, gaussianDelayMs(160, 320));
+          }, isTest ? 280 : gaussianDelayMs(160, 320));
         } else {
+          if (isTest && fallbackPx !== null && fallbackPy !== null) {
+            flashTargetReticle(fallbackPx, fallbackPy, null, "✗ Not found here", "#EF4444");
+          }
           sendNative({
             type: "FINGERPRINT_TAP_RESULT",
             tabId: "session",
@@ -1144,16 +1324,47 @@
     if (el.id && /^[A-Za-z][A-Za-z0-9_-]{1,48}$/.test(el.id)) {
       return `#${el.id}`;
     }
-    const testId = el.getAttribute && el.getAttribute("data-testid");
-    if (testId) return `[data-testid="${testId.replace(/"/g, '\\"')}"]`;
+    const uniqueAttrs = ["data-testid", "data-game-id", "data-game", "data-id", "name", "placeholder"];
+    for (const attr of uniqueAttrs) {
+      const val = el.getAttribute && el.getAttribute(attr);
+      if (val && val.length > 0 && val.length < 96) {
+        const candidate = `${el.tagName.toLowerCase()}[${attr}="${val.replace(/"/g, '\\"')}"]`;
+        try {
+          if (document.querySelectorAll(candidate).length === 1) return candidate;
+        } catch (_) {}
+      }
+    }
     const href = el.getAttribute && el.getAttribute("href");
     if (el.tagName === "A" && href && href.length < 120) {
-      return `a[href="${href.replace(/"/g, '\\"')}"]`;
+      const candidate = `a[href="${href.replace(/"/g, '\\"')}"]`;
+      try {
+        if (document.querySelectorAll(candidate).length === 1) return candidate;
+      } catch (_) {}
     }
+    // Check unique child image alt or src filename (very reliable for Football.com game artwork tiles)
+    const img = el.tagName === "IMG" ? el : (el.querySelector && el.querySelector("img"));
+    if (img) {
+      const alt = (img.getAttribute("alt") || "").trim();
+      if (alt.length >= 3 && alt.length < 64) {
+        const imgSel = `img[alt="${alt.replace(/"/g, '\\"')}"]`;
+        try {
+          if (document.querySelectorAll(imgSel).length === 1) return imgSel;
+        } catch (_) {}
+      }
+      const src = (img.getAttribute("src") || "").trim();
+      const filePart = src.split("?")[0].split("/").pop() || "";
+      if (filePart.length >= 5 && filePart.length < 72 && /^[A-Za-z0-9._-]+$/.test(filePart)) {
+        const imgSrcSel = `img[src*="${filePart}"]`;
+        try {
+          if (document.querySelectorAll(imgSrcSel).length === 1) return imgSrcSel;
+        } catch (_) {}
+      }
+    }
+
     const parts = [];
     let current = el;
     let depth = 0;
-    while (current && current.nodeType === 1 && depth < 4 && current !== document.body) {
+    while (current && current.nodeType === 1 && depth < 5 && current !== document.body) {
       let part = current.tagName.toLowerCase();
       if (current.classList && current.classList.length > 0) {
         const safeClasses = Array.from(current.classList)
@@ -1163,8 +1374,21 @@
           part += "." + safeClasses.join(".");
         }
       }
+      // Disambiguate identical sibling cards (e.g. Top 10 game tiles on Football.com) via :nth-of-type
+      const parent = current.parentElement;
+      if (parent) {
+        const sameTagSiblings = Array.from(parent.children).filter((c) => c.tagName === current.tagName);
+        if (sameTagSiblings.length > 1) {
+          const idx = sameTagSiblings.indexOf(current) + 1;
+          if (idx > 0) part += `:nth-of-type(${idx})`;
+        }
+      }
       parts.unshift(part);
-      current = current.parentElement;
+      const candidate = parts.join(" > ");
+      try {
+        if (document.querySelectorAll(candidate).length === 1) return candidate;
+      } catch (_) {}
+      current = parent;
       depth++;
     }
     return parts.join(" > ");

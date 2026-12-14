@@ -498,6 +498,9 @@ private fun TerBetRootHost(
                         onDismissVisionBanner = viewModel::dismissVisionBanner,
                         onStartCalibration = viewModel::startBrowserCalibration,
                         onCancelCalibration = viewModel::cancelBrowserCalibration,
+                        onTestCalibration = viewModel::testCalibratedTarget,
+                        onDeleteCalibration = viewModel::deleteCalibratedTarget,
+                        onClearCalibrationFeedback = viewModel::clearCalibrationTestFeedback,
                         onResumeMission = viewModel::resumeAutonomousMission,
                         onCancelMission = viewModel::cancelAutonomousMission,
                         onDismissMissionBanner = viewModel::dismissMissionBanner

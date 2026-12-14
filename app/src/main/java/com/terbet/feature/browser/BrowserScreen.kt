@@ -33,7 +33,9 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Lock
@@ -125,6 +127,9 @@ fun BrowserScreen(
     onDismissVisionBanner: () -> Unit = {},
     onStartCalibration: (String) -> Unit = {},
     onCancelCalibration: () -> Unit = {},
+    onTestCalibration: (providerId: String, targetKey: String) -> Unit = { _, _ -> },
+    onDeleteCalibration: (providerId: String, targetKey: String) -> Unit = { _, _ -> },
+    onClearCalibrationFeedback: () -> Unit = {},
     onResumeMission: () -> Unit = {},
     onCancelMission: () -> Unit = {},
     onDismissMissionBanner: () -> Unit = {}
@@ -154,11 +159,15 @@ fun BrowserScreen(
 
     val displayUrl = navSnapshot.currentUrl.ifBlank { activeTab?.currentUrl ?: activeSite?.baseUrl ?: "https://www.football.com/ng/games" }
     var urlInput by remember(activeTab?.tabId) { mutableStateOf(displayUrl) }
-    var hudExpanded by remember { mutableStateOf(false) }
+    var hudMode by remember { mutableStateOf(BotHudMode.COMPACT) }
+    val hudExpanded = hudMode == BotHudMode.EXPANDED
     var strategyMenuExpanded by remember { mutableStateOf(false) }
     var showTargetPickerDialog by remember { mutableStateOf(false) }
     var showAddGameTabDialog by remember { mutableStateOf(false) }
     var showCalibrationPickerDialog by remember { mutableStateOf(false) }
+    val providerCalibrations = remember(state.calibratedFingerprints, activeProviderId) {
+        state.calibratedFingerprints.filter { it.providerId.equals(activeProviderId, ignoreCase = true) }
+    }
 
     LaunchedEffect(displayUrl) {
         urlInput = displayUrl
@@ -379,68 +388,6 @@ fun BrowserScreen(
                         else -> PillTone.NEUTRAL
                     }
                 )
-                if (!iframeAttached && activeTab != null) {
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = ext.profitEmerald.copy(alpha = 0.16f),
-                        border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.55f)),
-                        modifier = Modifier
-                            .clickable(onClick = onLaunchVisionNavigator)
-                            .testTag("browser_vision_autofind_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.AutoAwesome,
-                                contentDescription = "Auto-Find Game Lobby",
-                                tint = ext.profitEmerald,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = "Auto-Find",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = ext.profitEmerald
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    val calibrating = state.activeCalibrationTarget != null
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (calibrating) ext.profitEmerald else ext.surfaceInput,
-                        border = BorderStroke(
-                            1.dp,
-                            if (calibrating) ext.profitEmerald else ext.borderSubtle
-                        ),
-                        modifier = Modifier
-                            .clickable {
-                                if (calibrating) onCancelCalibration() else showCalibrationPickerDialog = true
-                            }
-                            .testTag("browser_calibrate_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.TrackChanges,
-                                contentDescription = "Calibrate lobby tap shortcut",
-                                tint = if (calibrating) Color.White else ext.textPrimary,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = if (calibrating) "Done" else "Calibrate",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = if (calibrating) Color.White else ext.textPrimary
-                            )
-                        }
-                    }
-                }
                 IconButton(
                     onClick = onReload,
                     modifier = Modifier.size(36.dp).testTag("browser_reload_button")
@@ -451,6 +398,140 @@ fun BrowserScreen(
                         tint = ext.textPrimary,
                         modifier = Modifier.size(18.dp)
                     )
+                }
+            }
+        }
+
+        // 2b. Dedicated Non-Wrapping Smart Tools Bar (Auto-Find, Advanced Calibrator, Live Calibration Count)
+        if (activeTab != null) {
+            val calibrating = state.activeCalibrationTarget != null
+            val savedCount = providerCalibrations.size
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (!iframeAttached) {
+                    Surface(
+                        shape = RoundedCornerShape(9.dp),
+                        color = ext.profitEmerald.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .clickable(onClick = onLaunchVisionNavigator)
+                            .testTag("browser_vision_autofind_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = "Auto-Find Game Lobby",
+                                tint = ext.profitEmerald,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Auto-Find",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = ext.profitEmerald,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(9.dp),
+                    color = when {
+                        calibrating -> ext.profitEmerald
+                        savedCount > 0 -> ext.profitEmerald.copy(alpha = 0.14f)
+                        else -> MaterialTheme.colorScheme.surface
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        when {
+                            calibrating -> ext.profitEmerald
+                            savedCount > 0 -> ext.profitEmerald.copy(alpha = 0.6f)
+                            else -> ext.borderSubtle
+                        }
+                    ),
+                    modifier = Modifier
+                        .clickable {
+                            if (calibrating) onCancelCalibration() else showCalibrationPickerDialog = true
+                        }
+                        .testTag("browser_calibrate_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (savedCount > 0 && !calibrating) Icons.Filled.CheckCircle else Icons.Filled.TrackChanges,
+                            contentDescription = "Open Page Calibrator",
+                            tint = when {
+                                calibrating -> Color.White
+                                savedCount > 0 -> ext.profitEmerald
+                                else -> ext.textPrimary
+                            },
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = when {
+                                calibrating -> "Cancel Tap"
+                                savedCount > 0 -> "Calibrator ($savedCount)"
+                                else -> "Calibrator"
+                            },
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = when {
+                                calibrating -> Color.White
+                                savedCount > 0 -> ext.profitEmerald
+                                else -> ext.textPrimary
+                            },
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                // Quick 1-tap test chip for the most recently calibrated item when on lobby
+                if (!iframeAttached && !calibrating && providerCalibrations.isNotEmpty()) {
+                    val primaryCal = providerCalibrations.firstOrNull { it.gameId.equals("AVIATOR", true) }
+                        ?: providerCalibrations.first()
+                    val primaryTitle = HybridLobbyNavigator.prettyGameTitle(primaryCal.gameId)
+                    Surface(
+                        shape = RoundedCornerShape(9.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, ext.borderSubtle),
+                        modifier = Modifier
+                            .clickable { onTestCalibration(activeProviderId, primaryCal.gameId) }
+                            .testTag("browser_quick_test_calibration_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PlayArrow,
+                                contentDescription = "Test calibrated $primaryTitle",
+                                tint = ext.profitEmerald,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Test $primaryTitle",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ext.textPrimary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -856,7 +937,72 @@ fun BrowserScreen(
                     }
                 }
 
-                // 4. Collapsible Floating Bot HUD Overlay (unobtrusive when collapsed so user can log in & play freely)
+                // 4. 3-State Floating Bot HUD Overlay:
+                //    MINIMIZED (tiny floating icon above site nav bar) -> COMPACT (normal bar) -> EXPANDED (full controls)
+                if (hudMode == BotHudMode.MINIMIZED) {
+                    val badgeBorder = when {
+                        isDesyncPaused -> ext.dangerCrimson
+                        isBotRunning -> ext.profitEmerald
+                        else -> ext.borderSubtle
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                        border = BorderStroke(1.5.dp, badgeBorder),
+                        shadowElevation = 6.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 12.dp, bottom = 62.dp)
+                            .clickable { hudMode = BotHudMode.COMPACT }
+                            .testTag("hud_minimized_bubble")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(
+                                horizontal = if (isBotRunning && telemetry.liveMultiplier != null) 12.dp else 13.dp,
+                                vertical = 12.dp
+                            ),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box {
+                                Icon(
+                                    imageVector = Icons.Filled.SmartToy,
+                                    contentDescription = "Restore Bot HUD",
+                                    tint = when {
+                                        isDesyncPaused -> ext.dangerCrimson
+                                        isBotRunning -> ext.profitEmerald
+                                        else -> ext.textPrimary
+                                    },
+                                    modifier = Modifier.size(24.dp)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                isDesyncPaused -> ext.dangerCrimson
+                                                isBotRunning -> ext.profitEmerald
+                                                else -> ext.textSecondary
+                                            }
+                                        )
+                                )
+                            }
+                            if (isBotRunning && telemetry.liveMultiplier != null) {
+                                Text(
+                                    text = MoneyMath.formatMultiplier(telemetry.liveMultiplier),
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    color = if (telemetry.phase == "CRASHED") ext.dangerCrimson else ext.profitEmerald,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                } else {
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -880,7 +1026,13 @@ fun BrowserScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .clickable { hudExpanded = !hudExpanded }
+                                    .clickable {
+                                        hudMode = if (hudMode == BotHudMode.EXPANDED) {
+                                            BotHudMode.COMPACT
+                                        } else {
+                                            BotHudMode.EXPANDED
+                                        }
+                                    }
                                     .testTag("hud_expand_toggle")
                             ) {
                                 Icon(
@@ -958,8 +1110,8 @@ fun BrowserScreen(
                                     Spacer(modifier = Modifier.width(3.dp))
                                     Text(if (isBotRunning) "Pause" else "Arm", style = MaterialTheme.typography.labelMedium)
                                 }
-                                Spacer(modifier = Modifier.width(6.dp))
                                 if (anyBotRunning) {
+                                    Spacer(modifier = Modifier.width(6.dp))
                                     Button(
                                         onClick = onEmergencyStop,
                                         colors = ButtonDefaults.buttonColors(
@@ -972,21 +1124,26 @@ fun BrowserScreen(
                                     ) {
                                         Text("STOP", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
                                     }
-                                } else {
-                                    OutlinedButton(
-                                        onClick = {},
-                                        enabled = false,
-                                        shape = RoundedCornerShape(10.dp),
-                                        border = BorderStroke(1.dp, ext.borderSubtle),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        modifier = Modifier.height(38.dp).testTag("hud_compact_stopped_badge")
-                                    ) {
-                                        Text(
-                                            text = "Stopped",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = ext.textSecondary
-                                        )
-                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = ext.surfaceInput,
+                                border = BorderStroke(1.dp, ext.borderSubtle),
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clickable { hudMode = BotHudMode.MINIMIZED }
+                                    .testTag("hud_minimize_button")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Filled.CloseFullscreen,
+                                        contentDescription = "Minimize bot panel to floating icon",
+                                        tint = ext.textSecondary,
+                                        modifier = Modifier.size(17.dp)
+                                    )
                                 }
                             }
                         }
@@ -1442,6 +1599,7 @@ fun BrowserScreen(
                     }
                 }
                 }
+                }
             }
         }
     }
@@ -1668,81 +1826,24 @@ fun BrowserScreen(
     }
 
     if (showCalibrationPickerDialog) {
-        val calibrationChoices = listOf(
-            Triple("AVIATOR", "Aviator", "Primary crash game tile on Football.com"),
-            Triple("SUPER_HERO", "Super Hero", "Secondary crash game tile"),
-            Triple("SUPER_JET", "Super Jet", "Tertiary crash game tile"),
-            Triple("CRASH_MENU", "Crash Category Menu", "Category dropdown or Crash menu item")
-        )
-        AlertDialog(
-            onDismissRequest = { showCalibrationPickerDialog = false },
-            title = {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.TrackChanges,
-                        contentDescription = null,
-                        tint = ext.profitEmerald,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text("1-Tap Page Calibrate")
-                }
-            },
-            text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "Choose an item below, then tap it once on the Football.com page. TerBet remembers its exact selector and coordinates for $0 instant clicks.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ext.textSecondary
-                    )
-                    calibrationChoices.forEach { (key, title, subtitle) ->
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = ext.surfaceInput,
-                            border = BorderStroke(1.dp, ext.borderSubtle),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    showCalibrationPickerDialog = false
-                                    onStartCalibration(key)
-                                }
-                                .testTag("calibrate_pick_${key.lowercase()}")
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Text(
-                                    text = title,
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                    color = ext.textPrimary
-                                )
-                                Text(
-                                    text = subtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = ext.textSecondary
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(
-                    onClick = { showCalibrationPickerDialog = false },
-                    modifier = Modifier.testTag("calibrate_dialog_cancel")
-                ) {
-                    Text("Close")
-                }
-            }
+        BrowserCalibratorDialog(
+            providerId = activeProviderId,
+            providerDisplayName = activeSite?.displayName ?: activeProviderId,
+            calibratedEntries = providerCalibrations,
+            testFeedback = state.calibrationTestFeedback,
+            onStartCalibration = onStartCalibration,
+            onTestCalibration = onTestCalibration,
+            onDeleteCalibration = onDeleteCalibration,
+            onDismissFeedback = onClearCalibrationFeedback,
+            onDismiss = { showCalibrationPickerDialog = false }
         )
     }
+}
+
+private enum class BotHudMode {
+    MINIMIZED,
+    COMPACT,
+    EXPANDED
 }
 
 @Composable

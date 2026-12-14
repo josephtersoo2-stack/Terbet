@@ -345,6 +345,9 @@ interface OtaSelectorDao {
 
 @Dao
 interface DomLobbyFingerprintDao {
+    @Query("SELECT * FROM dom_lobby_fingerprints ORDER BY last_verified_at DESC")
+    fun observeAllFingerprints(): Flow<List<DomLobbyFingerprintEntity>>
+
     @Query("SELECT * FROM dom_lobby_fingerprints WHERE provider_id = :providerId AND game_id = :gameId LIMIT 1")
     suspend fun getFingerprint(providerId: String, gameId: String): DomLobbyFingerprintEntity?
 

@@ -549,7 +549,8 @@ class HybridLobbyNavigator(
                 "AVIATOR" -> "Aviator"
                 "SUPER_HERO" -> "Super Hero"
                 "SUPER_JET" -> "Super Jet"
-                "CRASH_MENU" -> "Crash Menu"
+                "CRASH_MENU" -> "Crash Category Menu"
+                "SEARCH_INPUT" -> "Search Games Box"
                 else -> gameId.replace('_', ' ')
                     .lowercase()
                     .split(' ')
