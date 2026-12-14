@@ -16,6 +16,7 @@ import com.terbet.core.browser.vision.GeckoFrameCapturer
 import com.terbet.core.browser.vision.HybridLobbyNavigator
 import com.terbet.core.browser.vision.LobbyBridgeClient
 import com.terbet.core.browser.vision.RoomFingerprintStore
+import com.terbet.core.browser.vision.TabPageController
 import com.terbet.core.database.TerBetDatabase
 import com.terbet.core.database.TerBetDatabaseSeeder
 import com.terbet.core.datastore.AppPreferencesRepository
@@ -54,6 +55,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 
 class TerBetAppContainer(private val application: Application) {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -169,6 +171,25 @@ class TerBetAppContainer(private val application: Application) {
                     title = "TerBet Action Required ($blocker)",
                     body = reason
                 )
+            },
+            navOrderOverridesProvider = {
+                preferencesRepository.getSnapshot().providerNavOrderOverrides
+            },
+            tabPageController = object : TabPageController {
+                override fun getCurrentUrl(tabId: String): String? =
+                    tabManager.navigationStates.value[tabId]?.currentUrl
+
+                override fun isTabLoading(tabId: String): Boolean =
+                    tabManager.navigationStates.value[tabId]?.isLoading == true
+
+                override fun getLoadingProgress(tabId: String): Int =
+                    tabManager.navigationStates.value[tabId]?.loadingProgress ?: 0
+
+                override suspend fun loadUrl(tabId: String, url: String) {
+                    withContext(Dispatchers.Main) {
+                        tabManager.loadUrl(tabId, url)
+                    }
+                }
             }
         )
     }
@@ -232,6 +253,11 @@ class TerBetApplication : Application() {
                 val deviceUuid = container.preferencesRepository.getOrCreateDeviceUuid()
                 container.tokenVault.setDeviceUuidIfEmpty(deviceUuid)
                 TerBetDatabaseSeeder.seedIfEmpty(container.database)
+                // One-time automatic cleanup of legacy v1 calibration rows so stale points never hijack v2 runs
+                if (!container.preferencesRepository.isCalibrationV2Purged()) {
+                    container.database.domFingerprintDao().deleteAll()
+                    container.preferencesRepository.markCalibrationV2Purged()
+                }
                 // Roll over any expired WAT Daily/Weekly/Monthly targets before live telemetry arrives
                 container.targetPortfolioManager.ensureTimeframeRollover()
                 // Boot live Strategy Engine collector & TabHeartbeatWatchdog so GeckoView events are processed immediately

@@ -113,8 +113,7 @@ fun NavigationOrderDialog(
             .map { ProviderPlaybookRegistry.normalizeGameId(it.gameId) }
             .toSet()
     }
-    val hasSearchBox = ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX in providerCalKeys ||
-        ProviderPlaybookRegistry.ANCHOR_LEGACY_SEARCH_GAMES in providerCalKeys
+    val hasSearchBox = ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX in providerCalKeys
     val hasFirstResult = ProviderPlaybookRegistry.ANCHOR_SEARCH_FIRST_RESULT in providerCalKeys
     val searchReady = hasSearchBox && hasFirstResult
 

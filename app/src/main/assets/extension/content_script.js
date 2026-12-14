@@ -11,10 +11,26 @@
   let lastStateHash = "";
   let otaSelectors = null;
   let reconnectTimer = null;
-  let activeCalibrationTarget = null;
-  let calibrationListeners = [];
-  let calibrationOverlayEl = null;
-  let calibrationSuppressUntil = 0;
+  let lastDomMutationTs = Date.now();
+
+  if (!isIframe && typeof MutationObserver !== "undefined") {
+    try {
+      const readinessObserver = new MutationObserver(() => {
+        lastDomMutationTs = Date.now();
+      });
+      const attachObserver = () => {
+        if (document.documentElement) {
+          readinessObserver.observe(document.documentElement, {
+            childList: true,
+            subtree: true,
+            attributes: false
+          });
+        }
+      };
+      if (document.documentElement) attachObserver();
+      else document.addEventListener("DOMContentLoaded", attachObserver, { once: true });
+    } catch (_) {}
+  }
 
   // Baseline multi-provider crash game CSS selectors (dynamically overridden by APPLY_OTA_SELECTORS from Kotlin)
   const DEFAULT_SELECTORS = {
@@ -854,32 +870,175 @@
   }
 
   // =========================================================================
-  // ADVANCED 1-TAP CALIBRATION & LIVE TEST ENGINE (TOUCH + POINTER + RETICLE)
+  // PAGE READINESS INSPECTION, HUMANIZED TYPING & RETICLE FEEDBACK
   // =========================================================================
 
-  function removeCalibrationOverlay() {
-    if (calibrationOverlayEl && calibrationOverlayEl.parentNode) {
-      try { calibrationOverlayEl.parentNode.removeChild(calibrationOverlayEl); } catch (_) {}
-    }
-    calibrationOverlayEl = null;
+  function hasBlockingLoadingOverlay() {
+    try {
+      const selectors = [
+        "[aria-busy='true']",
+        "[class*='page-loading']",
+        "[class*='full-loading']",
+        "[class*='splash']",
+        "[class*='loading-mask']",
+        "[class*='loader-overlay']",
+        "[class*='skeleton']",
+        ".loading-spinner",
+        ".spinner-overlay"
+      ];
+      for (const sel of selectors) {
+        const nodes = document.querySelectorAll(sel);
+        for (const node of nodes) {
+          if (!isElementVisible(node)) continue;
+          const rect = node.getBoundingClientRect();
+          if (rect.width >= 48 && rect.height >= 48) {
+            return true;
+          }
+        }
+      }
+    } catch (_) {}
+    return false;
   }
 
-  function showCalibrationOverlay(targetKey) {
-    removeCalibrationOverlay();
+  function countVisibleLobbyGameTiles() {
     try {
-      const overlay = document.createElement("div");
-      overlay.id = "__terbet_cal_frame__";
-      overlay.style.cssText = [
-        "position:fixed",
-        "inset:0",
-        "z-index:2147483645",
-        "pointer-events:none",
-        "border:3px solid rgba(16,185,129,0.92)",
-        "box-shadow:inset 0 0 24px rgba(16,185,129,0.28)",
-        "box-sizing:border-box"
-      ].join(";");
-      document.documentElement.appendChild(overlay);
-      calibrationOverlayEl = overlay;
+      const nodes = document.querySelectorAll(
+        "a, button, [role='button'], [class*='game'], [class*='card'], [class*='tile'], [class*='item'], img"
+      );
+      let count = 0;
+      for (const node of nodes) {
+        if (!isElementVisible(node)) continue;
+        const rect = node.getBoundingClientRect();
+        if (rect.width >= 56 && rect.height >= 56 && rect.top >= 70 && rect.width <= window.innerWidth * 0.9) {
+          count++;
+          if (count >= 25) break;
+        }
+      }
+      return count;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function isSearchInputCurrentlyFocused() {
+    try {
+      const active = document.activeElement;
+      return Boolean(active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA") && isElementVisible(active));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function emitPageReadyStatus() {
+    const readyState = String(document.readyState || "loading");
+    const blocking = hasBlockingLoadingOverlay();
+    const quietMs = Date.now() - lastDomMutationTs;
+    const domSettled = quietMs >= 420;
+    const bodyHasContent = Boolean(document.body && (document.body.innerText || "").trim().length > 20);
+    const ready = readyState === "complete" && !blocking && domSettled && bodyHasContent;
+    sendNative({
+      type: "PAGE_READY_STATUS",
+      tabId: "session",
+      ready: ready,
+      readyState: readyState,
+      hasBlockingSpinner: blocking,
+      domSettled: domSettled,
+      url: String(window.location.href || ""),
+      searchInputFocused: isSearchInputCurrentlyFocused(),
+      searchResultsCount: countVisibleLobbyGameTiles(),
+      timestamp: Date.now()
+    });
+  }
+
+  async function typeTextHumanLike(el, query, humanPace, baseCharDelayMs) {
+    try {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    } catch (_) {}
+    try {
+      dispatchHumanClick(el);
+      el.focus();
+    } catch (_) {}
+
+    const useHumanPace = humanPace !== false;
+    const delayBase = Number.isFinite(Number(baseCharDelayMs)) && Number(baseCharDelayMs) > 0
+      ? Number(baseCharDelayMs)
+      : (useHumanPace ? 125 : 15);
+
+    // Clear any prior text naturally
+    setInputValue(el, "");
+    await sleepMs(useHumanPace ? gaussianDelayMs(180, 320) : 20);
+
+    const proto = el.tagName === "TEXTAREA"
+      ? window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype
+      : window.HTMLInputElement && window.HTMLInputElement.prototype;
+    const valueSetter = proto && Object.getOwnPropertyDescriptor(proto, "value")
+      ? Object.getOwnPropertyDescriptor(proto, "value").set
+      : null;
+
+    let currentText = "";
+    for (let i = 0; i < query.length; i++) {
+      const ch = query[i];
+      const keyCode = ch.toUpperCase().charCodeAt(0);
+      try {
+        el.focus();
+        el.dispatchEvent(new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          key: ch,
+          keyCode: keyCode,
+          which: keyCode
+        }));
+        el.dispatchEvent(new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          data: ch,
+          inputType: "insertText"
+        }));
+      } catch (_) {}
+
+      currentText += ch;
+      try {
+        if (valueSetter) {
+          valueSetter.call(el, currentText);
+        } else {
+          el.value = currentText;
+        }
+      } catch (_) {
+        el.value = currentText;
+      }
+
+      try {
+        el.dispatchEvent(new InputEvent("input", {
+          bubbles: true,
+          data: ch,
+          inputType: "insertText"
+        }));
+      } catch (_) {
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      try {
+        el.dispatchEvent(new KeyboardEvent("keyup", {
+          bubbles: true,
+          key: ch,
+          keyCode: keyCode,
+          which: keyCode
+        }));
+      } catch (_) {}
+
+      if (useHumanPace) {
+        const minPause = ch === " " ? Math.round(delayBase * 1.45) : Math.round(delayBase * 0.72);
+        const maxPause = ch === " " ? Math.round(delayBase * 2.15) : Math.round(delayBase * 1.38);
+        await sleepMs(gaussianDelayMs(minPause, maxPause));
+      } else {
+        await sleepMs(delayBase);
+      }
+    }
+
+    try {
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      await sleepMs(useHumanPace ? gaussianDelayMs(240, 380) : 25);
+      el.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter", code: "Enter", keyCode: 13 }));
+      el.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, key: "Enter", code: "Enter", keyCode: 13 }));
     } catch (_) {}
   }
 
@@ -944,112 +1103,6 @@
         try { if (wrap.parentNode) wrap.parentNode.removeChild(wrap); } catch (_) {}
       }, 1350);
     } catch (_) {}
-  }
-
-  function stopCalibrationCapture() {
-    for (const item of calibrationListeners) {
-      try { document.removeEventListener(item.type, item.fn, true); } catch (_) {}
-    }
-    calibrationListeners = [];
-    activeCalibrationTarget = null;
-    removeCalibrationOverlay();
-  }
-
-  function startCalibrationCapture(targetKey) {
-    stopCalibrationCapture();
-    activeCalibrationTarget = String(targetKey || "AVIATOR");
-    showCalibrationOverlay(activeCalibrationTarget);
-
-    let capturedOnce = false;
-
-    const suppressEvent = (ev) => {
-      if (Date.now() < calibrationSuppressUntil || activeCalibrationTarget) {
-        try {
-          ev.preventDefault();
-          ev.stopImmediatePropagation();
-        } catch (_) {}
-      }
-    };
-
-    const captureAtPoint = (clientX, clientY, rawEvent) => {
-      if (capturedOnce || !activeCalibrationTarget) return;
-      capturedOnce = true;
-      calibrationSuppressUntil = Date.now() + 550;
-
-      try {
-        rawEvent.preventDefault();
-        rawEvent.stopImmediatePropagation();
-      } catch (_) {}
-
-      const hit = document.elementFromPoint(clientX, clientY) || rawEvent.target;
-      const clickable = (hit && hit.closest)
-        ? (hit.closest("a, button, input, select, [role='button'], [role='option'], [class*='game'], [class*='card'], [class*='item'], [class*='select'], [class*='dropdown'], li") || hit)
-        : hit;
-
-      if (!clickable || clickable.nodeType !== 1) {
-        stopCalibrationCapture();
-        return;
-      }
-
-      const rect = clickable.getBoundingClientRect();
-      const tapX = Number.isFinite(clientX) && clientX > 0 ? clientX : (rect.left + rect.width / 2);
-      const tapY = Number.isFinite(clientY) && clientY > 0 ? clientY : (rect.top + rect.height / 2);
-      const xNorm = Math.round((tapX / Math.max(1, window.innerWidth)) * 1000);
-      const yNorm = Math.round((tapY / Math.max(1, window.innerHeight)) * 1000);
-      const cssSelector = buildStableSelector(clickable);
-      const textMatch = extractElementLabel(clickable);
-      const savedTargetKey = activeCalibrationTarget;
-
-      flashTargetReticle(tapX, tapY, rect, `✓ Calibrated ${savedTargetKey.replace(/_/g, " ")}`, "#10B981");
-
-      // Keep brief click/touchend suppressor alive so the captured tap never triggers site navigation
-      const cleanupDelay = 450;
-      activeCalibrationTarget = null;
-      removeCalibrationOverlay();
-      setTimeout(() => {
-        stopCalibrationCapture();
-      }, cleanupDelay);
-
-      sendNative({
-        type: "CALIBRATION_CAPTURED",
-        tabId: "session",
-        targetKey: savedTargetKey,
-        cssSelector: cssSelector,
-        textMatch: textMatch,
-        xNorm: Math.max(0, Math.min(1000, xNorm)),
-        yNorm: Math.max(0, Math.min(1000, yNorm)),
-        timestamp: Date.now()
-      });
-    };
-
-    const onPointerDown = (ev) => {
-      if (ev.isPrimary === false) return;
-      captureAtPoint(ev.clientX, ev.clientY, ev);
-    };
-    const onTouchStart = (ev) => {
-      const t = ev.touches && ev.touches[0];
-      if (!t) return;
-      captureAtPoint(t.clientX, t.clientY, ev);
-    };
-    const onClick = (ev) => {
-      if (!capturedOnce) {
-        captureAtPoint(ev.clientX, ev.clientY, ev);
-      } else {
-        suppressEvent(ev);
-      }
-    };
-
-    const regs = [
-      { type: "pointerdown", fn: onPointerDown, opts: { capture: true, passive: false } },
-      { type: "touchstart", fn: onTouchStart, opts: { capture: true, passive: false } },
-      { type: "pointerup", fn: suppressEvent, opts: { capture: true, passive: false } },
-      { type: "touchend", fn: suppressEvent, opts: { capture: true, passive: false } },
-      { type: "click", fn: onClick, opts: { capture: true, passive: false } }
-    ];
-    for (const r of regs) {
-      document.addEventListener(r.type, r.fn, r.opts);
-      calibrationListeners.push({ type: r.type, fn: r.fn });
-    }
   }
 
   function handleCommand(rawMsg) {
@@ -1177,15 +1230,9 @@
         break;
       }
 
-      case "START_CALIBRATION": {
+      case "CHECK_PAGE_READY": {
         if (isIframe) return;
-        startCalibrationCapture(cmd.calibrationTarget || "AVIATOR");
-        break;
-      }
-
-      case "STOP_CALIBRATION": {
-        if (isIframe) return;
-        stopCalibrationCapture();
+        emitPageReadyStatus();
         break;
       }
 
@@ -1217,46 +1264,55 @@
       case "TYPE_SEARCH_QUERY": {
         if (isIframe) return;
         const query = String(cmd.textToType || "").trim();
+        const useHumanPace = cmd.humanPace !== false;
+        const charDelayMs = cmd.charDelayMs;
+
+        const resolveInputFromNode = (node) => {
+          if (!node || node.nodeType !== 1) return null;
+          if ((node.tagName === "INPUT" || node.tagName === "TEXTAREA") && isElementVisible(node)) {
+            return node;
+          }
+          const closestInput = node.closest && node.closest("input, textarea");
+          if (closestInput && isElementVisible(closestInput)) return closestInput;
+          const nestedInput = node.querySelector && node.querySelector("input, textarea");
+          if (nestedInput && isElementVisible(nestedInput)) return nestedInput;
+          return null;
+        };
+
         const locateSearchInput = () => {
           const active = document.activeElement;
           if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA") && isElementVisible(active)) {
             return active;
           }
-          if (cmd.cssSelector && typeof cmd.cssSelector === "string" && cmd.cssSelector.trim().length > 0) {
-            try {
-              const candidate = document.querySelector(cmd.cssSelector);
-              if (candidate) {
-                const resolved = (candidate.tagName === "INPUT" || candidate.tagName === "TEXTAREA")
-                  ? candidate
-                  : candidate.querySelector("input, textarea");
-                if (resolved && isElementVisible(resolved)) return resolved;
-              }
-            } catch (_) {}
-          }
-          const byHeuristic = findSearchGamesInput();
-          if (byHeuristic) return byHeuristic;
           if (cmd.xNorm !== undefined && cmd.xNorm !== null && cmd.yNorm !== undefined && cmd.yNorm !== null) {
             const px = Math.max(0, Math.min(window.innerWidth - 1, Math.round((Number(cmd.xNorm) / 1000) * window.innerWidth)));
             const py = Math.max(0, Math.min(window.innerHeight - 1, Math.round((Number(cmd.yNorm) / 1000) * window.innerHeight)));
             const hit = document.elementFromPoint(px, py);
-            if (hit) {
-              const resolved = (hit.tagName === "INPUT" || hit.tagName === "TEXTAREA")
-                ? hit
-                : (hit.closest && hit.closest("input, textarea")) || (hit.querySelector && hit.querySelector("input, textarea"));
-              if (resolved) return resolved;
-            }
+            const resolvedAtPoint = resolveInputFromNode(hit);
+            if (resolvedAtPoint) return resolvedAtPoint;
           }
+          if (cmd.cssSelector && typeof cmd.cssSelector === "string" && cmd.cssSelector.trim().length > 0) {
+            try {
+              const candidate = document.querySelector(cmd.cssSelector);
+              const resolved = resolveInputFromNode(candidate);
+              if (resolved) return resolved;
+            } catch (_) {}
+          }
+          const byHeuristic = findSearchGamesInput();
+          if (byHeuristic) return byHeuristic;
           return null;
         };
 
-        const typeIntoInput = (el) => {
-          try {
-            el.focus();
-            setInputValue(el, "");
-            setInputValue(el, query);
-            el.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter", code: "Enter", keyCode: 13 }));
-            el.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, key: "Enter", code: "Enter", keyCode: 13 }));
-          } catch (_) {}
+        const runHumanType = async (el) => {
+          const rect = el.getBoundingClientRect();
+          flashTargetReticle(
+            rect.left + rect.width / 2,
+            rect.top + rect.height / 2,
+            rect,
+            `Typing "${query}"`,
+            "#10B981"
+          );
+          await typeTextHumanLike(el, query, useHumanPace, charDelayMs);
           sendNative({
             type: "FINGERPRINT_TAP_RESULT",
             tabId: "session",
@@ -1277,30 +1333,27 @@
           break;
         }
 
-        const immediateInput = locateSearchInput();
-        if (immediateInput) {
-          typeIntoInput(immediateInput);
-          break;
-        }
+        (async () => {
+          let inputEl = locateSearchInput();
+          if (!inputEl) {
+            let triggerEl = null;
+            if (cmd.xNorm !== undefined && cmd.xNorm !== null && cmd.yNorm !== undefined && cmd.yNorm !== null) {
+              const px = Math.max(0, Math.min(window.innerWidth - 1, Math.round((Number(cmd.xNorm) / 1000) * window.innerWidth)));
+              const py = Math.max(0, Math.min(window.innerHeight - 1, Math.round((Number(cmd.yNorm) / 1000) * window.innerHeight)));
+              triggerEl = document.elementFromPoint(px, py);
+            }
+            if (!triggerEl && cmd.cssSelector && typeof cmd.cssSelector === "string" && cmd.cssSelector.trim().length > 0) {
+              try { triggerEl = document.querySelector(cmd.cssSelector); } catch (_) {}
+            }
+            if (triggerEl) {
+              try { dispatchHumanClick(triggerEl); } catch (_) {}
+            }
+            await sleepMs(useHumanPace ? 750 : 120);
+            inputEl = locateSearchInput();
+          }
 
-        // If tapping Search opened a modal/drawer or needs a DOM click on the calibrated trigger,
-        // click the calibrated element once and retry locating the newly mounted <input>.
-        let triggerEl = null;
-        if (cmd.cssSelector && typeof cmd.cssSelector === "string" && cmd.cssSelector.trim().length > 0) {
-          try { triggerEl = document.querySelector(cmd.cssSelector); } catch (_) {}
-        }
-        if (!triggerEl && cmd.xNorm !== undefined && cmd.xNorm !== null && cmd.yNorm !== undefined && cmd.yNorm !== null) {
-          const px = Math.max(0, Math.min(window.innerWidth - 1, Math.round((Number(cmd.xNorm) / 1000) * window.innerWidth)));
-          const py = Math.max(0, Math.min(window.innerHeight - 1, Math.round((Number(cmd.yNorm) / 1000) * window.innerHeight)));
-          triggerEl = document.elementFromPoint(px, py);
-        }
-        if (triggerEl) {
-          try { dispatchHumanClick(triggerEl); } catch (_) {}
-        }
-        setTimeout(() => {
-          const delayedInput = locateSearchInput();
-          if (delayedInput) {
-            typeIntoInput(delayedInput);
+          if (inputEl) {
+            await runHumanType(inputEl);
           } else {
             sendNative({
               type: "FINGERPRINT_TAP_RESULT",
@@ -1310,16 +1363,21 @@
               timestamp: Date.now()
             });
           }
-        }, 360);
+        })();
         break;
       }
 
-      case "TEST_CALIBRATION":
       case "TAP_LEARNED_FINGERPRINT": {
         if (isIframe) return;
-        const isTest = cmd.command === "TEST_CALIBRATION";
         let targetEl = null;
         let matchMethod = "";
+
+        let fallbackPx = null;
+        let fallbackPy = null;
+        if (cmd.xNorm !== undefined && cmd.xNorm !== null && cmd.yNorm !== undefined && cmd.yNorm !== null) {
+          fallbackPx = Math.max(0, Math.min(window.innerWidth - 1, Math.round((Number(cmd.xNorm) / 1000) * window.innerWidth)));
+          fallbackPy = Math.max(0, Math.min(window.innerHeight - 1, Math.round((Number(cmd.yNorm) / 1000) * window.innerHeight)));
+        }
 
         if (cmd.cssSelector && typeof cmd.cssSelector === "string" && cmd.cssSelector.trim().length > 0) {
           try {
@@ -1334,17 +1392,11 @@
           targetEl = findElementByFingerprint("", cmd.textMatch);
           if (targetEl) matchMethod = "LABEL";
         }
-        let fallbackPx = null;
-        let fallbackPy = null;
-        if (cmd.xNorm !== undefined && cmd.xNorm !== null && cmd.yNorm !== undefined && cmd.yNorm !== null) {
-          fallbackPx = Math.max(0, Math.min(window.innerWidth - 1, Math.round((Number(cmd.xNorm) / 1000) * window.innerWidth)));
-          fallbackPy = Math.max(0, Math.min(window.innerHeight - 1, Math.round((Number(cmd.yNorm) / 1000) * window.innerHeight)));
-          if (!targetEl) {
-            const hit = document.elementFromPoint(fallbackPx, fallbackPy);
-            if (hit) {
-              targetEl = hit.closest("a, button, input, select, [role='button'], [role='option'], [class*='game'], [class*='card'], [class*='item'], [class*='select'], [class*='dropdown'], li") || hit;
-              matchMethod = "COORDS";
-            }
+        if (!targetEl && fallbackPx !== null && fallbackPy !== null) {
+          const hit = document.elementFromPoint(fallbackPx, fallbackPy);
+          if (hit) {
+            targetEl = hit.closest("a, button, input, select, [role='button'], [role='option'], [class*='game'], [class*='card'], [class*='item'], [class*='select'], [class*='dropdown'], li") || hit;
+            matchMethod = "COORDS";
           }
         }
 
@@ -1355,10 +1407,7 @@
           const rect = targetEl.getBoundingClientRect();
           const cx = rect.width > 0 ? (rect.left + rect.width / 2) : (fallbackPx || window.innerWidth / 2);
           const cy = rect.height > 0 ? (rect.top + rect.height / 2) : (fallbackPy || window.innerHeight / 2);
-          if (isTest) {
-            const targetName = (cmd.calibrationTarget || cmd.textMatch || "Target").replace(/_/g, " ");
-            flashTargetReticle(cx, cy, rect, `✓ TEST HIT (${matchMethod}) • ${targetName}`, "#06B6D4");
-          }
+          flashTargetReticle(cx, cy, rect, cmd.textMatch || "Opening", "#10B981");
           setTimeout(() => {
             if (targetEl.tagName === "INPUT" || targetEl.tagName === "TEXTAREA") {
               try { targetEl.focus(); } catch (_) {}
@@ -1372,11 +1421,8 @@
               selector: `${matchMethod}: ${label || buildStableSelector(targetEl)}`,
               timestamp: Date.now()
             });
-          }, isTest ? 280 : gaussianDelayMs(160, 320));
+          }, gaussianDelayMs(240, 460));
         } else {
-          if (isTest && fallbackPx !== null && fallbackPy !== null) {
-            flashTargetReticle(fallbackPx, fallbackPy, null, "✗ Not found here", "#EF4444");
-          }
           sendNative({
             type: "FINGERPRINT_TAP_RESULT",
             tabId: "session",

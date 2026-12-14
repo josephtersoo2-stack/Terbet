@@ -92,7 +92,7 @@ class GeckoFrameCapturer : FrameCaptureProvider {
             }
             val handledDown = runCatching { geckoView.dispatchTouchEvent(down) }.getOrDefault(false)
             down.recycle()
-            delay(55L)
+            delay((68L..108L).random())
             val upTime = SystemClock.uptimeMillis()
             val up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, px, py, 0).apply {
                 source = InputDevice.SOURCE_TOUCHSCREEN
@@ -105,8 +105,8 @@ class GeckoFrameCapturer : FrameCaptureProvider {
     }
 
     /**
-     * Dispatches genuine Android hardware KeyEvents for [text] directly onto the attached
-     * GeckoView as a resilient native fallback when DOM input focus cannot be set from JS.
+     * Dispatches genuine Android hardware KeyEvents for [text] one character at a time with natural
+     * human typing rhythm directly onto the attached GeckoView as a resilient native fallback.
      */
     override suspend fun dispatchNativeText(text: String, submitEnter: Boolean): Boolean {
         val geckoView = viewRef?.get() ?: return false
@@ -116,22 +116,40 @@ class GeckoFrameCapturer : FrameCaptureProvider {
             if (!geckoView.isAttachedToWindow) return@withContext false
             val charMap = runCatching { KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD) }.getOrNull()
                 ?: return@withContext false
-            val events = charMap.getEvents(clean.toCharArray()) ?: return@withContext false
-            for (ev in events) {
-                runCatching { geckoView.dispatchKeyEvent(ev) }
-                if (ev.action == KeyEvent.ACTION_UP) {
-                    delay(18L)
+
+            // Clear any pre-existing search text naturally (Ctrl+A -> Backspace)
+            val clearTs = SystemClock.uptimeMillis()
+            runCatching {
+                geckoView.dispatchKeyEvent(KeyEvent(clearTs, clearTs, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A, 0, KeyEvent.META_CTRL_ON))
+                geckoView.dispatchKeyEvent(KeyEvent(clearTs, clearTs + 25L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A, 0, KeyEvent.META_CTRL_ON))
+                delay(45L)
+                val delTs = SystemClock.uptimeMillis()
+                geckoView.dispatchKeyEvent(KeyEvent(delTs, delTs, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL, 0))
+                geckoView.dispatchKeyEvent(KeyEvent(delTs, delTs + 25L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL, 0))
+            }
+            delay((120L..190L).random())
+
+            for (ch in clean) {
+                val events = charMap.getEvents(charArrayOf(ch)) ?: continue
+                for (ev in events) {
+                    runCatching { geckoView.dispatchKeyEvent(ev) }
+                    if (ev.action == KeyEvent.ACTION_DOWN) {
+                        delay((24L..44L).random())
+                    }
                 }
+                val interCharPause = if (ch == ' ') (185L..265L).random() else (95L..175L).random()
+                delay(interCharPause)
             }
             if (submitEnter) {
-                delay(40L)
+                delay((220L..340L).random())
                 val now = SystemClock.uptimeMillis()
                 runCatching {
                     geckoView.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0))
-                    geckoView.dispatchKeyEvent(KeyEvent(now, now + 20L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0))
+                    delay(35L)
+                    geckoView.dispatchKeyEvent(KeyEvent(now, now + 35L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0))
                 }
             }
-            Log.i(TAG, "Native key events dispatched for query='$clean' (enter=$submitEnter)")
+            Log.i(TAG, "Human-paced native key events dispatched for query='$clean' (enter=$submitEnter)")
             true
         }
     }

@@ -362,5 +362,11 @@ interface DomLobbyFingerprintDao {
 
     @Query("DELETE FROM dom_lobby_fingerprints WHERE provider_id = :providerId AND game_id = :gameId")
     suspend fun delete(providerId: String, gameId: String)
+
+    @Query("DELETE FROM dom_lobby_fingerprints WHERE provider_id = :providerId")
+    suspend fun deleteAllForProvider(providerId: String)
+
+    @Query("DELETE FROM dom_lobby_fingerprints")
+    suspend fun deleteAll()
 }
 

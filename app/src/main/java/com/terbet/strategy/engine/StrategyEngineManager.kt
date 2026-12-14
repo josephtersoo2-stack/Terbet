@@ -252,9 +252,9 @@ class StrategyEngineManager(
 
             is GameEvent.FingerprintTapResult -> {
                 val msg = if (event.found) {
-                    "DOM shortcut matched (${event.selector.orEmpty()})"
+                    "Calibrated action matched (${event.selector.orEmpty()})"
                 } else {
-                    "DOM shortcut missed — escalating to AI Vision"
+                    "Calibrated action did not match — trying next configured step"
                 }
                 logEvent(event.tabId, now, msg, isError = !event.found)
             }
@@ -266,14 +266,19 @@ class StrategyEngineManager(
 
             is GameEvent.DomLobbyNavResult -> {
                 val msg = event.message.ifBlank {
-                    if (event.found) "DOM Navigator tapped ${event.matchedGame}" else "DOM Navigator escalating to Vision"
+                    if (event.found) "DOM Navigator tapped ${event.matchedGame}" else "DOM Navigator did not find target"
                 }
                 logEvent(event.tabId, now, msg, isError = !event.found)
             }
 
             is GameEvent.CalibrationCaptured -> {
                 val label = event.textMatch.ifBlank { event.targetKey }.take(40)
-                logEvent(event.tabId, now, "Calibrated '${event.targetKey}' -> '$label'", isError = false)
+                logEvent(event.tabId, now, "Inspected '${event.targetKey}' -> '$label'", isError = false)
+            }
+
+            is GameEvent.PageReadyStatus -> {
+                heartbeatWatchdog.recordTelemetryHeartbeat(event.tabId)
+                watchdogPausedTabs.remove(event.tabId)
             }
         }
     }

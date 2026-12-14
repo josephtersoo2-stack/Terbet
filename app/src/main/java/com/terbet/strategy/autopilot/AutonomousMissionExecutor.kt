@@ -98,8 +98,8 @@ class AutonomousMissionExecutor(
     private val onStartEngineService: () -> Unit,
     private val onEnqueueCloudSync: () -> Unit,
     private val onFeedback: (String) -> Unit,
-    private val preferredCrashGamesProvider: () -> List<String> = { ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES },
-    private val navOrderOverridesProvider: () -> Map<String, List<LobbyNavStrategy>> = { emptyMap() }
+    private val preferredCrashGamesProvider: suspend () -> List<String> = { ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES },
+    private val navOrderOverridesProvider: suspend () -> Map<String, List<LobbyNavStrategy>> = { emptyMap() }
 ) {
     private val _missionState = MutableStateFlow<AutonomousMissionState?>(null)
     val missionState: StateFlow<AutonomousMissionState?> = _missionState.asStateFlow()
@@ -195,12 +195,21 @@ class AutonomousMissionExecutor(
         try {
             for (idx in startIndex until total) {
                 val step = _missionState.value?.steps?.getOrNull(idx)?.step ?: break
-                updateStep(idx, MissionStepStatus.RUNNING, step.reason.ifBlank { "Executing..." })
+                val safeInitialDetail = if (step.command.equals("LAUNCH_GAME_VISION", ignoreCase = true)) {
+                    "Preparing game navigation..."
+                } else {
+                    step.reason.ifBlank { "Executing..." }
+                }
+                updateStep(idx, MissionStepStatus.RUNNING, safeInitialDetail)
 
                 val outcome = executeSingleStep(step)
                 when (outcome) {
                     is StepExecutionOutcome.Success -> {
                         updateStep(idx, MissionStepStatus.COMPLETED, outcome.detail)
+                        // Natural human pause between mission stages so screens settle and never rush
+                        if (idx < total - 1) {
+                            delay(950L)
+                        }
                     }
                     is StepExecutionOutcome.PausedNeedsUser -> {
                         pausedResumeIndex = idx
@@ -410,7 +419,8 @@ class AutonomousMissionExecutor(
             ?: sites.firstOrNull()
 
         val resolvedProviderId = site?.providerId ?: "FOOTBALL_COM"
-        val defaultUrl = site?.baseUrl ?: "https://www.football.com/ng/games"
+        val providerPlaybook = ProviderPlaybookRegistry.resolvePlaybook(resolvedProviderId)
+        val defaultUrl = providerPlaybook.gamesLobbyUrl ?: site?.baseUrl ?: "https://www.football.com/ng/games"
         val desiredUrl = step.url?.let { TabManager.sanitizeHttpUrl(it) } ?: defaultUrl
         val gameId = step.gameId?.trim()?.uppercase()?.ifBlank { "AUTO_CRASH" }
             ?: lastContext.selectedGameId
@@ -489,21 +499,27 @@ class AutonomousMissionExecutor(
         lastContext.tabId = tabId
         _missionState.update { it?.copy(activeTabId = tabId) }
 
-        // Open Browser UI and ensure GeckoSession starts loading immediately
+        // Open Browser UI and ensure the tab is navigated to the provider's Games page (e.g. football.com/ng/games)
+        val liveTabUrl = tabManager.navigationStates.value[tabId]?.currentUrl?.takeIf { it.isNotBlank() }
+            ?: existingTab?.currentUrl
+        val needsGamesNavigation = !step.url.isNullOrBlank() ||
+            (providerPlaybook.gamesLobbyUrl != null && !providerPlaybook.isOnGamesLobbyUrl(liveTabUrl))
+        val targetLoadUrl = if (!step.url.isNullOrBlank()) desiredUrl else (providerPlaybook.gamesLobbyUrl ?: desiredUrl)
+
         withContext(Dispatchers.Main) {
-            tabManager.getOrCreateSession(tabId, desiredUrl)
-            if (!step.url.isNullOrBlank()) {
-                tabManager.loadUrl(tabId, desiredUrl)
+            tabManager.getOrCreateSession(tabId, targetLoadUrl)
+            if (needsGamesNavigation) {
+                tabManager.loadUrl(tabId, targetLoadUrl)
             }
             onOpenBrowser()
         }
 
-        // Wait up to 12 seconds for initial lobby load + short paint settle
-        awaitTabPageLoad(tabId, timeoutMs = 12_000L)
-        delay(1_200L)
+        // Wait patiently for full browser load + calm human settle before proceeding
+        awaitTabPageLoad(tabId, timeoutMs = 15_000L)
+        delay(1_600L)
 
         return StepExecutionOutcome.Success(
-            "Opened ${site?.displayName ?: resolvedProviderId} (${tabId.takeLast(6)})"
+            "Opened ${site?.displayName ?: resolvedProviderId} Games page"
         )
     }
 
@@ -554,6 +570,20 @@ class AutonomousMissionExecutor(
         val currentUrl = tabManager.navigationStates.value[tabId]?.currentUrl?.ifBlank { tab.currentUrl }
             ?: tab.currentUrl
         val navOverrides = navOrderOverridesProvider()
+        val resolvedPlaybook = ProviderPlaybookRegistry.resolvePlaybook(
+            providerId = providerId,
+            currentUrl = currentUrl,
+            customOrderOverrides = navOverrides
+        )
+        val activeChainText = resolvedPlaybook.orderedStrategies.joinToString(" → ") { it.shortLabel }
+        val activeStepIndex = _missionState.value?.steps?.firstOrNull { it.status == MissionStepStatus.RUNNING }?.index
+        if (activeStepIndex != null) {
+            updateStep(
+                activeStepIndex,
+                MissionStepStatus.RUNNING,
+                "Opening ${ProviderPlaybookRegistry.resolveDisplayName(targetGame)} via $activeChainText"
+            )
+        }
 
         return when (
             val navResult = hybridLobbyNavigator.navigateToGame(

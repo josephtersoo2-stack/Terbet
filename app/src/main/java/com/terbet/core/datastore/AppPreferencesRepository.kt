@@ -116,6 +116,7 @@ class AppPreferencesRepository(private val context: Context) {
         val HOMEPAGE_ANNOUNCEMENT = stringPreferencesKey("homepage_announcement")
         val SELECTED_CRASH_GAMES = stringPreferencesKey("selected_crash_games_csv")
         val PROVIDER_NAV_ORDER_OVERRIDES = stringPreferencesKey("provider_nav_order_overrides")
+        val CALIBRATION_V2_PURGED = booleanPreferencesKey("calibration_v2_legacy_purged")
 
         // Keystore-wrapped secrets & PBKDF2 PIN storage
         val DB_PASS_CT = stringPreferencesKey("db_passphrase_ct")
@@ -352,6 +353,14 @@ class AppPreferencesRepository(private val context: Context) {
                 prefs[Keys.PROVIDER_NAV_ORDER_OVERRIDES] = encoded
             }
         }
+    }
+
+    suspend fun isCalibrationV2Purged(): Boolean {
+        return context.terBetDataStore.data.first()[Keys.CALIBRATION_V2_PURGED] ?: false
+    }
+
+    suspend fun markCalibrationV2Purged() {
+        context.terBetDataStore.edit { it[Keys.CALIBRATION_V2_PURGED] = true }
     }
 
     suspend fun recordSyncCompleted(epochMs: Long) {

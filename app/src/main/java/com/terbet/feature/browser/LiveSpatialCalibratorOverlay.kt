@@ -117,6 +117,7 @@ fun LiveSpatialCalibratorOverlay(
     onTestSpatialTap: (xNorm: Int, yNorm: Int, targetKey: String) -> Unit,
     onTestSearchFlow: (providerId: String, targetGameId: String, lobbyUrl: String) -> Unit,
     onDeleteCalibration: (providerId: String, targetKey: String) -> Unit,
+    onClearAllCalibrations: (providerId: String) -> Unit = {},
     onClose: () -> Unit,
     navOrderOverrides: Map<String, List<LobbyNavStrategy>> = emptyMap(),
     modifier: Modifier = Modifier
@@ -157,21 +158,12 @@ fun LiveSpatialCalibratorOverlay(
             val key = HybridLobbyNavigator.normalizeGameId(entry.gameId)
             map[key] = entry
         }
-        // Alias legacy SEARCH_GAMES entry to SEARCH_BOX so prior calibrations immediately work
-        if (!map.containsKey(ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX) &&
-            map.containsKey(ProviderPlaybookRegistry.ANCHOR_LEGACY_SEARCH_GAMES)
-        ) {
-            map[ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX] =
-                map[ProviderPlaybookRegistry.ANCHOR_LEGACY_SEARCH_GAMES]!!
-        }
         map
     }
 
     val allTargetKeys = remember(playbook, savedByKey) {
         val base = playbook.recommendedCalibrationTargets
-        val extras = savedByKey.keys.filterNot {
-            it in base || it == ProviderPlaybookRegistry.ANCHOR_LEGACY_SEARCH_GAMES
-        }
+        val extras = savedByKey.keys.filterNot { it in base }
         base + extras
     }
 
@@ -269,7 +261,7 @@ fun LiveSpatialCalibratorOverlay(
 
             // Secondary markers for other already-saved anchors
             savedByKey.forEach { (key, entry) ->
-                if (key == selectedTargetKey || key == ProviderPlaybookRegistry.ANCHOR_LEGACY_SEARCH_GAMES) return@forEach
+                if (key == selectedTargetKey) return@forEach
                 val pt = HybridLobbyNavigator.parseEncodedCoords(entry.lobbyUrlPattern) ?: return@forEach
                 val cx = (pt.first / 1000f) * w
                 val cy = (pt.second / 1000f) * h
@@ -700,6 +692,40 @@ fun LiveSpatialCalibratorOverlay(
                                     maxLines = 1,
                                     softWrap = false
                                 )
+                            }
+                        }
+
+                        if (savedByKey.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = ext.dangerCrimson.copy(alpha = 0.12f),
+                                border = BorderStroke(1.dp, ext.dangerCrimson.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .clickable {
+                                        draftCoordsByTarget.clear()
+                                        onClearAllCalibrations(providerId)
+                                    }
+                                    .testTag("calibrator_clear_all_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.DeleteOutline,
+                                        contentDescription = "Clear all saved spots",
+                                        tint = ext.dangerCrimson,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Reset All",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = ext.dangerCrimson,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                             }
                         }
                     }

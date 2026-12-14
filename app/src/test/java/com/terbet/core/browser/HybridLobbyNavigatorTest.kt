@@ -2,10 +2,12 @@ package com.terbet.core.browser
 
 import com.terbet.core.browser.vision.FingerprintStore
 import com.terbet.core.browser.vision.FrameCaptureProvider
+import com.terbet.core.browser.vision.HumanPaceConfig
 import com.terbet.core.browser.vision.HybridLobbyNavigator
 import com.terbet.core.browser.vision.LobbyBridgeClient
 import com.terbet.core.browser.vision.LobbyNavStrategy
 import com.terbet.core.browser.vision.ProviderPlaybookRegistry
+import com.terbet.core.browser.vision.TabPageController
 import com.terbet.core.browser.vision.VisionApiClient
 import com.terbet.core.browser.vision.VisionNavResult
 import com.terbet.core.database.DomLobbyFingerprintEntity
@@ -550,14 +552,14 @@ class HybridLobbyNavigatorTest {
             domNavWaitMs = 200L,
             stepSettleDelayMs = 200L,
             searchSettleOverrideMs = 25L,
+            pace = HumanPaceConfig.FAST_TEST,
             nowProvider = { 300_000L }
         )
 
-        // Calibrate Search Box (using legacy SEARCH_GAMES alias to also verify backwards compatibility)
-        // and First Result on Football.com
+        // Calibrate v2 Search Box and First Result on Football.com
         navigator.saveCalibratedTarget(
             providerId = "FOOTBALL_COM",
-            targetKey = ProviderPlaybookRegistry.ANCHOR_LEGACY_SEARCH_GAMES,
+            targetKey = ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX,
             lobbyUrl = "https://www.football.com/ng/games",
             cssSelector = "input[placeholder*='Search']",
             textMatch = "Search games",
@@ -856,6 +858,188 @@ class HybridLobbyNavigatorTest {
 
         assertTrue(result is VisionNavResult.Failed)
         assertEquals(0, visionCalls)
+    }
+
+    @Test
+    fun footballComFromHomeUrl_opensGamesUrlWaitsForPageReadyAndTypesWithHumanPace() = runTest {
+        val store = FakeFingerprintStore()
+        var visionCalls = 0
+        val loadedUrls = mutableListOf<String>()
+        var currentUrl = "https://www.football.com/ng"
+        var bridgeEventsRef: MutableSharedFlow<GameEvent>? = null
+
+        val tabController = object : TabPageController {
+            override fun getCurrentUrl(tabId: String): String = currentUrl
+            override fun isTabLoading(tabId: String): Boolean = false
+            override fun getLoadingProgress(tabId: String): Int = 100
+            override suspend fun loadUrl(tabId: String, url: String) {
+                loadedUrls.add(url)
+                currentUrl = url
+            }
+        }
+
+        val bridge = FakeBridgeClient { cmd, events ->
+            bridgeEventsRef = events
+            when (cmd.command) {
+                "CHECK_PAGE_READY" -> launch {
+                    events.emit(
+                        GameEvent.PageReadyStatus(
+                            tabId = cmd.tabId,
+                            ready = true,
+                            readyState = "complete",
+                            hasBlockingSpinner = false,
+                            domSettled = true,
+                            url = currentUrl
+                        )
+                    )
+                }
+                "TYPE_SEARCH_QUERY" -> launch {
+                    events.emit(
+                        GameEvent.FingerprintTapResult(
+                            tabId = cmd.tabId,
+                            found = true,
+                            selector = "SEARCH_TYPED: ${cmd.textToType}"
+                        )
+                    )
+                }
+            }
+        }
+
+        val frameCapturer = object : FrameCaptureProvider {
+            override suspend fun captureCompressedJpeg(maxWidthPx: Int, maxBytes: Int): ByteArray = byteArrayOf(1, 2, 3)
+            override suspend fun dispatchNativeTap(xNorm: Int, yNorm: Int): Boolean {
+                if (xNorm == 260 && yNorm == 360) {
+                    launch {
+                        bridgeEventsRef?.emit(
+                            GameEvent.IframeDetected(
+                                tabId = "tab-home-1",
+                                iframeUrl = "https://games.football.com/super-hero"
+                            )
+                        )
+                    }
+                }
+                return true
+            }
+        }
+
+        val visionClient = object : VisionApiClient {
+            override suspend fun requestVisionStep(
+                screenshotJpeg: ByteArray,
+                targetGame: String,
+                providerId: String,
+                stepIndex: Int
+            ): Result<VisionActionDto> {
+                visionCalls++
+                return Result.success(VisionActionDto(action = "GAME_READY"))
+            }
+        }
+
+        val navigator = HybridLobbyNavigator(
+            fingerprintStore = store,
+            bridgeClient = bridge,
+            visionApiClient = visionClient,
+            frameCapturer = frameCapturer,
+            localCacheWaitMs = 400L,
+            domNavWaitMs = 200L,
+            stepSettleDelayMs = 100L,
+            searchSettleOverrideMs = 20L,
+            navOrderOverridesProvider = {
+                mapOf("FOOTBALL_COM" to listOf(LobbyNavStrategy.CALIBRATED_SEARCH_FIRST_RESULT))
+            },
+            tabPageController = tabController,
+            pace = HumanPaceConfig.FAST_TEST.copy(humanTypingEnabled = true)
+        )
+
+        navigator.saveCalibratedTarget(
+            providerId = "FOOTBALL_COM",
+            targetKey = ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX,
+            lobbyUrl = "https://www.football.com/ng/games",
+            cssSelector = "input[placeholder*='Search']",
+            textMatch = "Search games",
+            xNorm = 320,
+            yNorm = 155
+        )
+        navigator.saveCalibratedTarget(
+            providerId = "FOOTBALL_COM",
+            targetKey = ProviderPlaybookRegistry.ANCHOR_SEARCH_FIRST_RESULT,
+            lobbyUrl = "https://www.football.com/ng/games",
+            cssSelector = "a.game-tile:first-child",
+            textMatch = "First Result",
+            xNorm = 260,
+            yNorm = 360
+        )
+
+        val result = navigator.navigateToGame(
+            tabId = "tab-home-1",
+            providerId = "FOOTBALL_COM",
+            gameId = "SUPER_HERO",
+            lobbyUrl = "https://www.football.com/ng"
+        )
+
+        assertTrue(result is VisionNavResult.Success)
+        assertEquals(listOf("https://www.football.com/ng/games"), loadedUrls)
+        assertTrue(bridge.sentCommands.any { it.command == "CHECK_PAGE_READY" })
+        val typeCmd = bridge.sentCommands.firstOrNull { it.command == "TYPE_SEARCH_QUERY" }
+        assertNotNull(typeCmd)
+        assertEquals("Super Hero", typeCmd?.textToType)
+        assertEquals(true, typeCmd?.humanPace)
+        assertEquals(0, visionCalls)
+    }
+
+    @Test
+    fun searchOnlyMode_ignoresLegacySearchGamesRowAndMakesZeroVisionCalls() = runTest {
+        val store = FakeFingerprintStore()
+        var visionCalls = 0
+        val bridge = FakeBridgeClient { _, _ -> }
+        val visionClient = object : VisionApiClient {
+            override suspend fun requestVisionStep(
+                screenshotJpeg: ByteArray,
+                targetGame: String,
+                providerId: String,
+                stepIndex: Int
+            ): Result<VisionActionDto> {
+                visionCalls++
+                return Result.success(VisionActionDto(action = "GAME_READY"))
+            }
+        }
+
+        // Insert a stale v1 SEARCH_GAMES row (must NOT be picked up by v2 navigator)
+        store.upsert(
+            DomLobbyFingerprintEntity(
+                providerId = "FOOTBALL_COM",
+                gameId = "SEARCH_GAMES",
+                lobbyUrlPattern = "https://www.football.com/ng/games#xy=100,100",
+                cssSelector = "input.old",
+                textMatch = "Old Search",
+                successCount = 1,
+                lastVerifiedAt = 1000L
+            )
+        )
+
+        val navigator = HybridLobbyNavigator(
+            fingerprintStore = store,
+            bridgeClient = bridge,
+            visionApiClient = visionClient,
+            frameCapturer = fakeFrameCapturer(byteArrayOf(1, 2, 3)),
+            localCacheWaitMs = 150L,
+            domNavWaitMs = 100L,
+            stepSettleDelayMs = 100L,
+            navOrderOverridesProvider = {
+                mapOf("FOOTBALL_COM" to listOf(LobbyNavStrategy.CALIBRATED_SEARCH_FIRST_RESULT))
+            },
+            pace = HumanPaceConfig.FAST_TEST
+        )
+
+        val result = navigator.navigateToGame(
+            tabId = "tab-search-only-1",
+            providerId = "FOOTBALL_COM",
+            gameId = "AVIATOR",
+            lobbyUrl = "https://www.football.com/ng/games"
+        )
+
+        assertTrue(result is VisionNavResult.Failed)
+        assertEquals(0, visionCalls)
+        assertTrue(bridge.sentCommands.none { it.command == "TYPE_SEARCH_QUERY" })
     }
 }
 

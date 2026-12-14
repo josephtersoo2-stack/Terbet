@@ -24,6 +24,7 @@ interface FingerprintStore {
     suspend fun upsert(entry: DomLobbyFingerprintEntity)
     suspend fun incrementSuccess(providerId: String, gameId: String, nowMs: Long)
     suspend fun delete(providerId: String, gameId: String)
+    suspend fun deleteAllForProvider(providerId: String) {}
 }
 
 class RoomFingerprintStore(
@@ -39,6 +40,9 @@ class RoomFingerprintStore(
 
     override suspend fun delete(providerId: String, gameId: String) =
         dao.delete(providerId, gameId)
+
+    override suspend fun deleteAllForProvider(providerId: String) =
+        dao.deleteAllForProvider(providerId)
 }
 
 /**
@@ -47,6 +51,54 @@ class RoomFingerprintStore(
 interface LobbyBridgeClient {
     val incomingEvents: Flow<GameEvent>
     fun sendCommand(command: GameCommand): Boolean
+}
+
+/**
+ * Optional browser-tab controller allowing [HybridLobbyNavigator] to verify the active URL,
+ * navigate to a provider's Games lobby URL (e.g. `football.com/ng/games`), and wait until
+ * GeckoView reports a completed page load before tapping or typing.
+ */
+interface TabPageController {
+    fun getCurrentUrl(tabId: String): String?
+    fun isTabLoading(tabId: String): Boolean
+    fun getLoadingProgress(tabId: String): Int
+    suspend fun loadUrl(tabId: String, url: String)
+}
+
+/**
+ * Pacing configuration for natural human browsing vs fast deterministic unit tests.
+ */
+data class HumanPaceConfig(
+    val humanTypingEnabled: Boolean = true,
+    val charDelayMs: Int = 125,
+    val pageLoadTimeoutMs: Long = 14_000L,
+    val pageReadyProbeWindowMs: Long = 1_200L,
+    val pageReadyMaxWaitMs: Long = 8_000L,
+    val pageSettlePauseMs: Long = 1_250L,
+    val afterTapSearchPauseMs: Long = 900L,
+    val typingWaitBaseMs: Long = 2_200L,
+    val typingPerCharBudgetMs: Long = 260L,
+    val resultsMinPauseMs: Long = 1_850L,
+    val resultsReadyMaxWaitMs: Long = 5_500L,
+    val afterGameEnteredSettleMs: Long = 1_500L
+) {
+    companion object {
+        val NATURAL_HUMAN = HumanPaceConfig()
+        val FAST_TEST = HumanPaceConfig(
+            humanTypingEnabled = false,
+            charDelayMs = 10,
+            pageLoadTimeoutMs = 150L,
+            pageReadyProbeWindowMs = 60L,
+            pageReadyMaxWaitMs = 120L,
+            pageSettlePauseMs = 10L,
+            afterTapSearchPauseMs = 15L,
+            typingWaitBaseMs = 120L,
+            typingPerCharBudgetMs = 15L,
+            resultsMinPauseMs = 20L,
+            resultsReadyMaxWaitMs = 80L,
+            afterGameEnteredSettleMs = 10L
+        )
+    }
 }
 
 /**
@@ -98,16 +150,15 @@ data class VisionNavBannerState(
 )
 
 /**
- * 3-Tier Hybrid Lobby Navigator:
+ * Environment-Aware, Human-Paced Hybrid Lobby Navigator.
  *
- * 1. **Tier 1 — $0 Calibrated / Learned DOM Tap (<300ms):**
- *    Replays saved CSS selector, text match, and calibrated coordinates from Room `dom_lobby_fingerprints`.
- * 2. **Tier 2 — $0 Deterministic DOM Category & Search Navigator (~1.5s):**
- *    Navigates Football.com's Category dropdown -> `Crash` -> closes menu -> taps priority crash game
- *    (`Aviator` -> `Super Hero` -> `Super Jet`), with automatic `Search games` fallback — zero LLM tokens!
- * 3. **Tier 3 — Gemini 3.8 Flash Vision Escalation (Automatic Self-Healing Fallback):**
- *    Captures hardware-verified non-blank screenshots via `PixelCopy`/`capturePixels()`, calls
- *    direct Gemini 3.8 Flash Vision, and auto-caches the discovered DOM fingerprint for future Tier 1 hits.
+ * Strictly executes ONLY the strategies enabled by the user (or smart per-provider defaults)
+ * in exact priority order:
+ * - If [LobbyNavStrategy.GEMINI_VISION] is disabled for a provider, Vision is 100% blocked (0 API calls).
+ * - Before searching on providers with a dedicated Games URL (e.g. Football.com `/ng/games`), ensures
+ *   the tab navigates to the Games page and waits for complete load & DOM settle.
+ * - Types exact game names character-by-character with realistic human cadence, waits for results to
+ *   render and settle, clicks First Result, and waits for the crash game frame to fully load.
  */
 class HybridLobbyNavigator(
     private val fingerprintStore: FingerprintStore,
@@ -117,10 +168,12 @@ class HybridLobbyNavigator(
     private val onUserInterventionRequired: (tabId: String, blocker: String, reason: String) -> Unit = { _, _, _ -> },
     private val localCacheWaitMs: Long = 6_000L,
     private val domNavWaitMs: Long = 5_000L,
-    private val stepSettleDelayMs: Long = 1_800L,
+    private val stepSettleDelayMs: Long = 2_000L,
     private val maxVisionSteps: Int = 6,
     private val searchSettleOverrideMs: Long? = null,
-    private val navOrderOverridesProvider: () -> Map<String, List<LobbyNavStrategy>> = { emptyMap() },
+    private val navOrderOverridesProvider: suspend () -> Map<String, List<LobbyNavStrategy>> = { emptyMap() },
+    private val tabPageController: TabPageController? = null,
+    private val pace: HumanPaceConfig = HumanPaceConfig.NATURAL_HUMAN,
     private val nowProvider: () -> Long = { System.currentTimeMillis() }
 ) {
 
@@ -132,8 +185,7 @@ class HybridLobbyNavigator(
     }
 
     /**
-     * Saves a user-calibrated element directly into the Room fingerprint store so future launches
-     * tap it instantaneously with zero LLM calls.
+     * Saves a user-calibrated v2 spatial anchor directly into the Room fingerprint store.
      */
     suspend fun saveCalibratedTarget(
         providerId: String,
@@ -145,8 +197,8 @@ class HybridLobbyNavigator(
         yNorm: Int
     ) {
         val normalizedKey = normalizeGameId(targetKey)
-        val cleanBase = lobbyUrl.substringBefore("#xy=")
-        val encodedPattern = "$cleanBase#xy=${xNorm.coerceIn(0, 1000)},${yNorm.coerceIn(0, 1000)}"
+        val cleanBase = stripEncodedCoords(lobbyUrl)
+        val encodedPattern = "$cleanBase#v2&xy=${xNorm.coerceIn(0, 1000)},${yNorm.coerceIn(0, 1000)}"
         fingerprintStore.upsert(
             DomLobbyFingerprintEntity(
                 providerId = providerId,
@@ -166,8 +218,8 @@ class HybridLobbyNavigator(
     )
 
     /**
-     * Live-tests the calibrated Search Box -> Type Exact Game Name -> Tap First Result workflow
-     * directly from the Spatial Calibrator without blocking on an iframe timeout.
+     * Live-tests the calibrated Search Box -> Human Character-by-Character Typing -> Wait for Results
+     * -> Tap First Result workflow directly from the Spatial Calibrator.
      */
     suspend fun testCalibratedSearchFlow(
         tabId: String,
@@ -175,33 +227,40 @@ class HybridLobbyNavigator(
         targetGameId: String,
         lobbyUrl: String
     ): SearchTestOutcome {
+        val effectiveOverrides = navOrderOverridesProvider()
+        val liveUrl = tabPageController?.getCurrentUrl(tabId)?.takeIf { it.isNotBlank() } ?: lobbyUrl
         val playbook = ProviderPlaybookRegistry.resolvePlaybook(
             providerId = providerId,
-            currentUrl = lobbyUrl,
-            customOrderOverrides = navOrderOverridesProvider()
+            currentUrl = liveUrl,
+            customOrderOverrides = effectiveOverrides
         )
         val searchAnchor = findSearchBoxAnchor(providerId)
-            ?: return SearchTestOutcome(false, "Calibrate SEARCH_BOX first before testing search")
+            ?: return SearchTestOutcome(false, "Calibrate Search Box first before testing search")
         val firstResultAnchor = fingerprintStore.getFingerprint(providerId, ProviderPlaybookRegistry.ANCHOR_SEARCH_FIRST_RESULT)
-            ?: return SearchTestOutcome(false, "Calibrate SEARCH_FIRST_RESULT first before testing search")
+            ?: return SearchTestOutcome(false, "Calibrate First Result first before testing search")
         val searchCoords = parseEncodedCoords(searchAnchor.lobbyUrlPattern)
-            ?: return SearchTestOutcome(false, "SEARCH_BOX is missing spatial coordinates — re-tap and Save Spot")
+            ?: return SearchTestOutcome(false, "Search Box is missing spatial coordinates — tap and Save Spot")
         val firstResultCoords = parseEncodedCoords(firstResultAnchor.lobbyUrlPattern)
-            ?: return SearchTestOutcome(false, "SEARCH_FIRST_RESULT is missing spatial coordinates — re-tap and Save Spot")
+            ?: return SearchTestOutcome(false, "First Result is missing spatial coordinates — tap and Save Spot")
+
+        ensureOnGamesLobbyAndReady(tabId, playbook, liveUrl)
 
         val exactQuery = ProviderPlaybookRegistry.resolveExactSearchQuery(targetGameId)
         val ok = executeSearchTapAndType(
             tabId = tabId,
+            playbookDisplayName = playbook.displayName,
+            stepPrefix = "[Test Search]",
             exactQuery = exactQuery,
             searchAnchor = searchAnchor,
             searchCoords = searchCoords,
             firstResultCoords = firstResultCoords,
-            settleMs = searchSettleOverrideMs ?: playbook.searchSettleMs
+            settleMs = searchSettleOverrideMs ?: maxOf(playbook.searchSettleMs, pace.resultsMinPauseMs)
         )
+        _bannerState.value = null
         return if (ok) {
-            SearchTestOutcome(true, "Searched \"$exactQuery\" and tapped First Result on ${playbook.displayName}")
+            SearchTestOutcome(true, "Typed \"$exactQuery\" naturally and tapped First Result on ${playbook.displayName}")
         } else {
-            SearchTestOutcome(false, "Could not dispatch search taps — keep webpage visible and retry")
+            SearchTestOutcome(false, "Could not focus or type in Search Box — open Games page and retry")
         }
     }
 
@@ -214,9 +273,10 @@ class HybridLobbyNavigator(
         customNavOrderOverrides: Map<String, List<LobbyNavStrategy>>? = null
     ): VisionNavResult {
         val effectiveOverrides = customNavOrderOverrides ?: navOrderOverridesProvider()
+        var liveUrl = tabPageController?.getCurrentUrl(tabId)?.takeIf { it.isNotBlank() } ?: lobbyUrl
         val playbook = ProviderPlaybookRegistry.resolvePlaybook(
             providerId = providerId,
-            currentUrl = lobbyUrl,
+            currentUrl = liveUrl,
             customOrderOverrides = effectiveOverrides
         )
         val normalizedInput = gameId.trim().uppercase()
@@ -238,12 +298,15 @@ class HybridLobbyNavigator(
         } else {
             ProviderPlaybookRegistry.resolveExactSearchQuery(normalizedInput)
         }
-        val gameLoadWaitMs = if (localCacheWaitMs >= 1_000L) maxOf(localCacheWaitMs, 9_500L) else localCacheWaitMs
+        val gameLoadWaitMs = if (localCacheWaitMs >= 1_000L) maxOf(localCacheWaitMs, 15_000L) else localCacheWaitMs
         val totalModes = playbook.orderedStrategies.size.coerceAtLeast(1)
         val triedModes = mutableListOf<String>()
         var lastFailureReason: String? = null
 
-        // Execute the active environment's ordered playbook (user-configured or smart per-provider default)
+        // Always wait for the Games lobby page to be loaded & calm before interacting
+        liveUrl = ensureOnGamesLobbyAndReady(tabId, playbook, liveUrl)
+
+        // Strictly execute ONLY the user-enabled strategies in their configured priority order
         for ((index, strategy) in playbook.orderedStrategies.withIndex()) {
             val stepPrefix = "[${index + 1}/$totalModes ${strategy.shortLabel}]"
             when (strategy) {
@@ -261,22 +324,25 @@ class HybridLobbyNavigator(
                         val searchCandidates = if (isAutoDiscovery) priorityGameIds.take(3) else listOf(priorityGameIds.first())
                         for (candidateId in searchCandidates) {
                             val exactQuery = ProviderPlaybookRegistry.resolveExactSearchQuery(candidateId)
-                            _bannerState.value = VisionNavBannerState(
-                                tabId = tabId,
-                                isRunning = true,
-                                message = "$stepPrefix Searching \"$exactQuery\" on ${playbook.displayName}..."
-                            )
                             val executed = executeSearchTapAndType(
                                 tabId = tabId,
+                                playbookDisplayName = playbook.displayName,
+                                stepPrefix = stepPrefix,
                                 exactQuery = exactQuery,
                                 searchAnchor = searchAnchor,
                                 searchCoords = searchCoords,
                                 firstResultCoords = firstResultCoords,
-                                settleMs = searchSettleOverrideMs ?: playbook.searchSettleMs
+                                settleMs = searchSettleOverrideMs ?: maxOf(playbook.searchSettleMs, pace.resultsMinPauseMs)
                             )
                             if (executed) {
+                                _bannerState.value = VisionNavBannerState(
+                                    tabId = tabId,
+                                    isRunning = true,
+                                    message = "$stepPrefix Waiting for \"$exactQuery\" to finish loading..."
+                                )
                                 val attachedUrl = awaitGameEnteredUrl(tabId, gameLoadWaitMs)
                                 if (attachedUrl != null) {
+                                    delay(pace.afterGameEnteredSettleMs)
                                     fingerprintStore.incrementSuccess(providerId, searchAnchor.gameId, nowProvider())
                                     fingerprintStore.incrementSuccess(providerId, firstResultAnchor.gameId, nowProvider())
                                     _bannerState.value = null
@@ -288,18 +354,21 @@ class HybridLobbyNavigator(
                                     )
                                 }
                             }
-                            lastFailureReason = "Calibrated Search did not open $exactQuery"
+                            lastFailureReason = "Search did not open $exactQuery — verify Search Box & First Result spots"
                             runCatching { Log.w(TAG, "Calibrated Search-First did not attach game for $exactQuery on $providerId") }
                         }
                     } else {
+                        lastFailureReason = "Calibrate Search Box & First Result in Calibrator first"
                         runCatching { Log.d(TAG, "Skipping Search-First on $providerId (SEARCH_BOX or SEARCH_FIRST_RESULT not calibrated)") }
                     }
                 }
 
                 LobbyNavStrategy.CALIBRATED_DIRECT_SPOT -> {
                     val cacheCandidates = if (isAutoDiscovery) priorityGameIds else listOf(priorityGameIds.first())
+                    var foundAnyDirectSpot = false
                     for (candidateId in cacheCandidates) {
                         val cached = fingerprintStore.getFingerprint(providerId, candidateId) ?: continue
+                        foundAnyDirectSpot = true
                         triedModes.add(strategy.shortLabel)
                         val candidateTitle = cached.textMatch.ifBlank { ProviderPlaybookRegistry.resolveDisplayName(candidateId) }
                         _bannerState.value = VisionNavBannerState(
@@ -309,7 +378,16 @@ class HybridLobbyNavigator(
                         )
                         val coords = parseEncodedCoords(cached.lobbyUrlPattern)
                         var attachedUrl: String? = null
-                        if (cached.cssSelector.isNotBlank() || cached.textMatch.isNotBlank()) {
+                        if (coords != null) {
+                            val tappedNative = frameCapturer.dispatchNativeTap(coords.first, coords.second)
+                            if (tappedNative) {
+                                attachedUrl = awaitGameEnteredUrl(
+                                    tabId,
+                                    if (cached.cssSelector.isNotBlank()) minOf(gameLoadWaitMs, 6_000L) else gameLoadWaitMs
+                                )
+                            }
+                        }
+                        if (attachedUrl == null && (cached.cssSelector.isNotBlank() || cached.textMatch.isNotBlank())) {
                             val sent = bridgeClient.sendCommand(
                                 GameCommand(
                                     tabId = tabId,
@@ -321,19 +399,11 @@ class HybridLobbyNavigator(
                                 )
                             )
                             if (sent) {
-                                attachedUrl = awaitGameEnteredUrl(
-                                    tabId,
-                                    if (coords != null) minOf(gameLoadWaitMs, 3_500L) else gameLoadWaitMs
-                                )
-                            }
-                        }
-                        if (attachedUrl == null && coords != null) {
-                            val tappedNative = frameCapturer.dispatchNativeTap(coords.first, coords.second)
-                            if (tappedNative) {
                                 attachedUrl = awaitGameEnteredUrl(tabId, gameLoadWaitMs)
                             }
                         }
                         if (attachedUrl != null) {
+                            delay(pace.afterGameEnteredSettleMs)
                             fingerprintStore.incrementSuccess(providerId, candidateId, nowProvider())
                             _bannerState.value = null
                             runCatching { Log.i(TAG, "Direct calibrated shortcut attached $candidateId on $providerId") }
@@ -346,6 +416,9 @@ class HybridLobbyNavigator(
                         lastFailureReason = "Saved spot for $candidateTitle did not open game"
                         runCatching { Log.w(TAG, "Direct calibrated spot stale for $providerId/$candidateId") }
                     }
+                    if (!foundAnyDirectSpot && lastFailureReason == null) {
+                        lastFailureReason = "No saved direct spot for $displayTarget"
+                    }
                 }
 
                 LobbyNavStrategy.DOM_NAVIGATOR -> {
@@ -353,7 +426,7 @@ class HybridLobbyNavigator(
                     _bannerState.value = VisionNavBannerState(
                         tabId = tabId,
                         isRunning = true,
-                        message = "$stepPrefix Finding $displayTarget on ${playbook.displayName}..."
+                        message = "$stepPrefix Scanning ${playbook.displayName} lobby for $displayTarget..."
                     )
                     val domSent = bridgeClient.sendCommand(
                         GameCommand(
@@ -369,13 +442,14 @@ class HybridLobbyNavigator(
                             ?: domOutcome.domResult?.textMatch?.takeIf { it.isNotBlank() }
 
                         if (domOutcome.iframeDetected != null) {
+                            delay(pace.afterGameEnteredSettleMs)
                             val finalGameName = matchedLabel ?: priorityGameLabels.first()
                             val finalGameId = normalizeGameId(finalGameName)
                             domOutcome.domResult?.takeIf { it.found }?.let { res ->
                                 saveFingerprintDirect(
                                     providerId = providerId,
                                     gameId = finalGameId,
-                                    lobbyUrl = lobbyUrl,
+                                    lobbyUrl = liveUrl,
                                     cssSelector = res.cssSelector,
                                     textMatch = res.textMatch.ifBlank { finalGameName },
                                     xNorm = res.xNorm,
@@ -394,21 +468,27 @@ class HybridLobbyNavigator(
                 }
 
                 LobbyNavStrategy.GEMINI_VISION -> {
+                    // Explicit fail-closed guard: Vision may ONLY run when enabled in the active playbook
+                    if (LobbyNavStrategy.GEMINI_VISION !in playbook.orderedStrategies) {
+                        continue
+                    }
                     triedModes.add(strategy.shortLabel)
                     val visionOutcome = runVisionEscalation(
                         tabId = tabId,
                         providerId = providerId,
                         gameId = gameId,
-                        lobbyUrl = lobbyUrl,
+                        lobbyUrl = liveUrl,
                         isAutoDiscovery = isAutoDiscovery,
                         displayTarget = displayTarget,
                         stepPrefix = stepPrefix
                     )
                     when (visionOutcome) {
-                        is VisionNavResult.Success,
+                        is VisionNavResult.Success -> {
+                            delay(pace.afterGameEnteredSettleMs)
+                            return visionOutcome
+                        }
                         is VisionNavResult.NeedsUserIntervention -> return visionOutcome
                         is VisionNavResult.Failed -> {
-                            // Do NOT abort remaining fallback strategies if user placed Vision ahead of Search/DOM!
                             lastFailureReason = visionOutcome.reason
                             runCatching { Log.w(TAG, "Gemini Vision failed (${visionOutcome.reason}); continuing to next fallback") }
                         }
@@ -424,24 +504,143 @@ class HybridLobbyNavigator(
         return fail(tabId, "Could not enter $displayTarget on ${playbook.displayName} via $modesSummary$detail.")
     }
 
+    /**
+     * Ensures the active browser tab is on the provider's Games lobby URL (e.g., Football.com
+     * `/ng/games`) whenever Search or lobby browsing requires it, then waits patiently for the
+     * full browser load + DOM readiness + calm human settle pause.
+     */
+    private suspend fun ensureOnGamesLobbyAndReady(
+        tabId: String,
+        playbook: ProviderPlaybook,
+        currentUrl: String
+    ): String {
+        var resolvedUrl = tabPageController?.getCurrentUrl(tabId)?.takeIf { it.isNotBlank() } ?: currentUrl
+        val targetGamesUrl = playbook.gamesLobbyUrl
+        if (tabPageController != null && !targetGamesUrl.isNullOrBlank() && !playbook.isOnGamesLobbyUrl(resolvedUrl)) {
+            _bannerState.value = VisionNavBannerState(
+                tabId = tabId,
+                isRunning = true,
+                message = "Opening ${playbook.displayName} Games tab..."
+            )
+            tabPageController.loadUrl(tabId, targetGamesUrl)
+            awaitBrowserLoadComplete(tabId, pace.pageLoadTimeoutMs)
+            resolvedUrl = tabPageController.getCurrentUrl(tabId)?.takeIf { it.isNotBlank() } ?: targetGamesUrl
+        } else if (tabPageController != null) {
+            awaitBrowserLoadComplete(tabId, pace.pageLoadTimeoutMs)
+            resolvedUrl = tabPageController.getCurrentUrl(tabId)?.takeIf { it.isNotBlank() } ?: resolvedUrl
+        }
+
+        _bannerState.value = VisionNavBannerState(
+            tabId = tabId,
+            isRunning = true,
+            message = "Waiting for ${playbook.displayName} page to finish loading..."
+        )
+        awaitDomPageReady(tabId, pace.pageReadyMaxWaitMs)
+        delay(pace.pageSettlePauseMs)
+        return resolvedUrl
+    }
+
+    private suspend fun awaitBrowserLoadComplete(tabId: String, timeoutMs: Long) {
+        val controller = tabPageController ?: return
+        val start = nowProvider()
+        var sawLoading = false
+        while (nowProvider() - start < timeoutMs) {
+            val loading = controller.isTabLoading(tabId)
+            val progress = controller.getLoadingProgress(tabId)
+            if (loading) {
+                sawLoading = true
+            } else if (progress >= 100 || sawLoading || nowProvider() - start >= minOf(1_500L, timeoutMs)) {
+                return
+            }
+            delay(minOf(220L, timeoutMs.coerceAtLeast(10L)))
+        }
+    }
+
+    /**
+     * Queries the WebExtension (`CHECK_PAGE_READY`) until `document.readyState === "complete"`,
+     * no blocking spinners are visible, and DOM mutations have settled. Gracefully returns if the
+     * bridge does not emit a response within [pace.pageReadyProbeWindowMs] (e.g. unit test fakes).
+     */
+    private suspend fun awaitDomPageReady(
+        tabId: String,
+        maxWaitMs: Long,
+        requireNotLoading: Boolean = true
+    ): GameEvent.PageReadyStatus? {
+        val start = nowProvider()
+        var lastStatus: GameEvent.PageReadyStatus? = null
+        var receivedAnyReply = false
+        while (nowProvider() - start < maxWaitMs) {
+            val sent = bridgeClient.sendCommand(
+                GameCommand(tabId = tabId, command = "CHECK_PAGE_READY")
+            )
+            if (!sent) return lastStatus
+
+            val reply = withTimeoutOrNull(pace.pageReadyProbeWindowMs) {
+                bridgeClient.incomingEvents
+                    .filter { it.tabId == tabId && it is GameEvent.PageReadyStatus }
+                    .firstOrNull() as? GameEvent.PageReadyStatus
+            }
+            if (reply != null) {
+                receivedAnyReply = true
+                lastStatus = reply
+                val readyOk = if (requireNotLoading) {
+                    reply.ready || (reply.readyState == "complete" && !reply.hasBlockingSpinner && reply.domSettled)
+                } else {
+                    !reply.hasBlockingSpinner && reply.domSettled
+                }
+                if (readyOk) return reply
+            } else if (!receivedAnyReply) {
+                // Bridge does not implement/reply to CHECK_PAGE_READY in this environment — don't stall
+                return null
+            }
+            delay(minOf(380L, maxWaitMs.coerceAtLeast(10L)))
+        }
+        return lastStatus
+    }
+
     private suspend fun findSearchBoxAnchor(providerId: String): DomLobbyFingerprintEntity? {
         return fingerprintStore.getFingerprint(providerId, ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX)
-            ?: fingerprintStore.getFingerprint(providerId, ProviderPlaybookRegistry.ANCHOR_LEGACY_SEARCH_GAMES)
     }
 
     private suspend fun executeSearchTapAndType(
         tabId: String,
+        playbookDisplayName: String,
+        stepPrefix: String,
         exactQuery: String,
         searchAnchor: DomLobbyFingerprintEntity,
         searchCoords: Pair<Int, Int>,
         firstResultCoords: Pair<Int, Int>,
         settleMs: Long
     ): Boolean {
+        // 1. Calmly click inside the calibrated Search Box
+        _bannerState.value = VisionNavBannerState(
+            tabId = tabId,
+            isRunning = true,
+            message = "$stepPrefix Clicking Search Box on $playbookDisplayName..."
+        )
         val tappedSearch = frameCapturer.dispatchNativeTap(searchCoords.first, searchCoords.second)
-        if (!tappedSearch) return false
-        delay(minOf(450L, settleMs.coerceAtLeast(40L)))
+        if (!tappedSearch) {
+            val domTapFallback = bridgeClient.sendCommand(
+                GameCommand(
+                    tabId = tabId,
+                    command = "TAP_LEARNED_FINGERPRINT",
+                    cssSelector = searchAnchor.cssSelector,
+                    xNorm = searchCoords.first,
+                    yNorm = searchCoords.second
+                )
+            )
+            if (!domTapFallback) return false
+        }
 
-        // Channel 1: SPA-safe DOM search input setter + auto-retry drawer open + Enter
+        // Wait naturally for search input / search drawer to open & focus
+        delay(minOf(pace.afterTapSearchPauseMs, settleMs.coerceAtLeast(15L)))
+
+        // 2. Type the exact game name character-by-character with human rhythm
+        _bannerState.value = VisionNavBannerState(
+            tabId = tabId,
+            isRunning = true,
+            message = "$stepPrefix Typing \"$exactQuery\"..."
+        )
         val domTypeSent = bridgeClient.sendCommand(
             GameCommand(
                 tabId = tabId,
@@ -449,28 +648,41 @@ class HybridLobbyNavigator(
                 cssSelector = searchAnchor.cssSelector,
                 xNorm = searchCoords.first,
                 yNorm = searchCoords.second,
-                textToType = exactQuery
+                textToType = exactQuery,
+                humanPace = pace.humanTypingEnabled,
+                charDelayMs = pace.charDelayMs
             )
         )
         var typedViaDom = false
         if (domTypeSent) {
-            val confirm = withTimeoutOrNull(minOf(1_100L, settleMs.coerceAtLeast(100L))) {
+            val typingBudgetMs = pace.typingWaitBaseMs + (exactQuery.length.toLong() * pace.typingPerCharBudgetMs)
+            val confirm = withTimeoutOrNull(typingBudgetMs) {
                 bridgeClient.incomingEvents
                     .filter { it.tabId == tabId && it is GameEvent.FingerprintTapResult }
                     .firstOrNull() as? GameEvent.FingerprintTapResult
             }
             typedViaDom = confirm?.found == true
         }
-        // Channel 2: Automatic Android native KeyEvent typing fallback if DOM input wasn't reachable
+        // Channel 2: Human-paced Android native KeyEvent fallback if DOM input wasn't reachable
         if (!typedViaDom) {
-            frameCapturer.dispatchNativeText(exactQuery, submitEnter = true)
+            val nativeTyped = frameCapturer.dispatchNativeText(exactQuery, submitEnter = true)
+            if (!nativeTyped && !domTypeSent) return false
         }
 
-        delay(settleMs)
+        // 3. Wait for live search results to finish loading and settle
         _bannerState.value = VisionNavBannerState(
             tabId = tabId,
             isRunning = true,
-            message = "Opening \"$exactQuery\" (first search result)..."
+            message = "$stepPrefix Waiting for \"$exactQuery\" results to load..."
+        )
+        delay(settleMs)
+        awaitDomPageReady(tabId, pace.resultsReadyMaxWaitMs, requireNotLoading = false)
+
+        // 4. Calmly click the calibrated First Result
+        _bannerState.value = VisionNavBannerState(
+            tabId = tabId,
+            isRunning = true,
+            message = "$stepPrefix Opening \"$exactQuery\" (First Result)..."
         )
         val tappedFirstNative = frameCapturer.dispatchNativeTap(firstResultCoords.first, firstResultCoords.second)
         if (!tappedFirstNative) {
@@ -495,9 +707,6 @@ class HybridLobbyNavigator(
         displayTarget: String,
         stepPrefix: String = "[AI Vision]"
     ): VisionNavResult {
-        // -------------------------------------------------------------------------
-        // Direct Gemini Vision Escalation (up to 6 steps)
-        // -------------------------------------------------------------------------
         var lastCapturedFingerprint: GameEvent.VisionFingerprintCaptured? = null
         var discoveredGameName: String? = null
 
@@ -513,7 +722,7 @@ class HybridLobbyNavigator(
             )
 
             val jpeg = frameCapturer.captureCompressedJpeg()
-                ?: return fail(tabId, "Browser screen is still rendering. Wait a moment or tap Calibrate.")
+                ?: return fail(tabId, "Browser screen is still rendering. Wait a moment or use Calibrator.")
 
             val actionResult = visionApiClient.requestVisionStep(
                 screenshotJpeg = jpeg,
@@ -621,13 +830,12 @@ class HybridLobbyNavigator(
                 }
 
                 else -> {
-                    // WAIT or transient loading frame
                     delay(stepSettleDelayMs)
                 }
             }
         }
 
-        return fail(tabId, "Could not locate $displayTarget within $maxVisionSteps steps. Try tapping Calibrate once.")
+        return fail(tabId, "Could not locate $displayTarget within $maxVisionSteps steps. Try calibrating Search Box & First Result.")
     }
 
     private suspend fun saveFingerprintDirect(
@@ -640,8 +848,8 @@ class HybridLobbyNavigator(
         yNorm: Int
     ) {
         if (cssSelector.isBlank() && textMatch.isBlank()) return
-        val cleanBase = lobbyUrl.substringBefore("#xy=")
-        val encodedPattern = if (xNorm > 0 || yNorm > 0) "$cleanBase#xy=$xNorm,$yNorm" else cleanBase
+        val cleanBase = stripEncodedCoords(lobbyUrl)
+        val encodedPattern = if (xNorm > 0 || yNorm > 0) "$cleanBase#v2&xy=$xNorm,$yNorm" else cleanBase
         fingerprintStore.upsert(
             DomLobbyFingerprintEntity(
                 providerId = providerId,
@@ -791,7 +999,6 @@ class HybridLobbyNavigator(
         fun prettyGameTitle(gameId: String): String {
             return when (normalizeGameId(gameId)) {
                 ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX,
-                ProviderPlaybookRegistry.ANCHOR_LEGACY_SEARCH_GAMES,
                 "SEARCH_INPUT" -> "Search Box"
                 ProviderPlaybookRegistry.ANCHOR_SEARCH_FIRST_RESULT -> "First Search Result"
                 ProviderPlaybookRegistry.ANCHOR_CRASH_MENU -> "Crash Category Menu"
@@ -799,10 +1006,17 @@ class HybridLobbyNavigator(
             }
         }
 
+        fun stripEncodedCoords(pattern: String): String =
+            pattern.substringBefore("#v2&xy=").substringBefore("#xy=")
+
         fun parseEncodedCoords(pattern: String): Pair<Int, Int>? {
-            val idx = pattern.indexOf("#xy=")
-            if (idx < 0) return null
-            val parts = pattern.substring(idx + 4).split(",")
+            val v2Idx = pattern.indexOf("#v2&xy=")
+            val rawCoords = when {
+                v2Idx >= 0 -> pattern.substring(v2Idx + 7)
+                pattern.indexOf("#xy=") >= 0 -> pattern.substring(pattern.indexOf("#xy=") + 4)
+                else -> return null
+            }
+            val parts = rawCoords.split(",")
             if (parts.size != 2) return null
             val x = parts[0].trim().toIntOrNull() ?: return null
             val y = parts[1].trim().toIntOrNull() ?: return null

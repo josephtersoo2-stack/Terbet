@@ -56,8 +56,24 @@ data class ProviderPlaybook(
     val supportsCategoryMenu: Boolean,
     val orderedStrategies: List<LobbyNavStrategy>,
     val recommendedCalibrationTargets: List<String>,
-    val searchSettleMs: Long = 1_250L
-)
+    val gamesLobbyUrl: String? = null,
+    val searchSettleMs: Long = 1_850L
+) {
+    /**
+     * Returns true when [currentUrl] is already on this provider's Games lobby route
+     * (e.g. `football.com/ng/games`), false when sitting on Home or another section.
+     */
+    fun isOnGamesLobbyUrl(currentUrl: String?): Boolean {
+        val target = gamesLobbyUrl?.trim()?.lowercase() ?: return true
+        val live = currentUrl?.trim()?.lowercase().orEmpty()
+        if (live.isBlank()) return false
+        return when (providerId.uppercase()) {
+            "FOOTBALL_COM" -> live.contains("football.com") && live.contains("/games")
+            "SPORTYBET" -> live.contains("sportybet.com") && live.contains("/games")
+            else -> live.startsWith(target.substringBefore("?"))
+        }
+    }
+}
 
 /**
  * Central registry of:
@@ -67,7 +83,6 @@ data class ProviderPlaybook(
 object ProviderPlaybookRegistry {
 
     const val ANCHOR_SEARCH_BOX = "SEARCH_BOX"
-    const val ANCHOR_LEGACY_SEARCH_GAMES = "SEARCH_GAMES"
     const val ANCHOR_SEARCH_FIRST_RESULT = "SEARCH_FIRST_RESULT"
     const val ANCHOR_CRASH_MENU = "CRASH_MENU"
 
@@ -182,7 +197,8 @@ object ProviderPlaybookRegistry {
             "SUPER_JET",
             ANCHOR_CRASH_MENU
         ),
-        searchSettleMs = 1_250L
+        gamesLobbyUrl = "https://www.football.com/ng/games",
+        searchSettleMs = 1_850L
     )
 
     private val sportyBetPlaybook = ProviderPlaybook(
@@ -204,7 +220,8 @@ object ProviderPlaybookRegistry {
             "SUPER_HERO",
             ANCHOR_CRASH_MENU
         ),
-        searchSettleMs = 1_300L
+        gamesLobbyUrl = "https://www.sportybet.com/ng/games",
+        searchSettleMs = 1_850L
     )
 
     private val bet9jaPlaybook = ProviderPlaybook(
@@ -223,7 +240,8 @@ object ProviderPlaybookRegistry {
             "SUPER_HERO",
             "SUPER_JET",
             ANCHOR_CRASH_MENU
-        )
+        ),
+        gamesLobbyUrl = "https://casino.bet9ja.com/"
     )
 
     /**
@@ -380,7 +398,6 @@ object ProviderPlaybookRegistry {
     fun isSearchAnchorKey(key: String): Boolean {
         val norm = key.trim().uppercase()
         return norm == ANCHOR_SEARCH_BOX ||
-            norm == ANCHOR_LEGACY_SEARCH_GAMES ||
             norm == ANCHOR_SEARCH_FIRST_RESULT
     }
 }

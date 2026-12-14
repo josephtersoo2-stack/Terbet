@@ -137,12 +137,26 @@ sealed class GameEvent {
         val yNorm: Int = 0,
         val timestamp: Long = System.currentTimeMillis()
     ) : GameEvent()
+
+    @Serializable
+    @SerialName("PAGE_READY_STATUS")
+    data class PageReadyStatus(
+        override val tabId: String = "session",
+        val ready: Boolean = false,
+        val readyState: String = "loading",
+        val hasBlockingSpinner: Boolean = false,
+        val domSettled: Boolean = false,
+        val url: String = "",
+        val searchInputFocused: Boolean = false,
+        val searchResultsCount: Int = 0,
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
 }
 
 @Serializable
 data class GameCommand(
     val tabId: String,
-    val command: String, // "PLACE_BET", "CASH_OUT", "SET_AUTO_BET", "APPLY_OTA_SELECTORS", "RUN_DOM_SELF_TEST", "TAP_LEARNED_FINGERPRINT", "VISION_POINT_ACTION", "DOM_NAVIGATE_LOBBY", "START_CALIBRATION", "STOP_CALIBRATION"
+    val command: String, // "PLACE_BET", "CASH_OUT", "SET_AUTO_BET", "APPLY_OTA_SELECTORS", "RUN_DOM_SELF_TEST", "TAP_LEARNED_FINGERPRINT", "VISION_POINT_ACTION", "DOM_NAVIGATE_LOBBY", "INSPECT_POINT", "TYPE_SEARCH_QUERY", "CHECK_PAGE_READY"
     val panel: Int = 1,
     val stake: Double? = null,
     val autoCashout: Double? = null,
@@ -157,7 +171,9 @@ data class GameCommand(
     val textToType: String? = null,
     val targetGame: String? = null,
     val priorityGames: List<String>? = null,
-    val calibrationTarget: String? = null
+    val calibrationTarget: String? = null,
+    val humanPace: Boolean? = null,
+    val charDelayMs: Int? = null
 )
 
 object BrowserBridgeCodec {
@@ -185,6 +201,7 @@ object BrowserBridgeCodec {
             is GameEvent.VisionFingerprintCaptured -> decoded.copy(tabId = overrideTabId)
             is GameEvent.DomLobbyNavResult -> decoded.copy(tabId = overrideTabId)
             is GameEvent.CalibrationCaptured -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.PageReadyStatus -> decoded.copy(tabId = overrideTabId)
         }
     }
 

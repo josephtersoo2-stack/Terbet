@@ -129,10 +129,8 @@ fun BrowserScreen(
     onEmergencyStop: () -> Unit,
     onLaunchVisionNavigator: () -> Unit = {},
     onDismissVisionBanner: () -> Unit = {},
-    onStartCalibration: (String) -> Unit = {},
-    onCancelCalibration: () -> Unit = {},
-    onTestCalibration: (providerId: String, targetKey: String) -> Unit = { _, _ -> },
     onDeleteCalibration: (providerId: String, targetKey: String) -> Unit = { _, _ -> },
+    onClearAllCalibrations: (providerId: String) -> Unit = {},
     onClearCalibrationFeedback: () -> Unit = {},
     onInspectSpatialPoint: (xNorm: Int, yNorm: Int, targetKey: String) -> Unit = { _, _, _ -> },
     onSaveSpatialCalibration: (
@@ -427,7 +425,7 @@ fun BrowserScreen(
 
         // 2b. Dedicated Non-Wrapping Smart Tools Bar (Auto-Find, Live Spatial Calibrator, Quick Test)
         if (activeTab != null) {
-            val calibratorOpen = showSpatialCalibrator || state.activeCalibrationTarget != null
+            val calibratorOpen = showSpatialCalibrator
             val savedCount = providerCalibrations.size
             Row(
                 modifier = Modifier
@@ -485,9 +483,6 @@ fun BrowserScreen(
                     ),
                     modifier = Modifier
                         .clickable {
-                            if (state.activeCalibrationTarget != null) {
-                                onCancelCalibration()
-                            }
                             showSpatialCalibrator = !showSpatialCalibrator
                             if (!showSpatialCalibrator) {
                                 onClearCalibrationFeedback()
@@ -591,41 +586,6 @@ fun BrowserScreen(
                             Text(
                                 text = "1st: $primaryNavLabel",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = ext.textPrimary,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-                }
-
-                // Quick 1-tap test chip for the most recently calibrated item when on lobby
-                if (!iframeAttached && !calibratorOpen && providerCalibrations.isNotEmpty()) {
-                    val primaryCal = providerCalibrations.firstOrNull { it.gameId.equals("AVIATOR", true) }
-                        ?: providerCalibrations.first()
-                    val primaryTitle = HybridLobbyNavigator.prettyGameTitle(primaryCal.gameId)
-                    Surface(
-                        shape = RoundedCornerShape(9.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, ext.borderSubtle),
-                        modifier = Modifier
-                            .clickable { onTestCalibration(activeProviderId, primaryCal.gameId) }
-                            .testTag("browser_quick_test_calibration_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.PlayArrow,
-                                contentDescription = "Test calibrated $primaryTitle",
-                                tint = ext.profitEmerald,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = "Test $primaryTitle",
-                                style = MaterialTheme.typography.labelMedium,
                                 color = ext.textPrimary,
                                 maxLines = 1,
                                 softWrap = false
@@ -807,6 +767,7 @@ fun BrowserScreen(
                         onTestSpatialTap = onTestSpatialTap,
                         onTestSearchFlow = onTestSearchFlow,
                         onDeleteCalibration = onDeleteCalibration,
+                        onClearAllCalibrations = onClearAllCalibrations,
                         onClose = {
                             showSpatialCalibrator = false
                             onClearCalibrationFeedback()
@@ -943,65 +904,8 @@ fun BrowserScreen(
                         }
                     }
 
-                    val calibrationTarget = state.activeCalibrationTarget
-                    if (calibrationTarget != null) {
-                        val targetLabel = HybridLobbyNavigator.prettyGameTitle(calibrationTarget)
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("browser_calibration_banner"),
-                            shape = RoundedCornerShape(12.dp),
-                            color = ext.profitEmerald.copy(alpha = 0.96f),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f))
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.TrackChanges,
-                                    contentDescription = "Calibration mode active",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Calibrate: Tap $targetLabel on the page",
-                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                        color = Color.White,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "TerBet will save a $0 instant tap shortcut so future launches skip AI Vision.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = Color.White.copy(alpha = 0.92f),
-                                        maxLines = 2
-                                    )
-                                }
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = Color.White,
-                                    modifier = Modifier
-                                        .clickable(onClick = onCancelCalibration)
-                                        .testTag("browser_calibration_cancel_button")
-                                ) {
-                                    Text(
-                                        text = "Cancel",
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = ext.profitEmerald,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
                     val visionBanner = state.visionBanner
-                    if (visionBanner != null && activeMission == null && calibrationTarget == null) {
+                    if (visionBanner != null && activeMission == null) {
                         val isBlocker = visionBanner.needsUserIntervention
                         Surface(
                             modifier = Modifier
