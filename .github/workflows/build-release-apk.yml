@@ -59,7 +59,20 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Assemble Release APK
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: |
+          VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          ./gradlew :app:assembleRelease -PTERBET_VERSION_CODE="$VERSION_CODE" --no-daemon
+
+      - name: Verify Signed Release APK
+        run: |
+          APK="app/build/outputs/apk/release/app-release.apk"
+          test -s "$APK"
+          BUILD_TOOLS=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          echo "Using build-tools: $BUILD_TOOLS"
+          "$BUILD_TOOLS/zipalign" -c 4 "$APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 10 || true
 
       - name: Package APK & SHA-256 Checksum
         run: |
@@ -79,19 +92,26 @@ jobs:
               release-artifact/TerBet-v1.0.0-release.apk.sha256 \
               --clobber
             gh release edit latest \
-              --notes "Direct Android APK download (no ZIP extraction needed). Built from commit ${GITHUB_SHA::7}."
+              --notes "Direct Android APK download (no ZIP extraction needed). VersionCode ${VERSION_CODE}, commit ${GITHUB_SHA::7}."
           else
             gh release create latest \
               release-artifact/TerBet-v1.0.0-release.apk \
               release-artifact/TerBet-v1.0.0-release.apk.sha256 \
               --title "TerBet Latest APK" \
-              --notes "Direct Android APK download (no ZIP extraction needed). Built from commit ${GITHUB_SHA::7}." \
+              --notes "Direct Android APK download (no ZIP extraction needed). VersionCode ${VERSION_CODE}, commit ${GITHUB_SHA::7}." \
               --target "${GITHUB_SHA}"
           fi
 
-      - name: Upload Downloadable Release APK Artifact
+      - name: Upload Direct Release APK Artifact (Unzipped)
         uses: actions/upload-artifact@v7
         with:
-          name: TerBet-v1.0.0-release-apk
-          path: release-artifact/
+          path: release-artifact/TerBet-v1.0.0-release.apk
+          archive: false
+          retention-days: 30
+
+      - name: Upload APK SHA-256 Checksum
+        uses: actions/upload-artifact@v7
+        with:
+          path: release-artifact/TerBet-v1.0.0-release.apk.sha256
+          archive: false
           retention-days: 30

@@ -17,7 +17,10 @@ android {
     applicationId = "com.terbet.app"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
+    val ciVersionCode = (project.findProperty("TERBET_VERSION_CODE") as? String)
+        ?.toIntOrNull()
+        ?.takeIf { it > 0 }
+    versionCode = ciVersionCode ?: 2
     versionName = "1.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
