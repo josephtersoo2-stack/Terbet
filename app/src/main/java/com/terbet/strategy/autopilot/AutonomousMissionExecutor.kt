@@ -4,6 +4,7 @@ import android.util.Log
 import com.terbet.core.browser.TabManager
 import com.terbet.core.browser.vision.GeckoFrameCapturer
 import com.terbet.core.browser.vision.HybridLobbyNavigator
+import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.browser.vision.VisionNavResult
 import com.terbet.core.database.BotRuntimeStateEntity
 import com.terbet.core.database.BrowserTabEntity
@@ -95,7 +96,8 @@ class AutonomousMissionExecutor(
     private val onOpenBrowser: () -> Unit,
     private val onStartEngineService: () -> Unit,
     private val onEnqueueCloudSync: () -> Unit,
-    private val onFeedback: (String) -> Unit
+    private val onFeedback: (String) -> Unit,
+    private val preferredCrashGamesProvider: () -> List<String> = { ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES }
 ) {
     private val _missionState = MutableStateFlow<AutonomousMissionState?>(null)
     val missionState: StateFlow<AutonomousMissionState?> = _missionState.asStateFlow()
@@ -522,9 +524,11 @@ class AutonomousMissionExecutor(
         val tab = database.workspaceDao().getTabById(tabId)
             ?: return StepExecutionOutcome.Failed("Browser tab $tabId no longer exists")
         val providerId = resolveProviderId(step.providerId ?: tab.providerId)
+        val preferredRoster = preferredCrashGamesProvider()
+            .ifEmpty { ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES }
         val targetGame = step.targetGame?.trim()?.ifBlank { null }
             ?: step.gameId?.trim()?.ifBlank { null }
-            ?: "AVIATOR"
+            ?: preferredRoster.first()
 
         // Bring Browser screen to foreground and wait for GeckoView surface attachment
         withContext(Dispatchers.Main) { onOpenBrowser() }
@@ -553,7 +557,8 @@ class AutonomousMissionExecutor(
                 tabId = tabId,
                 providerId = providerId,
                 gameId = targetGame,
-                lobbyUrl = currentUrl
+                lobbyUrl = currentUrl,
+                preferredCrashGames = preferredRoster
             )
         ) {
             is VisionNavResult.Success -> {

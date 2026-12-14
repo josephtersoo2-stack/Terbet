@@ -38,6 +38,7 @@ import com.terbet.core.model.browser.TabNavigationSnapshot
 import android.content.Intent
 import android.net.Uri
 import com.terbet.core.browser.vision.HybridLobbyNavigator
+import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.browser.vision.VisionNavBannerState
 import com.terbet.core.browser.vision.VisionNavResult
 import com.terbet.core.model.browser.GameCommand
@@ -202,7 +203,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         onOpenBrowser = { _navigationRequests.tryEmit("browser") },
         onStartEngineService = { startEngineService() },
         onEnqueueCloudSync = { CloudSyncWorker.enqueueImmediate(app) },
-        onFeedback = { msg -> _syncFeedback.value = msg }
+        onFeedback = { msg -> _syncFeedback.value = msg },
+        preferredCrashGamesProvider = { uiState.value.preferences.selectedCrashGames }
     )
 
     private val coreDataFlow = combine(
@@ -1606,14 +1608,35 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
-    fun launchHybridVisionForActiveTab() = viewModelScope.launch {
+    fun toggleCrashGameSelection(gameIdOrName: String) = viewModelScope.launch {
+        val updated = container.preferencesRepository.toggleCrashGameSelection(gameIdOrName)
+        val label = ProviderPlaybookRegistry.resolveDisplayName(gameIdOrName)
+        val enabled = ProviderPlaybookRegistry.normalizeGameId(gameIdOrName) in updated
+        _syncFeedback.value = if (enabled) {
+            "Added $label to bot crash roster (${updated.size} active)"
+        } else {
+            "Removed $label from bot crash roster (${updated.size} active)"
+        }
+    }
+
+    fun setSelectedCrashGames(gameIds: List<String>) = viewModelScope.launch {
+        container.preferencesRepository.setSelectedCrashGames(gameIds)
+        _syncFeedback.value = "Updated bot crash roster (${gameIds.distinct().size.coerceAtLeast(1)} games)"
+    }
+
+    fun launchHybridVisionForActiveTab(overrideGameId: String? = null) = viewModelScope.launch {
         val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
             ?: uiState.value.tabs.firstOrNull() ?: return@launch
+        val preferredRoster = uiState.value.preferences.selectedCrashGames
+        val targetGameId = overrideGameId?.takeIf { it.isNotBlank() } ?: activeTab.gameId
+        val liveUrl = uiState.value.tabNavigation[activeTab.tabId]?.currentUrl?.takeIf { it.isNotBlank() }
+            ?: activeTab.currentUrl
         val result = container.hybridLobbyNavigator.navigateToGame(
             tabId = activeTab.tabId,
             providerId = activeTab.providerId,
-            gameId = activeTab.gameId,
-            lobbyUrl = activeTab.currentUrl
+            gameId = targetGameId,
+            lobbyUrl = liveUrl,
+            preferredCrashGames = preferredRoster
         )
         when (result) {
             is VisionNavResult.Success -> {
@@ -1634,7 +1657,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                 _syncFeedback.value = if (result.usedVision) {
                     "Gemini Vision entered $chosenTitle and saved $0 shortcut"
                 } else {
-                    "Opened $chosenTitle via $0 DOM navigation"
+                    "Opened $chosenTitle via calibrated navigation"
                 }
             }
             is VisionNavResult.NeedsUserIntervention -> {
@@ -1644,6 +1667,33 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                 _syncFeedback.value = result.reason
             }
         }
+    }
+
+    fun testCalibratedSearchFlow(
+        providerId: String,
+        targetGameId: String,
+        lobbyUrl: String
+    ) = viewModelScope.launch {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull()
+        if (activeTab == null) {
+            _syncFeedback.value = "Open Football.com in the Browser first to test search"
+            return@launch
+        }
+        val queryLabel = ProviderPlaybookRegistry.resolveExactSearchQuery(targetGameId)
+        _syncFeedback.value = "Testing calibrated Search for \"$queryLabel\"..."
+        val outcome = container.hybridLobbyNavigator.testCalibratedSearchFlow(
+            tabId = activeTab.tabId,
+            providerId = providerId,
+            targetGameId = targetGameId,
+            lobbyUrl = lobbyUrl
+        )
+        _calibrationTestFeedback.value = CalibrationTestFeedback(
+            targetKey = ProviderPlaybookRegistry.ANCHOR_SEARCH_FIRST_RESULT,
+            passed = outcome.succeeded,
+            detail = outcome.detail
+        )
+        _syncFeedback.value = outcome.detail
     }
 
     fun startBrowserCalibration(targetKey: String) {
@@ -1953,9 +2003,18 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                 tabsForProvider.maxOfOrNull { it.realWalletBalanceNgn } ?: 0.0
             }
 
+        val selectedGamesNote = stateSnapshot.preferences.selectedCrashGames
+            .map { ProviderPlaybookRegistry.resolveExactSearchQuery(it) }
+            .joinToString(", ")
+        val enrichedPrompt = if (selectedGamesNote.isNotBlank()) {
+            "$prompt\n[User Preferred Football.com Crash Games: $selectedGamesNote]"
+        } else {
+            prompt
+        }
+
         val chatResult = container.cloudRepository.requestAgentChat(
             AgentChatRequestDto(
-                message = prompt,
+                message = enrichedPrompt,
                 tabId = activeTabId,
                 autonomyMode = autonomyMode.name,
                 clientStrategies = clientStrategies,

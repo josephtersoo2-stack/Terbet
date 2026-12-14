@@ -1214,6 +1214,66 @@
         break;
       }
 
+      case "TYPE_SEARCH_QUERY": {
+        if (isIframe) return;
+        const query = String(cmd.textToType || "").trim();
+        let inputEl = null;
+
+        const active = document.activeElement;
+        if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+          inputEl = active;
+        }
+        if (!inputEl && cmd.cssSelector && typeof cmd.cssSelector === "string" && cmd.cssSelector.trim().length > 0) {
+          try {
+            const candidate = document.querySelector(cmd.cssSelector);
+            if (candidate) {
+              inputEl = (candidate.tagName === "INPUT" || candidate.tagName === "TEXTAREA")
+                ? candidate
+                : candidate.querySelector("input, textarea");
+            }
+          } catch (_) {}
+        }
+        if (!inputEl) {
+          inputEl = findSearchGamesInput();
+        }
+        if (!inputEl && cmd.xNorm !== undefined && cmd.xNorm !== null && cmd.yNorm !== undefined && cmd.yNorm !== null) {
+          const px = Math.max(0, Math.min(window.innerWidth - 1, Math.round((Number(cmd.xNorm) / 1000) * window.innerWidth)));
+          const py = Math.max(0, Math.min(window.innerHeight - 1, Math.round((Number(cmd.yNorm) / 1000) * window.innerHeight)));
+          const hit = document.elementFromPoint(px, py);
+          if (hit) {
+            inputEl = (hit.tagName === "INPUT" || hit.tagName === "TEXTAREA")
+              ? hit
+              : (hit.closest && hit.closest("input, textarea")) || (hit.querySelector && hit.querySelector("input, textarea"));
+          }
+        }
+
+        if (inputEl && query.length > 0) {
+          try {
+            inputEl.focus();
+            setInputValue(inputEl, "");
+            setInputValue(inputEl, query);
+            inputEl.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter", code: "Enter" }));
+            inputEl.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, key: "Enter", code: "Enter" }));
+          } catch (_) {}
+          sendNative({
+            type: "FINGERPRINT_TAP_RESULT",
+            tabId: "session",
+            found: true,
+            selector: `SEARCH_TYPED: ${query}`,
+            timestamp: Date.now()
+          });
+        } else {
+          sendNative({
+            type: "FINGERPRINT_TAP_RESULT",
+            tabId: "session",
+            found: false,
+            selector: "SEARCH_INPUT_NOT_FOUND",
+            timestamp: Date.now()
+          });
+        }
+        break;
+      }
+
       case "TEST_CALIBRATION":
       case "TAP_LEARNED_FINGERPRINT": {
         if (isIframe) return;

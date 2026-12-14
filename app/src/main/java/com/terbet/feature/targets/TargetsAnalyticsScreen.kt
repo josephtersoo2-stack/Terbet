@@ -66,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.terbet.app.TerBetUiState
+import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.database.BetLedgerEntity
 import com.terbet.core.designsystem.NairaText
 import com.terbet.core.designsystem.PillTone
@@ -1184,10 +1185,46 @@ fun TargetsAnalyticsScreen(
                         value = gameInput,
                         onValueChange = { gameInput = it },
                         label = { Text("Crash Game Name") },
-                        placeholder = { Text("e.g. Super Hero, Aviator, SpaceXY") },
+                        placeholder = { Text("e.g. Aviator, Super Hero, Danfo Crash") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("add_split_game_input")
                     )
+                    val quickGames = remember(state.preferences.selectedCrashGames) {
+                        val picked = state.preferences.selectedCrashGames.map {
+                            ProviderPlaybookRegistry.resolveDisplayName(it)
+                        }
+                        val extras = ProviderPlaybookRegistry.FOOTBALL_COM_CRASH_GAMES
+                            .map { it.displayName }
+                            .filterNot { it in picked }
+                            .take(12)
+                        (picked + extras).distinct()
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        quickGames.forEach { name ->
+                            val isChosen = gameInput.equals(name, ignoreCase = true)
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = if (isChosen) ext.profitEmerald else ext.surfaceInput,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isChosen) ext.profitEmerald else ext.borderSubtle
+                                ),
+                                modifier = Modifier.clickable { gameInput = name }
+                            ) {
+                                Text(
+                                    text = name,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isChosen) Color.White else ext.textPrimary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
                     OutlinedTextField(
                         value = allocInput,
                         onValueChange = { allocInput = it.filter { c -> c.isDigit() || c == '.' } },

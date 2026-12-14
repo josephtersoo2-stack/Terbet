@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.BuildConfig
+import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.model.MoneyMath
 import com.terbet.core.model.OrchestratorMode
 import com.terbet.core.model.ThemeMode
@@ -55,7 +56,8 @@ data class AppPreferences(
     val latestApkChangelog: String? = null,
     val showHomepageOnApp: Boolean = true,
     val homepageHeadline: String = "Precision Autonomous Trading Desk",
-    val homepageAnnouncement: String = ""
+    val homepageAnnouncement: String = "",
+    val selectedCrashGames: List<String> = ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES
 )
 
 data class EncryptedSecretBlob(
@@ -110,6 +112,7 @@ class AppPreferencesRepository(private val context: Context) {
         val SHOW_HOMEPAGE_ON_APP = booleanPreferencesKey("show_homepage_on_app")
         val HOMEPAGE_HEADLINE = stringPreferencesKey("homepage_headline")
         val HOMEPAGE_ANNOUNCEMENT = stringPreferencesKey("homepage_announcement")
+        val SELECTED_CRASH_GAMES = stringPreferencesKey("selected_crash_games_csv")
 
         // Keystore-wrapped secrets & PBKDF2 PIN storage
         val DB_PASS_CT = stringPreferencesKey("db_passphrase_ct")
@@ -170,7 +173,8 @@ class AppPreferencesRepository(private val context: Context) {
             homepageHeadline = prefs[Keys.HOMEPAGE_HEADLINE]
                 ?.takeIf { it.isNotBlank() }
                 ?: "Precision Autonomous Trading Desk",
-            homepageAnnouncement = prefs[Keys.HOMEPAGE_ANNOUNCEMENT] ?: ""
+            homepageAnnouncement = prefs[Keys.HOMEPAGE_ANNOUNCEMENT] ?: "",
+            selectedCrashGames = parseSelectedCrashGames(prefs[Keys.SELECTED_CRASH_GAMES])
         )
     }
 
@@ -274,6 +278,44 @@ class AppPreferencesRepository(private val context: Context) {
                 .ifBlank { "Precision Autonomous Trading Desk" }
             it[Keys.HOMEPAGE_ANNOUNCEMENT] = homepageAnnouncement.trim()
         }
+    }
+
+    suspend fun setSelectedCrashGames(gameIds: List<String>) {
+        val cleaned = gameIds
+            .map { ProviderPlaybookRegistry.normalizeGameId(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .ifEmpty { ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES }
+        context.terBetDataStore.edit {
+            it[Keys.SELECTED_CRASH_GAMES] = cleaned.joinToString(",")
+        }
+    }
+
+    suspend fun toggleCrashGameSelection(gameIdOrName: String): List<String> {
+        val targetId = ProviderPlaybookRegistry.normalizeGameId(gameIdOrName)
+        var updated: List<String> = ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES
+        context.terBetDataStore.edit { prefs ->
+            val current = parseSelectedCrashGames(prefs[Keys.SELECTED_CRASH_GAMES]).toMutableList()
+            if (targetId in current) {
+                if (current.size > 1) {
+                    current.remove(targetId)
+                }
+            } else {
+                current.add(targetId)
+            }
+            updated = current.toList()
+            prefs[Keys.SELECTED_CRASH_GAMES] = updated.joinToString(",")
+        }
+        return updated
+    }
+
+    private fun parseSelectedCrashGames(rawCsv: String?): List<String> {
+        if (rawCsv.isNullOrBlank()) return ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES
+        val parsed = rawCsv.split(",")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+        return parsed.ifEmpty { ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES }
     }
 
     suspend fun recordSyncCompleted(epochMs: Long) {

@@ -31,10 +31,15 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.VerticalAlignBottom
+import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -69,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import com.terbet.app.CalibrationTestFeedback
 import com.terbet.app.SpatialInspectionHint
 import com.terbet.core.browser.vision.HybridLobbyNavigator
+import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.database.DomLobbyFingerprintEntity
 import com.terbet.core.designsystem.PillTone
 import com.terbet.core.designsystem.StatusPill
@@ -76,30 +82,24 @@ import com.terbet.core.designsystem.TerBetThemeTokens
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val DEFAULT_SPATIAL_TARGETS = listOf(
-    "AVIATOR",
-    "SUPER_HERO",
-    "SUPER_JET",
-    "CRASH_MENU",
-    "SEARCH_GAMES"
-)
-
 private val CALIBRATOR_ACCENT_BLUE = Color(0xFF1D84FF)
 private val CALIBRATOR_CYAN = Color(0xFF38BDF8)
 
 /**
  * Native Compose Live Spatial Anchor Calibrator layered directly over GeckoView.
  *
- * Captures taps natively in screen & normalized (0..1000) coordinates so cross-origin iframes,
- * canvas games, and Football.com SPA cards never drop taps. Supports instant live native Test Tap
- * dispatch directly onto GeckoView, 1-tap Save Spot into Room, and a Browse/Pick toggle for
- * scrolling or expanding dropdown menus without closing the calibrator.
+ * Features:
+ * - Top/Bottom dock flip + compact Collapse pill so no part of the webpage is ever blocked.
+ * - Environment-aware per-provider playbooks (Football.com puts SEARCH_BOX & SEARCH_FIRST_RESULT
+ *   first; searchless providers focus on direct game spots & category menus).
+ * - Instant native tap-capture + live native Test Tap + end-to-end Test Search verification.
  */
 @Composable
 fun LiveSpatialCalibratorOverlay(
     providerId: String,
     providerDisplayName: String,
     currentUrl: String,
+    selectedCrashGames: List<String>,
     calibratedEntries: List<DomLobbyFingerprintEntity>,
     testFeedback: CalibrationTestFeedback?,
     inspectedHint: SpatialInspectionHint?,
@@ -114,6 +114,7 @@ fun LiveSpatialCalibratorOverlay(
         textMatch: String
     ) -> Unit,
     onTestSpatialTap: (xNorm: Int, yNorm: Int, targetKey: String) -> Unit,
+    onTestSearchFlow: (providerId: String, targetGameId: String, lobbyUrl: String) -> Unit,
     onDeleteCalibration: (providerId: String, targetKey: String) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
@@ -121,9 +122,17 @@ fun LiveSpatialCalibratorOverlay(
     BackHandler(onBack = onClose)
 
     val ext = TerBetThemeTokens.colors
+    val playbook = remember(providerId, currentUrl) {
+        ProviderPlaybookRegistry.resolvePlaybook(providerId, currentUrl)
+    }
+
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
-    var selectedTargetKey by remember { mutableStateOf(DEFAULT_SPATIAL_TARGETS.first()) }
+    var selectedTargetKey by remember(playbook.providerId) {
+        mutableStateOf(playbook.recommendedCalibrationTargets.firstOrNull() ?: "AVIATOR")
+    }
     var pickModeEnabled by remember { mutableStateOf(true) }
+    var dockAtTop by remember { mutableStateOf(false) }
+    var isCollapsed by remember { mutableStateOf(false) }
     var showCustomInput by remember { mutableStateOf(false) }
     var customTargetInput by remember { mutableStateOf("") }
     val draftCoordsByTarget = remember { mutableStateMapOf<String, Pair<Int, Int>>() }
@@ -141,12 +150,27 @@ fun LiveSpatialCalibratorOverlay(
     }
 
     val savedByKey = remember(calibratedEntries) {
-        calibratedEntries.associateBy { HybridLobbyNavigator.normalizeGameId(it.gameId) }
+        val map = LinkedHashMap<String, DomLobbyFingerprintEntity>()
+        calibratedEntries.forEach { entry ->
+            val key = HybridLobbyNavigator.normalizeGameId(entry.gameId)
+            map[key] = entry
+        }
+        // Alias legacy SEARCH_GAMES entry to SEARCH_BOX so prior calibrations immediately work
+        if (!map.containsKey(ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX) &&
+            map.containsKey(ProviderPlaybookRegistry.ANCHOR_LEGACY_SEARCH_GAMES)
+        ) {
+            map[ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX] =
+                map[ProviderPlaybookRegistry.ANCHOR_LEGACY_SEARCH_GAMES]!!
+        }
+        map
     }
 
-    val allTargetKeys = remember(savedByKey) {
-        val extras = savedByKey.keys.filterNot { it in DEFAULT_SPATIAL_TARGETS }
-        DEFAULT_SPATIAL_TARGETS + extras
+    val allTargetKeys = remember(playbook, savedByKey) {
+        val base = playbook.recommendedCalibrationTargets
+        val extras = savedByKey.keys.filterNot {
+            it in base || it == ProviderPlaybookRegistry.ANCHOR_LEGACY_SEARCH_GAMES
+        }
+        base + extras
     }
 
     val savedEntry = savedByKey[selectedTargetKey]
@@ -156,6 +180,25 @@ fun LiveSpatialCalibratorOverlay(
     val draftCoords = draftCoordsByTarget[selectedTargetKey]
     val activeCoords = draftCoords ?: savedCoords
     val hasUnsavedDraft = draftCoords != null && draftCoords != savedCoords
+
+    val searchFlowReady = remember(playbook, savedByKey) {
+        playbook.supportsSearchFlow &&
+            savedByKey[ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX]?.let {
+                HybridLobbyNavigator.parseEncodedCoords(it.lobbyUrlPattern)
+            } != null &&
+            savedByKey[ProviderPlaybookRegistry.ANCHOR_SEARCH_FIRST_RESULT]?.let {
+                HybridLobbyNavigator.parseEncodedCoords(it.lobbyUrlPattern)
+            } != null
+    }
+    val primarySearchTestGameId = remember(selectedCrashGames, selectedTargetKey) {
+        val candidate = selectedTargetKey.takeIf {
+            !ProviderPlaybookRegistry.isSearchAnchorKey(it) && it != ProviderPlaybookRegistry.ANCHOR_CRASH_MENU
+        }
+        candidate ?: selectedCrashGames.firstOrNull() ?: "AVIATOR"
+    }
+    val primarySearchTestName = remember(primarySearchTestGameId) {
+        ProviderPlaybookRegistry.resolveExactSearchQuery(primarySearchTestGameId)
+    }
 
     val activeScreenPx = remember(activeCoords, viewportSize) {
         if (activeCoords != null && viewportSize.width > 0 && viewportSize.height > 0) {
@@ -175,7 +218,9 @@ fun LiveSpatialCalibratorOverlay(
     }
 
     val activeFeedback = testFeedback?.takeIf {
-        HybridLobbyNavigator.normalizeGameId(it.targetKey) == selectedTargetKey
+        val norm = HybridLobbyNavigator.normalizeGameId(it.targetKey)
+        norm == selectedTargetKey ||
+            (searchFlowReady && norm == ProviderPlaybookRegistry.ANCHOR_SEARCH_FIRST_RESULT)
     }
 
     Box(
@@ -211,7 +256,6 @@ fun LiveSpatialCalibratorOverlay(
             val h = size.height
             if (w <= 1f || h <= 1f) return@Canvas
 
-            // Subtle viewport frame indicating active tap-capture mode
             if (pickModeEnabled) {
                 drawRect(
                     color = CALIBRATOR_ACCENT_BLUE.copy(alpha = 0.72f),
@@ -223,7 +267,7 @@ fun LiveSpatialCalibratorOverlay(
 
             // Secondary markers for other already-saved anchors
             savedByKey.forEach { (key, entry) ->
-                if (key == selectedTargetKey) return@forEach
+                if (key == selectedTargetKey || key == ProviderPlaybookRegistry.ANCHOR_LEGACY_SEARCH_GAMES) return@forEach
                 val pt = HybridLobbyNavigator.parseEncodedCoords(entry.lobbyUrlPattern) ?: return@forEach
                 val cx = (pt.first / 1000f) * w
                 val cy = (pt.second / 1000f) * h
@@ -246,7 +290,6 @@ fun LiveSpatialCalibratorOverlay(
                 val center = Offset(cx, cy)
                 val pinColor = if (hasUnsavedDraft) CALIBRATOR_ACCENT_BLUE else ext.profitEmerald
 
-                // Animated expanding ripple on Test Tap
                 if (rippleTrigger > 0 && rippleProgress.value < 1f) {
                     val p = rippleProgress.value
                     val rippleRadius = (16f + p * 46f).dp.toPx()
@@ -264,20 +307,17 @@ fun LiveSpatialCalibratorOverlay(
                     )
                 }
 
-                // Soft outer halo
                 drawCircle(
                     color = pinColor.copy(alpha = 0.20f),
                     radius = 22.dp.toPx(),
                     center = center
                 )
-                // Crisp outer target ring
                 drawCircle(
                     color = pinColor,
                     radius = 15.dp.toPx(),
                     center = center,
                     style = Stroke(width = 2.5.dp.toPx())
                 )
-                // Crosshair ticks
                 val tickInner = 7.dp.toPx()
                 val tickOuter = 23.dp.toPx()
                 val tickStroke = 2.dp.toPx()
@@ -286,179 +326,375 @@ fun LiveSpatialCalibratorOverlay(
                 drawLine(pinColor, Offset(cx, cy - tickOuter), Offset(cx, cy - tickInner), tickStroke)
                 drawLine(pinColor, Offset(cx, cy + tickInner), Offset(cx, cy + tickOuter), tickStroke)
 
-                // White outline + solid center pinpoint
                 drawCircle(color = Color.White, radius = 5.5.dp.toPx(), center = center)
                 drawCircle(color = pinColor, radius = 3.5.dp.toPx(), center = center)
             }
         }
 
-        // 2. Docked Live Spatial Anchor Calibrator Sheet (does NOT block webpage above)
-        Surface(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .pointerInput(Unit) {
-                    // Absorb touches on the docked panel so taps on controls never alter webpage coordinates
-                    detectTapGestures { }
-                }
-                .testTag("spatial_calibrator_sheet"),
-            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
-            border = BorderStroke(1.dp, ext.borderSubtle),
-            shadowElevation = 12.dp
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                // Header Row: Target Badge + Title + Pick/Browse Toggle + Close
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(CALIBRATOR_ACCENT_BLUE.copy(alpha = 0.16f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.GpsFixed,
-                            contentDescription = "Live Spatial Anchor Calibrator",
-                            tint = CALIBRATOR_ACCENT_BLUE,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
+        // 2. Docked (Top or Bottom) or Compact Collapsed Calibrator Control Surface
+        val panelAlignment = if (dockAtTop) Alignment.TopCenter else Alignment.BottomCenter
 
+        if (isCollapsed) {
+            Surface(
+                modifier = Modifier
+                    .align(panelAlignment)
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                    .pointerInput(Unit) { detectTapGestures { } }
+                    .testTag("spatial_calibrator_collapsed_pill"),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                border = BorderStroke(
+                    1.2.dp,
+                    if (hasUnsavedDraft) CALIBRATOR_ACCENT_BLUE else ext.profitEmerald.copy(alpha = 0.65f)
+                ),
+                shadowElevation = 10.dp
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.GpsFixed,
+                        contentDescription = null,
+                        tint = if (hasUnsavedDraft) CALIBRATOR_ACCENT_BLUE else ext.profitEmerald,
+                        modifier = Modifier.size(18.dp)
+                    )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Live Spatial Anchor Calibrator",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            text = selectedTargetKey,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                             color = ext.textPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (pickModeEnabled) {
-                                "Tap exact element on $providerDisplayName to mark spot"
-                            } else {
-                                "Browse mode — scroll or open menus, then tap Pick"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
+                            text = activeCoords?.let { "Norm (${it.first}, ${it.second})" }
+                                ?: if (pickModeEnabled) "Tap page to mark spot" else "Browse mode",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                             color = ext.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
 
+                    // Pick / Browse quick switch
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (pickModeEnabled) {
-                            CALIBRATOR_ACCENT_BLUE.copy(alpha = 0.16f)
-                        } else {
-                            ext.warningAmber.copy(alpha = 0.18f)
-                        },
-                        border = BorderStroke(
-                            1.dp,
-                            if (pickModeEnabled) CALIBRATOR_ACCENT_BLUE else ext.warningAmber
-                        ),
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (pickModeEnabled) CALIBRATOR_ACCENT_BLUE.copy(alpha = 0.16f) else ext.warningAmber.copy(alpha = 0.18f),
+                        border = BorderStroke(1.dp, if (pickModeEnabled) CALIBRATOR_ACCENT_BLUE else ext.warningAmber),
                         modifier = Modifier
                             .clickable { pickModeEnabled = !pickModeEnabled }
-                            .testTag("calibrator_mode_toggle")
+                            .testTag("calibrator_collapsed_mode_toggle")
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        Text(
+                            text = if (pickModeEnabled) "Pick" else "Browse",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = if (pickModeEnabled) CALIBRATOR_ACCENT_BLUE else ext.warningAmber,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    // Quick inline Save when user tapped a new spot while collapsed
+                    if (hasUnsavedDraft && activeCoords != null) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = ext.profitEmerald,
+                            modifier = Modifier
+                                .clickable {
+                                    onSaveSpatialCalibration(
+                                        providerId,
+                                        selectedTargetKey,
+                                        currentUrl,
+                                        activeCoords.first,
+                                        activeCoords.second,
+                                        matchingHint?.cssSelector.orEmpty(),
+                                        matchingHint?.textMatch.orEmpty()
+                                    )
+                                    draftCoordsByTarget.remove(selectedTargetKey)
+                                }
+                                .testTag("calibrator_collapsed_save_button")
                         ) {
-                            Icon(
-                                imageVector = if (pickModeEnabled) Icons.Filled.TouchApp else Icons.Filled.PanTool,
-                                contentDescription = if (pickModeEnabled) "Switch to Browse mode" else "Switch to Pick mode",
-                                tint = if (pickModeEnabled) CALIBRATOR_ACCENT_BLUE else ext.warningAmber,
-                                modifier = Modifier.size(14.dp)
-                            )
                             Text(
-                                text = if (pickModeEnabled) "Pick" else "Browse",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = if (pickModeEnabled) CALIBRATOR_ACCENT_BLUE else ext.warningAmber,
-                                maxLines = 1,
-                                softWrap = false
+                                text = "Save",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
                             )
                         }
                     }
 
                     IconButton(
-                        onClick = onClose,
+                        onClick = { dockAtTop = !dockAtTop },
                         modifier = Modifier
-                            .size(36.dp)
-                            .testTag("calibrator_close_button")
+                            .size(34.dp)
+                            .testTag("calibrator_flip_dock_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = "Close Calibrator",
+                            imageVector = if (dockAtTop) Icons.Filled.VerticalAlignBottom else Icons.Filled.VerticalAlignTop,
+                            contentDescription = if (dockAtTop) "Move calibrator to bottom" else "Move calibrator to top",
                             tint = ext.textSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = { isCollapsed = false },
+                        modifier = Modifier
+                            .size(34.dp)
+                            .testTag("calibrator_expand_button")
+                    ) {
+                        Icon(
+                            imageVector = if (dockAtTop) Icons.Filled.ExpandMore else Icons.Filled.ExpandLess,
+                            contentDescription = "Expand calibrator panel",
+                            tint = ext.textPrimary,
                             modifier = Modifier.size(20.dp)
                         )
                     }
                 }
+            }
+        } else {
+            val panelShape = if (dockAtTop) {
+                RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp)
+            } else {
+                RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+            }
 
-                // Target Selector Chips Strip
-                Row(
+            Surface(
+                modifier = Modifier
+                    .align(panelAlignment)
+                    .fillMaxWidth()
+                    .pointerInput(Unit) { detectTapGestures { } }
+                    .testTag("spatial_calibrator_sheet"),
+                shape = panelShape,
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
+                border = BorderStroke(1.dp, ext.borderSubtle),
+                shadowElevation = 12.dp
+            ) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp)
                 ) {
-                    allTargetKeys.forEach { key ->
-                        val isSelected = key == selectedTargetKey
-                        val isSaved = savedByKey.containsKey(key)
-                        val chipBg = when {
-                            isSelected -> CALIBRATOR_ACCENT_BLUE
-                            isSaved -> ext.profitEmerald.copy(alpha = 0.12f)
-                            else -> ext.surfaceInput
-                        }
-                        val chipBorder = when {
-                            isSelected -> CALIBRATOR_ACCENT_BLUE
-                            isSaved -> ext.profitEmerald.copy(alpha = 0.55f)
-                            else -> ext.borderSubtle
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = chipBg,
-                            border = BorderStroke(1.dp, chipBorder),
+                    // Header Row: Icon + Title/Environment Badge + Pick/Browse + Flip Top/Bottom + Collapse + Close
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
                             modifier = Modifier
-                                .clickable {
-                                    selectedTargetKey = key
-                                    showCustomInput = false
-                                }
-                                .testTag("calibrator_chip_${key.lowercase()}")
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(CALIBRATOR_ACCENT_BLUE.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.GpsFixed,
+                                contentDescription = "Live Spatial Anchor Calibrator",
+                                tint = CALIBRATOR_ACCENT_BLUE,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Spatial Calibrator",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = ext.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = playbook.environmentBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.profitEmerald,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = if (pickModeEnabled) {
+                                CALIBRATOR_ACCENT_BLUE.copy(alpha = 0.16f)
+                            } else {
+                                ext.warningAmber.copy(alpha = 0.18f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (pickModeEnabled) CALIBRATOR_ACCENT_BLUE else ext.warningAmber
+                            ),
+                            modifier = Modifier
+                                .clickable { pickModeEnabled = !pickModeEnabled }
+                                .testTag("calibrator_mode_toggle")
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                if (isSaved) {
-                                    Icon(
-                                        imageVector = Icons.Filled.CheckCircle,
-                                        contentDescription = "Calibrated",
-                                        tint = if (isSelected) Color.White else ext.profitEmerald,
-                                        modifier = Modifier.size(14.dp)
+                                Icon(
+                                    imageVector = if (pickModeEnabled) Icons.Filled.TouchApp else Icons.Filled.PanTool,
+                                    contentDescription = if (pickModeEnabled) "Switch to Browse mode" else "Switch to Pick mode",
+                                    tint = if (pickModeEnabled) CALIBRATOR_ACCENT_BLUE else ext.warningAmber,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = if (pickModeEnabled) "Pick" else "Browse",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = if (pickModeEnabled) CALIBRATOR_ACCENT_BLUE else ext.warningAmber,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
+                        // Flip Top / Bottom Dock Button
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = ext.surfaceInput,
+                            border = BorderStroke(1.dp, ext.borderSubtle),
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clickable { dockAtTop = !dockAtTop }
+                                .testTag("calibrator_flip_dock_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (dockAtTop) Icons.Filled.VerticalAlignBottom else Icons.Filled.VerticalAlignTop,
+                                    contentDescription = if (dockAtTop) "Dock panel at bottom" else "Flip panel to top",
+                                    tint = ext.textPrimary,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
+
+                        // Collapse to Slim Pill Button
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = ext.surfaceInput,
+                            border = BorderStroke(1.dp, ext.borderSubtle),
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clickable { isCollapsed = true }
+                                .testTag("calibrator_collapse_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (dockAtTop) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                    contentDescription = "Collapse calibrator into slim bar",
+                                    tint = ext.textSecondary,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+
+                        IconButton(
+                            onClick = onClose,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("calibrator_close_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Close Calibrator",
+                                tint = ext.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    // Environment-Aware Target Selector Chips Strip
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        allTargetKeys.forEach { key ->
+                            val isSelected = key == selectedTargetKey
+                            val isSaved = savedByKey.containsKey(key)
+                            val chipBg = when {
+                                isSelected -> CALIBRATOR_ACCENT_BLUE
+                                isSaved -> ext.profitEmerald.copy(alpha = 0.12f)
+                                else -> ext.surfaceInput
+                            }
+                            val chipBorder = when {
+                                isSelected -> CALIBRATOR_ACCENT_BLUE
+                                isSaved -> ext.profitEmerald.copy(alpha = 0.55f)
+                                else -> ext.borderSubtle
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = chipBg,
+                                border = BorderStroke(1.dp, chipBorder),
+                                modifier = Modifier
+                                    .clickable {
+                                        selectedTargetKey = key
+                                        showCustomInput = false
+                                    }
+                                    .testTag("calibrator_chip_${key.lowercase()}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    if (isSaved) {
+                                        Icon(
+                                            imageVector = Icons.Filled.CheckCircle,
+                                            contentDescription = "Calibrated",
+                                            tint = if (isSelected) Color.White else ext.profitEmerald,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = key,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = when {
+                                            isSelected -> Color.White
+                                            isSaved -> ext.profitEmerald
+                                            else -> ext.textPrimary
+                                        },
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (showCustomInput) ext.profitEmerald.copy(alpha = 0.16f) else ext.surfaceInput,
+                            border = BorderStroke(
+                                1.dp,
+                                if (showCustomInput) ext.profitEmerald else ext.borderSubtle
+                            ),
+                            modifier = Modifier
+                                .clickable { showCustomInput = !showCustomInput }
+                                .testTag("calibrator_custom_chip")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Add,
+                                    contentDescription = "Add custom spot",
+                                    tint = ext.textPrimary,
+                                    modifier = Modifier.size(14.dp)
+                                )
                                 Text(
-                                    text = key,
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = when {
-                                        isSelected -> Color.White
-                                        isSaved -> ext.profitEmerald
-                                        else -> ext.textPrimary
-                                    },
+                                    text = "Custom",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = ext.textPrimary,
                                     maxLines = 1,
                                     softWrap = false
                                 )
@@ -466,273 +702,285 @@ fun LiveSpatialCalibratorOverlay(
                         }
                     }
 
-                    // + Custom Target Chip
+                    // Optional Inline Custom Target Creator
+                    AnimatedVisibility(visible = showCustomInput) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = customTargetInput,
+                                onValueChange = { customTargetInput = it },
+                                placeholder = { Text("e.g. BET_BTN or DANFO_CRASH") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("calibrator_custom_input")
+                            )
+                            Button(
+                                onClick = {
+                                    val clean = HybridLobbyNavigator.normalizeGameId(customTargetInput)
+                                    if (clean.isNotBlank() && clean != "AUTO_DISCOVER") {
+                                        selectedTargetKey = clean
+                                        customTargetInput = ""
+                                        showCustomInput = false
+                                        pickModeEnabled = true
+                                    }
+                                },
+                                enabled = customTargetInput.trim().length >= 2,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = CALIBRATOR_ACCENT_BLUE,
+                                    contentColor = Color.White
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("calibrator_add_custom_button")
+                            ) {
+                                Text("Select", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+                            }
+                        }
+                    }
+
+                    // Live Coordinate Readout Card
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (showCustomInput) ext.profitEmerald.copy(alpha = 0.16f) else ext.surfaceInput,
+                        shape = RoundedCornerShape(12.dp),
+                        color = ext.surfaceInput,
                         border = BorderStroke(
                             1.dp,
-                            if (showCustomInput) ext.profitEmerald else ext.borderSubtle
+                            when {
+                                hasUnsavedDraft -> CALIBRATOR_ACCENT_BLUE.copy(alpha = 0.65f)
+                                savedEntry != null -> ext.profitEmerald.copy(alpha = 0.5f)
+                                else -> ext.borderSubtle
+                            }
                         ),
-                        modifier = Modifier
-                            .clickable { showCustomInput = !showCustomInput }
-                            .testTag("calibrator_custom_chip")
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Selected: $selectedTargetKey",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = ext.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    StatusPill(
+                                        text = when {
+                                            hasUnsavedDraft -> "READY TO SAVE"
+                                            savedEntry != null -> "SAVED ✓"
+                                            else -> "NOT SET"
+                                        },
+                                        tone = when {
+                                            hasUnsavedDraft -> PillTone.AMBER
+                                            savedEntry != null -> PillTone.EMERALD
+                                            else -> PillTone.NEUTRAL
+                                        }
+                                    )
+                                    if (savedEntry != null) {
+                                        IconButton(
+                                            onClick = {
+                                                draftCoordsByTarget.remove(selectedTargetKey)
+                                                onDeleteCalibration(providerId, savedEntry.gameId)
+                                            },
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .testTag("calibrator_delete_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.DeleteOutline,
+                                                contentDescription = "Clear saved spot $selectedTargetKey",
+                                                tint = ext.dangerCrimson,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (activeCoords != null) {
+                                val screenText = activeScreenPx?.let { "(${it.first}, ${it.second})" } ?: "—"
+                                Text(
+                                    text = "Screen: $screenText • Norm: (${activeCoords.first}, ${activeCoords.second})",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                    color = ext.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("calibrator_coords_readout")
+                                )
+                            } else {
+                                val tip = when (selectedTargetKey) {
+                                    ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX ->
+                                        "Tap the \"Search games\" box on $providerDisplayName"
+                                    ProviderPlaybookRegistry.ANCHOR_SEARCH_FIRST_RESULT ->
+                                        "Switch to Browse, search a game, then Pick & tap the 1st result card"
+                                    else ->
+                                        "Tap $selectedTargetKey on $providerDisplayName (flip Top/Bottom if covered)"
+                                }
+                                Text(
+                                    text = tip,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ext.textSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            val detailText = activeFeedback?.detail
+                                ?: matchingHint?.textMatch?.takeIf { it.isNotBlank() }?.let { "Detected: \"$it\"" }
+                                ?: savedEntry?.textMatch?.takeIf { it.isNotBlank() }?.let { "Saved: \"$it\"" }
+                            if (!detailText.isNullOrBlank()) {
+                                Text(
+                                    text = detailText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = when {
+                                        activeFeedback != null && activeFeedback.passed -> ext.profitEmerald
+                                        activeFeedback != null && !activeFeedback.passed -> ext.dangerCrimson
+                                        else -> ext.textSecondary
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    // Optional 1-Tap Live Test Search Bar once SEARCH_BOX & SEARCH_FIRST_RESULT are calibrated
+                    if (searchFlowReady) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = ext.profitEmerald.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    rippleTrigger += 1
+                                    onTestSearchFlow(providerId, primarySearchTestGameId, currentUrl)
+                                }
+                                .testTag("calibrator_test_search_button")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Search,
+                                    contentDescription = "Test calibrated search flow",
+                                    tint = ext.profitEmerald,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Test Search Flow: Type \"$primarySearchTestName\" → Tap 1st Result",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = ext.profitEmerald,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    // Dual Action Row: Test Tap (Outlined Blue) + Save Spot (Solid Emerald)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val pt = activeCoords ?: return@OutlinedButton
+                                rippleTrigger += 1
+                                onTestSpatialTap(pt.first, pt.second, selectedTargetKey)
+                            },
+                            enabled = activeCoords != null,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                1.5.dp,
+                                if (activeCoords != null) CALIBRATOR_ACCENT_BLUE else ext.borderSubtle
+                            ),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = CALIBRATOR_ACCENT_BLUE,
+                                disabledContentColor = ext.textSecondary.copy(alpha = 0.5f)
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("calibrator_test_tap_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.Add,
-                                contentDescription = "Add custom spot",
-                                tint = ext.textPrimary,
-                                modifier = Modifier.size(14.dp)
+                                imageVector = Icons.Filled.TouchApp,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
                             )
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Custom",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = ext.textPrimary,
+                                text = "Test Tap",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                                 maxLines = 1,
                                 softWrap = false
                             )
                         }
-                    }
-                }
 
-                // Optional Inline Custom Target Creator
-                AnimatedVisibility(visible = showCustomInput) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = customTargetInput,
-                            onValueChange = { customTargetInput = it },
-                            placeholder = { Text("e.g. SPACE_XY or BET_BTN") },
-                            singleLine = true,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("calibrator_custom_input")
-                        )
                         Button(
                             onClick = {
-                                val clean = HybridLobbyNavigator.normalizeGameId(customTargetInput)
-                                if (clean.isNotBlank() && clean != "AUTO_DISCOVER") {
-                                    selectedTargetKey = clean
-                                    customTargetInput = ""
-                                    showCustomInput = false
-                                    pickModeEnabled = true
-                                }
-                            },
-                            enabled = customTargetInput.trim().length >= 2,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = CALIBRATOR_ACCENT_BLUE,
-                                contentColor = Color.White
-                            ),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("calibrator_add_custom_button")
-                        ) {
-                            Text("Select", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
-                        }
-                    }
-                }
-
-                // Live Coordinate Readout Card (modeled on reference screenshot)
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = ext.surfaceInput,
-                    border = BorderStroke(
-                        1.dp,
-                        when {
-                            hasUnsavedDraft -> CALIBRATOR_ACCENT_BLUE.copy(alpha = 0.65f)
-                            savedEntry != null -> ext.profitEmerald.copy(alpha = 0.5f)
-                            else -> ext.borderSubtle
-                        }
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Selected: $selectedTargetKey",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                color = ext.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                StatusPill(
-                                    text = when {
-                                        hasUnsavedDraft -> "READY TO SAVE"
-                                        savedEntry != null -> "SAVED ✓"
-                                        else -> "NOT SET"
-                                    },
-                                    tone = when {
-                                        hasUnsavedDraft -> PillTone.AMBER
-                                        savedEntry != null -> PillTone.EMERALD
-                                        else -> PillTone.NEUTRAL
-                                    }
+                                val pt = activeCoords ?: return@Button
+                                onSaveSpatialCalibration(
+                                    providerId,
+                                    selectedTargetKey,
+                                    currentUrl,
+                                    pt.first,
+                                    pt.second,
+                                    matchingHint?.cssSelector.orEmpty(),
+                                    matchingHint?.textMatch.orEmpty()
                                 )
-                                if (savedEntry != null) {
-                                    IconButton(
-                                        onClick = {
-                                            draftCoordsByTarget.remove(selectedTargetKey)
-                                            onDeleteCalibration(providerId, selectedTargetKey)
-                                        },
-                                        modifier = Modifier
-                                            .size(28.dp)
-                                            .testTag("calibrator_delete_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.DeleteOutline,
-                                            contentDescription = "Clear saved spot $selectedTargetKey",
-                                            tint = ext.dangerCrimson,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        if (activeCoords != null) {
-                            val screenText = activeScreenPx?.let { "(${it.first}, ${it.second})" } ?: "—"
-                            Text(
-                                text = "Screen: $screenText • Norm: (${activeCoords.first}, ${activeCoords.second})",
-                                style = MaterialTheme.typography.bodySmall.copy(
-                                    fontFeatureSettings = "tnum"
-                                ),
-                                color = ext.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.testTag("calibrator_coords_readout")
+                                draftCoordsByTarget.remove(selectedTargetKey)
+                            },
+                            enabled = activeCoords != null,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ext.profitEmerald,
+                                contentColor = Color.White,
+                                disabledContainerColor = ext.surfaceInput,
+                                disabledContentColor = ext.textSecondary.copy(alpha = 0.5f)
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("calibrator_save_button")
+                        ) {
+                            Icon(
+                                imageVector = if (!hasUnsavedDraft && savedEntry != null) Icons.Filled.CheckCircle else Icons.Filled.Save,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
                             )
-                        } else {
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Tap anywhere on the webpage above to mark $selectedTargetKey",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = ext.textSecondary,
+                                text = if (!hasUnsavedDraft && savedEntry != null) "Saved ✓" else "Save Spot",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                softWrap = false
                             )
                         }
-
-                        val detailText = activeFeedback?.detail
-                            ?: matchingHint?.textMatch?.takeIf { it.isNotBlank() }?.let { "Detected element: \"$it\"" }
-                            ?: savedEntry?.textMatch?.takeIf { it.isNotBlank() }?.let { "Saved element: \"$it\"" }
-                        if (!detailText.isNullOrBlank()) {
-                            Text(
-                                text = detailText,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = when {
-                                    activeFeedback != null && activeFeedback.passed -> ext.profitEmerald
-                                    activeFeedback != null && !activeFeedback.passed -> ext.dangerCrimson
-                                    else -> ext.textSecondary
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-
-                // Dual Action Row: Test Tap (Outlined Blue) + Save Spot (Solid Emerald)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            val pt = activeCoords ?: return@OutlinedButton
-                            rippleTrigger += 1
-                            onTestSpatialTap(pt.first, pt.second, selectedTargetKey)
-                        },
-                        enabled = activeCoords != null,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(
-                            1.5.dp,
-                            if (activeCoords != null) CALIBRATOR_ACCENT_BLUE else ext.borderSubtle
-                        ),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = CALIBRATOR_ACCENT_BLUE,
-                            disabledContentColor = ext.textSecondary.copy(alpha = 0.5f)
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("calibrator_test_tap_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.TouchApp,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Test Tap",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-
-                    Button(
-                        onClick = {
-                            val pt = activeCoords ?: return@Button
-                            onSaveSpatialCalibration(
-                                providerId,
-                                selectedTargetKey,
-                                currentUrl,
-                                pt.first,
-                                pt.second,
-                                matchingHint?.cssSelector.orEmpty(),
-                                matchingHint?.textMatch.orEmpty()
-                            )
-                            draftCoordsByTarget.remove(selectedTargetKey)
-                        },
-                        enabled = activeCoords != null,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = ext.profitEmerald,
-                            contentColor = Color.White,
-                            disabledContainerColor = ext.surfaceInput,
-                            disabledContentColor = ext.textSecondary.copy(alpha = 0.5f)
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("calibrator_save_button")
-                    ) {
-                        Icon(
-                            imageVector = if (!hasUnsavedDraft && savedEntry != null) Icons.Filled.CheckCircle else Icons.Filled.Save,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (!hasUnsavedDraft && savedEntry != null) "Saved ✓" else "Save Spot",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            maxLines = 1,
-                            softWrap = false
-                        )
                     }
                 }
             }

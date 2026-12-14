@@ -11,6 +11,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.PixelCopy
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +37,8 @@ interface FrameCaptureProvider {
     ): ByteArray?
 
     suspend fun dispatchNativeTap(xNorm: Int, yNorm: Int): Boolean = false
+
+    suspend fun dispatchNativeText(text: String, submitEnter: Boolean = true): Boolean = false
 }
 
 /**
@@ -91,6 +95,38 @@ class GeckoFrameCapturer : FrameCaptureProvider {
             val handledUp = runCatching { geckoView.dispatchTouchEvent(up) }.getOrDefault(false)
             up.recycle()
             Log.i(TAG, "Native spatial tap dispatched at norm=($clampedX,$clampedY) px=(${px.toInt()},${py.toInt()}) handled=$handledDown/$handledUp")
+            true
+        }
+    }
+
+    /**
+     * Dispatches genuine Android hardware KeyEvents for [text] directly onto the attached
+     * GeckoView as a resilient native fallback when DOM input focus cannot be set from JS.
+     */
+    override suspend fun dispatchNativeText(text: String, submitEnter: Boolean): Boolean {
+        val geckoView = viewRef?.get() ?: return false
+        val clean = text.trim()
+        if (clean.isEmpty()) return false
+        return withContext(Dispatchers.Main) {
+            if (!geckoView.isAttachedToWindow) return@withContext false
+            val charMap = runCatching { KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD) }.getOrNull()
+                ?: return@withContext false
+            val events = charMap.getEvents(clean.toCharArray()) ?: return@withContext false
+            for (ev in events) {
+                runCatching { geckoView.dispatchKeyEvent(ev) }
+                if (ev.action == KeyEvent.ACTION_UP) {
+                    delay(18L)
+                }
+            }
+            if (submitEnter) {
+                delay(40L)
+                val now = SystemClock.uptimeMillis()
+                runCatching {
+                    geckoView.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0))
+                    geckoView.dispatchKeyEvent(KeyEvent(now, now + 20L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0))
+                }
+            }
+            Log.i(TAG, "Native key events dispatched for query='$clean' (enter=$submitEnter)")
             true
         }
     }

@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -29,6 +31,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -69,9 +72,11 @@ import com.terbet.core.designsystem.TerBetThemeTokens
 import com.terbet.core.model.MoneyMath
 import com.terbet.core.model.OrchestratorMode
 import com.terbet.core.model.ThemeMode
+import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.realtime.RealtimeConnectionState
 import com.terbet.core.security.AuthState
 import com.terbet.core.security.BiometricAvailability
+import com.terbet.feature.browser.CrashGameRosterDialog
 import com.terbet.feature.targets.export.LedgerExporter
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
@@ -106,6 +111,8 @@ fun AutopilotSettingsScreen(
     onSetNaturalBreakEnabled: (Boolean) -> Unit = {},
     onRunAutopilotCheck: () -> Unit = {},
     onCheckAppUpdate: () -> Unit = {},
+    onToggleCrashGame: (String) -> Unit = {},
+    onSetSelectedCrashGames: (List<String>) -> Unit = {},
     onSaveCloudConfig: (String, String) -> Unit,
     onSyncNow: () -> Unit,
     onRestoreFromCloud: () -> Unit
@@ -120,6 +127,7 @@ fun AutopilotSettingsScreen(
     var showPinSetupDialog by remember { mutableStateOf(false) }
     var showStopLossDialog by remember { mutableStateOf(false) }
     var showCloudConfigDialog by remember { mutableStateOf(false) }
+    var showCrashRosterDialog by remember { mutableStateOf(false) }
 
     if (openAntiKillDialogInitially) {
         onConsumeInitialAntiKillDialog()
@@ -281,6 +289,78 @@ fun AutopilotSettingsScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Run Autopilot Evaluation Now", color = ext.profitEmerald)
+                }
+            }
+        }
+
+        // 2b. Football.com Crash Games Roster (66 Exact Search Titles)
+        item {
+            val activeGames = prefs.selectedCrashGames
+            TerBetCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "FOOTBALL.COM CRASH GAMES ROSTER",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ext.textSecondary
+                    )
+                    StatusPill(
+                        text = "${activeGames.size} / ${ProviderPlaybookRegistry.FOOTBALL_COM_CRASH_GAMES.size}",
+                        tone = PillTone.EMERALD
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Choose which Football.com crash games Autopilot and calibrated Search should target in priority order.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ext.textSecondary
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    activeGames.forEachIndexed { idx, id ->
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = ext.profitEmerald.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.55f))
+                        ) {
+                            Text(
+                                text = "#${idx + 1} ${ProviderPlaybookRegistry.resolveDisplayName(id)}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = ext.profitEmerald,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { showCrashRosterDialog = true },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_select_crash_games_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.SportsEsports,
+                        contentDescription = null,
+                        tint = ext.profitEmerald,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Select Football.com Crash Games (${activeGames.size} Active)",
+                        color = ext.profitEmerald
+                    )
                 }
             }
         }
@@ -860,6 +940,16 @@ fun AutopilotSettingsScreen(
             dismissButton = {
                 TextButton(onClick = { showCloudConfigDialog = false }) { Text("Cancel") }
             }
+        )
+    }
+
+    if (showCrashRosterDialog) {
+        CrashGameRosterDialog(
+            selectedGameIds = prefs.selectedCrashGames,
+            onToggleGame = onToggleCrashGame,
+            onSetSelectedGames = onSetSelectedCrashGames,
+            onLaunchGame = null,
+            onDismiss = { showCrashRosterDialog = false }
         )
     }
 }

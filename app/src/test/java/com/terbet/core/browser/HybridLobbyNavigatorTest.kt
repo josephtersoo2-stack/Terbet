@@ -4,6 +4,8 @@ import com.terbet.core.browser.vision.FingerprintStore
 import com.terbet.core.browser.vision.FrameCaptureProvider
 import com.terbet.core.browser.vision.HybridLobbyNavigator
 import com.terbet.core.browser.vision.LobbyBridgeClient
+import com.terbet.core.browser.vision.LobbyNavStrategy
+import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.browser.vision.VisionApiClient
 import com.terbet.core.browser.vision.VisionNavResult
 import com.terbet.core.database.DomLobbyFingerprintEntity
@@ -483,6 +485,223 @@ class HybridLobbyNavigatorTest {
         assertEquals(410, capturedCommand?.yNorm)
         assertEquals("img[alt='Aviator']", capturedCommand?.cssSelector)
     }
+
+    @Test
+    fun footballComSearchFirstPlaybook_tapsSearchTypesExactNameTapsFirstResultWithZeroVisionCalls() = runTest {
+        val store = FakeFingerprintStore()
+        var visionCalls = 0
+        var nativeTypedText: String? = null
+        val nativeTaps = mutableListOf<Pair<Int, Int>>()
+        var bridgeEventsRef: MutableSharedFlow<GameEvent>? = null
+
+        val bridge = FakeBridgeClient { cmd, events ->
+            bridgeEventsRef = events
+            if (cmd.command == "TYPE_SEARCH_QUERY") {
+                launch {
+                    events.emit(
+                        GameEvent.FingerprintTapResult(
+                            tabId = cmd.tabId,
+                            found = true,
+                            selector = "input[placeholder*='Search']"
+                        )
+                    )
+                }
+            }
+        }
+        val frameCapturer = object : FrameCaptureProvider {
+            override suspend fun captureCompressedJpeg(maxWidthPx: Int, maxBytes: Int): ByteArray = byteArrayOf(1, 2, 3)
+            override suspend fun dispatchNativeTap(xNorm: Int, yNorm: Int): Boolean {
+                nativeTaps.add(xNorm to yNorm)
+                if (xNorm == 220 && yNorm == 340) {
+                    launch {
+                        bridgeEventsRef?.emit(
+                            GameEvent.IframeDetected(
+                                tabId = "tab-search-1",
+                                iframeUrl = "https://games.football.com/crash/danfo-crash"
+                            )
+                        )
+                    }
+                }
+                return true
+            }
+            override suspend fun dispatchNativeText(text: String, submitEnter: Boolean): Boolean {
+                nativeTypedText = text
+                return true
+            }
+        }
+        val visionClient = object : VisionApiClient {
+            override suspend fun requestVisionStep(
+                screenshotJpeg: ByteArray,
+                targetGame: String,
+                providerId: String,
+                stepIndex: Int
+            ): Result<VisionActionDto> {
+                visionCalls++
+                return Result.success(VisionActionDto(action = "GAME_READY"))
+            }
+        }
+
+        val navigator = HybridLobbyNavigator(
+            fingerprintStore = store,
+            bridgeClient = bridge,
+            visionApiClient = visionClient,
+            frameCapturer = frameCapturer,
+            localCacheWaitMs = 400L,
+            domNavWaitMs = 200L,
+            stepSettleDelayMs = 200L,
+            searchSettleOverrideMs = 25L,
+            nowProvider = { 300_000L }
+        )
+
+        // Calibrate Search Box (using legacy SEARCH_GAMES alias to also verify backwards compatibility)
+        // and First Result on Football.com
+        navigator.saveCalibratedTarget(
+            providerId = "FOOTBALL_COM",
+            targetKey = ProviderPlaybookRegistry.ANCHOR_LEGACY_SEARCH_GAMES,
+            lobbyUrl = "https://www.football.com/ng/games",
+            cssSelector = "input[placeholder*='Search']",
+            textMatch = "Search games",
+            xNorm = 300,
+            yNorm = 150
+        )
+        navigator.saveCalibratedTarget(
+            providerId = "FOOTBALL_COM",
+            targetKey = ProviderPlaybookRegistry.ANCHOR_SEARCH_FIRST_RESULT,
+            lobbyUrl = "https://www.football.com/ng/games",
+            cssSelector = "div.search-results a:first-child",
+            textMatch = "First Result",
+            xNorm = 220,
+            yNorm = 340
+        )
+
+        val result = navigator.navigateToGame(
+            tabId = "tab-search-1",
+            providerId = "FOOTBALL_COM",
+            gameId = "AUTO_CRASH",
+            lobbyUrl = "https://www.football.com/ng/games",
+            preferredCrashGames = listOf("DANFO_CRASH", "CRASH_X_FOOTBALL_EDITION")
+        )
+
+        assertTrue(result is VisionNavResult.Success)
+        val success = result as VisionNavResult.Success
+        assertFalse(success.usedVision)
+        assertEquals(0, visionCalls)
+        assertEquals("Danfo Crash", success.selectedGameName)
+        assertEquals("https://games.football.com/crash/danfo-crash", success.iframeUrl)
+        assertEquals(listOf(300 to 150, 220 to 340), nativeTaps)
+
+        val typeCmd = bridge.sentCommands.firstOrNull { it.command == "TYPE_SEARCH_QUERY" }
+        assertNotNull(typeCmd)
+        assertEquals("Danfo Crash", typeCmd?.textToType)
+        // DOM typing succeeded, so native fallback wasn't needed
+        assertEquals(null, nativeTypedText)
+    }
+
+    @Test
+    fun bet9jaSearchlessPlaybook_skipsSearchStrategyAndUsesDirectCalibratedSpot() = runTest {
+        val store = FakeFingerprintStore()
+        var visionCalls = 0
+        val bridge = FakeBridgeClient { cmd, events ->
+            if (cmd.command == "TAP_LEARNED_FINGERPRINT") {
+                launch {
+                    events.emit(
+                        GameEvent.IframeDetected(
+                            tabId = cmd.tabId,
+                            iframeUrl = "https://casino.bet9ja.com/launch/aviator"
+                        )
+                    )
+                }
+            }
+        }
+        val visionClient = object : VisionApiClient {
+            override suspend fun requestVisionStep(
+                screenshotJpeg: ByteArray,
+                targetGame: String,
+                providerId: String,
+                stepIndex: Int
+            ): Result<VisionActionDto> {
+                visionCalls++
+                return Result.success(VisionActionDto(action = "GAME_READY"))
+            }
+        }
+
+        val navigator = HybridLobbyNavigator(
+            fingerprintStore = store,
+            bridgeClient = bridge,
+            visionApiClient = visionClient,
+            frameCapturer = fakeFrameCapturer(byteArrayOf(1, 2, 3)),
+            localCacheWaitMs = 400L,
+            domNavWaitMs = 200L,
+            stepSettleDelayMs = 200L,
+            searchSettleOverrideMs = 25L
+        )
+
+        // Even if search anchors somehow exist for Bet9ja, Bet9ja's playbook does NOT include Search
+        navigator.saveCalibratedTarget(
+            providerId = "BET9JA",
+            targetKey = ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX,
+            lobbyUrl = "https://casino.bet9ja.com",
+            cssSelector = "input.search",
+            textMatch = "Search",
+            xNorm = 200,
+            yNorm = 100
+        )
+        navigator.saveCalibratedTarget(
+            providerId = "BET9JA",
+            targetKey = ProviderPlaybookRegistry.ANCHOR_SEARCH_FIRST_RESULT,
+            lobbyUrl = "https://casino.bet9ja.com",
+            cssSelector = "a.first",
+            textMatch = "First",
+            xNorm = 200,
+            yNorm = 300
+        )
+        navigator.saveCalibratedTarget(
+            providerId = "BET9JA",
+            targetKey = "AVIATOR",
+            lobbyUrl = "https://casino.bet9ja.com",
+            cssSelector = "div.aviator-card",
+            textMatch = "Aviator",
+            xNorm = 500,
+            yNorm = 420
+        )
+
+        val result = navigator.navigateToGame(
+            tabId = "tab-bet9ja-1",
+            providerId = "BET9JA",
+            gameId = "AVIATOR",
+            lobbyUrl = "https://casino.bet9ja.com"
+        )
+
+        assertTrue(result is VisionNavResult.Success)
+        assertEquals(0, visionCalls)
+        assertTrue(bridge.sentCommands.none { it.command == "TYPE_SEARCH_QUERY" })
+        val directTap = bridge.sentCommands.firstOrNull { it.command == "TAP_LEARNED_FINGERPRINT" }
+        assertEquals(500, directTap?.xNorm)
+        assertEquals(420, directTap?.yNorm)
+    }
+
+    @Test
+    fun footballComCrashCatalog_hasAll66UniqueGamesAndPlaybookStrategies() {
+        val catalog = ProviderPlaybookRegistry.FOOTBALL_COM_CRASH_GAMES
+        assertEquals(66, catalog.size)
+        assertEquals(66, catalog.map { it.gameId }.toSet().size)
+        assertEquals("Aviator", ProviderPlaybookRegistry.resolveExactSearchQuery("AVIATOR"))
+        assertEquals("Super Hero", ProviderPlaybookRegistry.resolveExactSearchQuery("SUPER_HERO"))
+        assertEquals("Danfo Crash", ProviderPlaybookRegistry.resolveExactSearchQuery("DANFO_CRASH"))
+        assertEquals("Crash X Football Edition", ProviderPlaybookRegistry.resolveExactSearchQuery("CRASH_X_FOOTBALL_EDITION"))
+        assertEquals("Aviatrix", ProviderPlaybookRegistry.resolveExactSearchQuery("AVIATRIX"))
+        assertEquals("Balloon", ProviderPlaybookRegistry.resolveExactSearchQuery("BALLOON"))
+        assertEquals("Chicky Choice", ProviderPlaybookRegistry.resolveExactSearchQuery("CHICKY_CHOICE"))
+
+        val footballPlaybook = ProviderPlaybookRegistry.resolvePlaybook("FOOTBALL_COM", "https://www.football.com/ng/games")
+        assertTrue(footballPlaybook.supportsSearchFlow)
+        assertEquals(LobbyNavStrategy.CALIBRATED_SEARCH_FIRST_RESULT, footballPlaybook.orderedStrategies.first())
+
+        val bet9jaPlaybook = ProviderPlaybookRegistry.resolvePlaybook("BET9JA", "https://casino.bet9ja.com")
+        assertFalse(bet9jaPlaybook.supportsSearchFlow)
+        assertFalse(bet9jaPlaybook.orderedStrategies.contains(LobbyNavStrategy.CALIBRATED_SEARCH_FIRST_RESULT))
+    }
 }
+
 
 

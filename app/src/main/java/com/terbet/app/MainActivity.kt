@@ -494,7 +494,7 @@ private fun TerBetRootHost(
                         onResetPaperWallet = viewModel::resetActivePaperWallet,
                         onActivateOledDim = { viewModel.setOledDimOverlayActive(true) },
                         onEmergencyStop = viewModel::triggerEmergencyStop,
-                        onLaunchVisionNavigator = viewModel::launchHybridVisionForActiveTab,
+                        onLaunchVisionNavigator = { viewModel.launchHybridVisionForActiveTab() },
                         onDismissVisionBanner = viewModel::dismissVisionBanner,
                         onStartCalibration = viewModel::startBrowserCalibration,
                         onCancelCalibration = viewModel::cancelBrowserCalibration,
@@ -504,6 +504,10 @@ private fun TerBetRootHost(
                         onInspectSpatialPoint = viewModel::inspectSpatialPoint,
                         onSaveSpatialCalibration = viewModel::saveSpatialCalibration,
                         onTestSpatialTap = viewModel::testSpatialTap,
+                        onTestSearchFlow = viewModel::testCalibratedSearchFlow,
+                        onLaunchCrashGame = { gameId -> viewModel.launchHybridVisionForActiveTab(gameId) },
+                        onToggleCrashGame = viewModel::toggleCrashGameSelection,
+                        onSetSelectedCrashGames = viewModel::setSelectedCrashGames,
                         onResumeMission = viewModel::resumeAutonomousMission,
                         onCancelMission = viewModel::cancelAutonomousMission,
                         onDismissMissionBanner = viewModel::dismissMissionBanner
@@ -587,6 +591,8 @@ private fun TerBetRootHost(
                         onSetNaturalBreakEnabled = viewModel::setNaturalBreakEnabled,
                         onRunAutopilotCheck = viewModel::runAutopilotEvaluationNow,
                         onCheckAppUpdate = viewModel::checkAppUpdateNow,
+                        onToggleCrashGame = viewModel::toggleCrashGameSelection,
+                        onSetSelectedCrashGames = viewModel::setSelectedCrashGames,
                         onSaveCloudConfig = viewModel::saveCloudSettings,
                         onSyncNow = viewModel::triggerManualCloudSync,
                         onRestoreFromCloud = viewModel::triggerCloudRestore

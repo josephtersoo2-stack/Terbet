@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.TrackChanges
 import androidx.compose.material.icons.filled.Warning
@@ -84,6 +85,7 @@ import com.terbet.app.TerBetUiState
 import com.terbet.core.browser.TabManager
 import com.terbet.core.browser.vision.GeckoFrameCapturer
 import com.terbet.core.browser.vision.HybridLobbyNavigator
+import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.database.SportsbookSiteEntity
 import com.terbet.core.designsystem.PillTone
 import com.terbet.core.designsystem.StatusPill
@@ -141,6 +143,10 @@ fun BrowserScreen(
         textMatch: String
     ) -> Unit = { _, _, _, _, _, _, _ -> },
     onTestSpatialTap: (xNorm: Int, yNorm: Int, targetKey: String) -> Unit = { _, _, _ -> },
+    onTestSearchFlow: (providerId: String, targetGameId: String, lobbyUrl: String) -> Unit = { _, _, _ -> },
+    onLaunchCrashGame: (String) -> Unit = {},
+    onToggleCrashGame: (String) -> Unit = {},
+    onSetSelectedCrashGames: (List<String>) -> Unit = {},
     onResumeMission: () -> Unit = {},
     onCancelMission: () -> Unit = {},
     onDismissMissionBanner: () -> Unit = {}
@@ -176,6 +182,7 @@ fun BrowserScreen(
     var showTargetPickerDialog by remember { mutableStateOf(false) }
     var showAddGameTabDialog by remember { mutableStateOf(false) }
     var showSpatialCalibrator by remember { mutableStateOf(false) }
+    var showCrashRosterDialog by remember { mutableStateOf(false) }
     val providerCalibrations = remember(state.calibratedFingerprints, activeProviderId) {
         state.calibratedFingerprints.filter { it.providerId.equals(activeProviderId, ignoreCase = true) }
     }
@@ -516,6 +523,39 @@ fun BrowserScreen(
                     }
                 }
 
+                // Crash Games Roster Selector (66 Football.com exact titles + 1-tap Play)
+                if (!calibratorOpen) {
+                    val selectedCount = state.preferences.selectedCrashGames.size
+                    Surface(
+                        shape = RoundedCornerShape(9.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, ext.borderSubtle),
+                        modifier = Modifier
+                            .clickable { showCrashRosterDialog = true }
+                            .testTag("browser_crash_roster_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SportsEsports,
+                                contentDescription = "Select Crash Games Roster",
+                                tint = ext.profitEmerald,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Games ($selectedCount)",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = ext.textPrimary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+
                 // Quick 1-tap test chip for the most recently calibrated item when on lobby
                 if (!iframeAttached && !calibratorOpen && providerCalibrations.isNotEmpty()) {
                     val primaryCal = providerCalibrations.firstOrNull { it.gameId.equals("AVIATOR", true) }
@@ -715,12 +755,14 @@ fun BrowserScreen(
                         providerId = activeProviderId,
                         providerDisplayName = activeSite?.displayName ?: activeProviderId,
                         currentUrl = displayUrl,
+                        selectedCrashGames = state.preferences.selectedCrashGames,
                         calibratedEntries = providerCalibrations,
                         testFeedback = state.calibrationTestFeedback,
                         inspectedHint = state.lastInspectedSpatialHint,
                         onInspectPoint = onInspectSpatialPoint,
                         onSaveSpatialCalibration = onSaveSpatialCalibration,
                         onTestSpatialTap = onTestSpatialTap,
+                        onTestSearchFlow = onTestSearchFlow,
                         onDeleteCalibration = onDeleteCalibration,
                         onClose = {
                             showSpatialCalibrator = false
@@ -1644,7 +1686,16 @@ fun BrowserScreen(
     if (showAddGameTabDialog) {
         val providerLabel = activeSite?.displayName ?: activeProviderId
         var customGameName by remember { mutableStateOf("") }
-        val presets = listOf("Aviator", "Super Hero", "SpaceXY", "JetX", "Crash Lobby")
+        val presets = remember(state.preferences.selectedCrashGames) {
+            val selectedNames = state.preferences.selectedCrashGames.map {
+                ProviderPlaybookRegistry.resolveDisplayName(it)
+            }
+            val extras = ProviderPlaybookRegistry.FOOTBALL_COM_CRASH_GAMES
+                .map { it.displayName }
+                .filterNot { it in selectedNames }
+                .take(10)
+            (selectedNames + extras).distinct()
+        }
         AlertDialog(
             onDismissRequest = { showAddGameTabDialog = false },
             title = { Text("New Game Tab • $providerLabel") },
@@ -1859,6 +1910,19 @@ fun BrowserScreen(
             dismissButton = {
                 TextButton(onClick = { showTargetPickerDialog = false }) { Text("Close") }
             }
+        )
+    }
+
+    if (showCrashRosterDialog) {
+        CrashGameRosterDialog(
+            selectedGameIds = state.preferences.selectedCrashGames,
+            onToggleGame = onToggleCrashGame,
+            onSetSelectedGames = onSetSelectedCrashGames,
+            onLaunchGame = { gameId ->
+                showCrashRosterDialog = false
+                onLaunchCrashGame(gameId)
+            },
+            onDismiss = { showCrashRosterDialog = false }
         )
     }
 
