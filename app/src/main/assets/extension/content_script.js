@@ -1189,6 +1189,31 @@
         break;
       }
 
+      case "INSPECT_POINT": {
+        if (isIframe) return;
+        const xNorm = Number(cmd.xNorm || 0);
+        const yNorm = Number(cmd.yNorm || 0);
+        const px = Math.max(0, Math.min(window.innerWidth - 1, Math.round((xNorm / 1000) * window.innerWidth)));
+        const py = Math.max(0, Math.min(window.innerHeight - 1, Math.round((yNorm / 1000) * window.innerHeight)));
+        const hit = document.elementFromPoint(px, py);
+        const el = (hit && hit.closest)
+          ? (hit.closest("a, button, input, select, [role='button'], [role='option'], [class*='game'], [class*='card'], [class*='item'], [class*='select'], [class*='dropdown'], li") || hit)
+          : hit;
+        if (el && el.nodeType === 1) {
+          sendNative({
+            type: "CALIBRATION_CAPTURED",
+            tabId: "session",
+            targetKey: String(cmd.calibrationTarget || "AVIATOR"),
+            cssSelector: buildStableSelector(el),
+            textMatch: extractElementLabel(el),
+            xNorm: Math.max(0, Math.min(1000, xNorm)),
+            yNorm: Math.max(0, Math.min(1000, yNorm)),
+            timestamp: Date.now()
+          });
+        }
+        break;
+      }
+
       case "TEST_CALIBRATION":
       case "TAP_LEARNED_FINGERPRINT": {
         if (isIframe) return;

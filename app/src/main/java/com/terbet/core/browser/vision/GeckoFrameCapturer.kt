@@ -9,7 +9,9 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import android.view.MotionEvent
 import android.view.PixelCopy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -31,6 +33,8 @@ interface FrameCaptureProvider {
         maxWidthPx: Int = 720,
         maxBytes: Int = 400_000
     ): ByteArray?
+
+    suspend fun dispatchNativeTap(xNorm: Int, yNorm: Int): Boolean = false
 }
 
 /**
@@ -60,6 +64,35 @@ class GeckoFrameCapturer : FrameCaptureProvider {
     fun isAttached(): Boolean {
         val view = viewRef?.get() ?: return false
         return view.isAttachedToWindow && view.width > 0 && view.height > 0
+    }
+
+    /**
+     * Dispatches a genuine Android MotionEvent (ACTION_DOWN -> ACTION_UP) directly onto the
+     * attached GeckoView at normalized (0..1000) coordinates. Works reliably across top-level DOM,
+     * cross-origin iframes, WebGL canvases, and SPA touch handlers.
+     */
+    override suspend fun dispatchNativeTap(xNorm: Int, yNorm: Int): Boolean {
+        val geckoView = viewRef?.get() ?: return false
+        val clampedX = xNorm.coerceIn(0, 1000)
+        val clampedY = yNorm.coerceIn(0, 1000)
+        return withContext(Dispatchers.Main) {
+            if (!geckoView.isAttachedToWindow || geckoView.width <= 0 || geckoView.height <= 0) {
+                return@withContext false
+            }
+            val px = (clampedX / 1000f) * geckoView.width.toFloat()
+            val py = (clampedY / 1000f) * geckoView.height.toFloat()
+            val downTime = SystemClock.uptimeMillis()
+            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0)
+            val handledDown = runCatching { geckoView.dispatchTouchEvent(down) }.getOrDefault(false)
+            down.recycle()
+            delay(55L)
+            val upTime = SystemClock.uptimeMillis()
+            val up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, px, py, 0)
+            val handledUp = runCatching { geckoView.dispatchTouchEvent(up) }.getOrDefault(false)
+            up.recycle()
+            Log.i(TAG, "Native spatial tap dispatched at norm=($clampedX,$clampedY) px=(${px.toInt()},${py.toInt()}) handled=$handledDown/$handledUp")
+            true
+        }
     }
 
     override suspend fun captureCompressedJpeg(

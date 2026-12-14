@@ -186,28 +186,40 @@ class HybridLobbyNavigator(
                 message = "Opening ${cached.textMatch.ifBlank { prettyGameTitle(candidateId) }} via saved shortcut..."
             )
             val coords = parseEncodedCoords(cached.lobbyUrlPattern)
-            val sent = bridgeClient.sendCommand(
-                GameCommand(
-                    tabId = tabId,
-                    command = "TAP_LEARNED_FINGERPRINT",
-                    cssSelector = cached.cssSelector,
-                    textMatch = cached.textMatch,
-                    xNorm = coords?.first,
-                    yNorm = coords?.second
+            var attachedEvent: GameEvent.IframeDetected? = null
+            if (cached.cssSelector.isNotBlank() || cached.textMatch.isNotBlank()) {
+                val sent = bridgeClient.sendCommand(
+                    GameCommand(
+                        tabId = tabId,
+                        command = "TAP_LEARNED_FINGERPRINT",
+                        cssSelector = cached.cssSelector,
+                        textMatch = cached.textMatch,
+                        xNorm = coords?.first,
+                        yNorm = coords?.second
+                    )
                 )
-            )
-            if (sent) {
-                val iframeEvent = awaitIframeDetected(tabId, localCacheWaitMs)
-                if (iframeEvent != null) {
-                    fingerprintStore.incrementSuccess(providerId, candidateId, nowProvider())
-                    _bannerState.value = null
-                    runCatching { Log.i(TAG, "Tier 1 cached fingerprint attached $candidateId on $providerId") }
-                    return VisionNavResult.Success(
-                        usedVision = false,
-                        iframeUrl = iframeEvent.iframeUrl,
-                        selectedGameName = cached.textMatch.ifBlank { prettyGameTitle(candidateId) }
+                if (sent) {
+                    attachedEvent = awaitIframeDetected(
+                        tabId,
+                        if (coords != null) minOf(localCacheWaitMs, 2_500L) else localCacheWaitMs
                     )
                 }
+            }
+            if (attachedEvent == null && coords != null) {
+                val tappedNative = frameCapturer.dispatchNativeTap(coords.first, coords.second)
+                if (tappedNative) {
+                    attachedEvent = awaitIframeDetected(tabId, localCacheWaitMs)
+                }
+            }
+            if (attachedEvent != null) {
+                fingerprintStore.incrementSuccess(providerId, candidateId, nowProvider())
+                _bannerState.value = null
+                runCatching { Log.i(TAG, "Tier 1 calibrated shortcut attached $candidateId on $providerId") }
+                return VisionNavResult.Success(
+                    usedVision = false,
+                    iframeUrl = attachedEvent.iframeUrl,
+                    selectedGameName = cached.textMatch.ifBlank { prettyGameTitle(candidateId) }
+                )
             }
             runCatching { Log.w(TAG, "Tier 1 cached fingerprint stale for $providerId/$candidateId") }
         }

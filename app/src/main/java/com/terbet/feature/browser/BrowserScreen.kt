@@ -130,6 +130,17 @@ fun BrowserScreen(
     onTestCalibration: (providerId: String, targetKey: String) -> Unit = { _, _ -> },
     onDeleteCalibration: (providerId: String, targetKey: String) -> Unit = { _, _ -> },
     onClearCalibrationFeedback: () -> Unit = {},
+    onInspectSpatialPoint: (xNorm: Int, yNorm: Int, targetKey: String) -> Unit = { _, _, _ -> },
+    onSaveSpatialCalibration: (
+        providerId: String,
+        targetKey: String,
+        lobbyUrl: String,
+        xNorm: Int,
+        yNorm: Int,
+        cssSelector: String,
+        textMatch: String
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+    onTestSpatialTap: (xNorm: Int, yNorm: Int, targetKey: String) -> Unit = { _, _, _ -> },
     onResumeMission: () -> Unit = {},
     onCancelMission: () -> Unit = {},
     onDismissMissionBanner: () -> Unit = {}
@@ -164,7 +175,7 @@ fun BrowserScreen(
     var strategyMenuExpanded by remember { mutableStateOf(false) }
     var showTargetPickerDialog by remember { mutableStateOf(false) }
     var showAddGameTabDialog by remember { mutableStateOf(false) }
-    var showCalibrationPickerDialog by remember { mutableStateOf(false) }
+    var showSpatialCalibrator by remember { mutableStateOf(false) }
     val providerCalibrations = remember(state.calibratedFingerprints, activeProviderId) {
         state.calibratedFingerprints.filter { it.providerId.equals(activeProviderId, ignoreCase = true) }
     }
@@ -402,9 +413,9 @@ fun BrowserScreen(
             }
         }
 
-        // 2b. Dedicated Non-Wrapping Smart Tools Bar (Auto-Find, Advanced Calibrator, Live Calibration Count)
+        // 2b. Dedicated Non-Wrapping Smart Tools Bar (Auto-Find, Live Spatial Calibrator, Quick Test)
         if (activeTab != null) {
-            val calibrating = state.activeCalibrationTarget != null
+            val calibratorOpen = showSpatialCalibrator || state.activeCalibrationTarget != null
             val savedCount = providerCalibrations.size
             Row(
                 modifier = Modifier
@@ -448,21 +459,27 @@ fun BrowserScreen(
                 Surface(
                     shape = RoundedCornerShape(9.dp),
                     color = when {
-                        calibrating -> ext.profitEmerald
+                        calibratorOpen -> ext.profitEmerald
                         savedCount > 0 -> ext.profitEmerald.copy(alpha = 0.14f)
                         else -> MaterialTheme.colorScheme.surface
                     },
                     border = BorderStroke(
                         1.dp,
                         when {
-                            calibrating -> ext.profitEmerald
+                            calibratorOpen -> ext.profitEmerald
                             savedCount > 0 -> ext.profitEmerald.copy(alpha = 0.6f)
                             else -> ext.borderSubtle
                         }
                     ),
                     modifier = Modifier
                         .clickable {
-                            if (calibrating) onCancelCalibration() else showCalibrationPickerDialog = true
+                            if (state.activeCalibrationTarget != null) {
+                                onCancelCalibration()
+                            }
+                            showSpatialCalibrator = !showSpatialCalibrator
+                            if (!showSpatialCalibrator) {
+                                onClearCalibrationFeedback()
+                            }
                         }
                         .testTag("browser_calibrate_button")
                 ) {
@@ -472,10 +489,10 @@ fun BrowserScreen(
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Icon(
-                            imageVector = if (savedCount > 0 && !calibrating) Icons.Filled.CheckCircle else Icons.Filled.TrackChanges,
-                            contentDescription = "Open Page Calibrator",
+                            imageVector = if (savedCount > 0 && !calibratorOpen) Icons.Filled.CheckCircle else Icons.Filled.TrackChanges,
+                            contentDescription = if (calibratorOpen) "Close Spatial Calibrator" else "Open Spatial Calibrator",
                             tint = when {
-                                calibrating -> Color.White
+                                calibratorOpen -> Color.White
                                 savedCount > 0 -> ext.profitEmerald
                                 else -> ext.textPrimary
                             },
@@ -483,13 +500,13 @@ fun BrowserScreen(
                         )
                         Text(
                             text = when {
-                                calibrating -> "Cancel Tap"
+                                calibratorOpen -> "Close Calibrator"
                                 savedCount > 0 -> "Calibrator ($savedCount)"
                                 else -> "Calibrator"
                             },
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                             color = when {
-                                calibrating -> Color.White
+                                calibratorOpen -> Color.White
                                 savedCount > 0 -> ext.profitEmerald
                                 else -> ext.textPrimary
                             },
@@ -500,7 +517,7 @@ fun BrowserScreen(
                 }
 
                 // Quick 1-tap test chip for the most recently calibrated item when on lobby
-                if (!iframeAttached && !calibrating && providerCalibrations.isNotEmpty()) {
+                if (!iframeAttached && !calibratorOpen && providerCalibrations.isNotEmpty()) {
                     val primaryCal = providerCalibrations.firstOrNull { it.gameId.equals("AVIATOR", true) }
                         ?: providerCalibrations.first()
                     val primaryTitle = HybridLobbyNavigator.prettyGameTitle(primaryCal.gameId)
@@ -693,6 +710,25 @@ fun BrowserScreen(
                         .testTag("geckoview_host")
                 )
 
+                if (showSpatialCalibrator) {
+                    LiveSpatialCalibratorOverlay(
+                        providerId = activeProviderId,
+                        providerDisplayName = activeSite?.displayName ?: activeProviderId,
+                        currentUrl = displayUrl,
+                        calibratedEntries = providerCalibrations,
+                        testFeedback = state.calibrationTestFeedback,
+                        inspectedHint = state.lastInspectedSpatialHint,
+                        onInspectPoint = onInspectSpatialPoint,
+                        onSaveSpatialCalibration = onSaveSpatialCalibration,
+                        onTestSpatialTap = onTestSpatialTap,
+                        onDeleteCalibration = onDeleteCalibration,
+                        onClose = {
+                            showSpatialCalibrator = false
+                            onClearCalibrationFeedback()
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
                 // 3b. Live Autonomous Mission & Hybrid Vision Navigator overlay stack
                 Column(
                     modifier = Modifier
@@ -1600,6 +1636,7 @@ fun BrowserScreen(
                 }
                 }
                 }
+                }
             }
         }
     }
@@ -1825,19 +1862,6 @@ fun BrowserScreen(
         )
     }
 
-    if (showCalibrationPickerDialog) {
-        BrowserCalibratorDialog(
-            providerId = activeProviderId,
-            providerDisplayName = activeSite?.displayName ?: activeProviderId,
-            calibratedEntries = providerCalibrations,
-            testFeedback = state.calibrationTestFeedback,
-            onStartCalibration = onStartCalibration,
-            onTestCalibration = onTestCalibration,
-            onDeleteCalibration = onDeleteCalibration,
-            onDismissFeedback = onClearCalibrationFeedback,
-            onDismiss = { showCalibrationPickerDialog = false }
-        )
-    }
 }
 
 private enum class BotHudMode {

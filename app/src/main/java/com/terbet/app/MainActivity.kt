@@ -501,6 +501,9 @@ private fun TerBetRootHost(
                         onTestCalibration = viewModel::testCalibratedTarget,
                         onDeleteCalibration = viewModel::deleteCalibratedTarget,
                         onClearCalibrationFeedback = viewModel::clearCalibrationTestFeedback,
+                        onInspectSpatialPoint = viewModel::inspectSpatialPoint,
+                        onSaveSpatialCalibration = viewModel::saveSpatialCalibration,
+                        onTestSpatialTap = viewModel::testSpatialTap,
                         onResumeMission = viewModel::resumeAutonomousMission,
                         onCancelMission = viewModel::cancelAutonomousMission,
                         onDismissMissionBanner = viewModel::dismissMissionBanner

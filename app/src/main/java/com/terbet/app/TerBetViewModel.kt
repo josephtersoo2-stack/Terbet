@@ -104,6 +104,14 @@ data class CalibrationTestFeedback(
     val timestampMs: Long = System.currentTimeMillis()
 )
 
+data class SpatialInspectionHint(
+    val targetKey: String,
+    val cssSelector: String,
+    val textMatch: String,
+    val xNorm: Int,
+    val yNorm: Int
+)
+
 data class TerBetUiState(
     val preferences: AppPreferences = AppPreferences(),
     val lockState: LockState = LockState.UNLOCKED,
@@ -153,7 +161,8 @@ data class TerBetUiState(
     val selectedTargetByTab: Map<String, String> = emptyMap(),
     val activeCalibrationTarget: String? = null,
     val calibratedFingerprints: List<DomLobbyFingerprintEntity> = emptyList(),
-    val calibrationTestFeedback: CalibrationTestFeedback? = null
+    val calibrationTestFeedback: CalibrationTestFeedback? = null,
+    val lastInspectedSpatialHint: SpatialInspectionHint? = null
 )
 
 class TerBetViewModel(application: Application) : AndroidViewModel(application) {
@@ -175,6 +184,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private val _activeCalibrationTarget = MutableStateFlow<String?>(null)
     private val _calibrationTestFeedback = MutableStateFlow<CalibrationTestFeedback?>(null)
     private val _testingCalibrationTarget = MutableStateFlow<String?>(null)
+    private val _lastInspectedSpatialHint = MutableStateFlow<SpatialInspectionHint?>(null)
     private val _navigationRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val navigationRequests: SharedFlow<String> = _navigationRequests.asSharedFlow()
 
@@ -258,9 +268,10 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private val calibrationFlow = combine(
         _activeCalibrationTarget,
         db.domFingerprintDao().observeAllFingerprints(),
-        _calibrationTestFeedback
-    ) { activeTarget, fingerprints, testFeedback ->
-        CalibrationBundle(activeTarget, fingerprints, testFeedback)
+        _calibrationTestFeedback,
+        _lastInspectedSpatialHint
+    ) { activeTarget, fingerprints, testFeedback, inspectedHint ->
+        CalibrationBundle(activeTarget, fingerprints, testFeedback, inspectedHint)
     }
 
     private val phase6dCombinedFlow = combine(
@@ -329,7 +340,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             selectedTargetByTab = selectedTargets,
             activeCalibrationTarget = phase6d.calibration.activeTarget,
             calibratedFingerprints = phase6d.calibration.fingerprints,
-            calibrationTestFeedback = phase6d.calibration.testFeedback
+            calibrationTestFeedback = phase6d.calibration.testFeedback,
+            lastInspectedSpatialHint = phase6d.calibration.inspectedHint
         )
     }.stateIn(
         scope = viewModelScope,
@@ -394,31 +406,42 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             container.geckoBridgeManager.incomingEvents.collect { ev ->
                 when (ev) {
                     is GameEvent.CalibrationCaptured -> {
-                        val tab = db.workspaceDao().getTabById(ev.tabId)
-                            ?: uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
-                            ?: uiState.value.tabs.firstOrNull()
-                        val providerId = tab?.providerId ?: "FOOTBALL_COM"
-                        val lobbyUrl = tab?.currentUrl?.takeIf { it.isNotBlank() }
-                            ?: "https://www.football.com/ng/games"
-                        container.hybridLobbyNavigator.saveCalibratedTarget(
-                            providerId = providerId,
-                            targetKey = ev.targetKey,
-                            lobbyUrl = lobbyUrl,
+                        val normalizedKey = HybridLobbyNavigator.normalizeGameId(ev.targetKey)
+                        val legacyCaptureActive = _activeCalibrationTarget.value != null
+                        _lastInspectedSpatialHint.value = SpatialInspectionHint(
+                            targetKey = normalizedKey,
                             cssSelector = ev.cssSelector,
                             textMatch = ev.textMatch,
                             xNorm = ev.xNorm,
                             yNorm = ev.yNorm
                         )
-                        _activeCalibrationTarget.value = null
-                        val label = HybridLobbyNavigator.prettyGameTitle(ev.targetKey)
-                        val detail = "Saved at (${ev.xNorm}, ${ev.yNorm})" +
-                            ev.textMatch.takeIf { it.isNotBlank() }?.let { " • \"$it\"" }.orEmpty()
-                        _calibrationTestFeedback.value = CalibrationTestFeedback(
-                            targetKey = ev.targetKey,
-                            passed = true,
-                            detail = detail
-                        )
-                        _syncFeedback.value = "Calibrated $label ($detail)"
+                        if (legacyCaptureActive) {
+                            val tab = db.workspaceDao().getTabById(ev.tabId)
+                                ?: uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+                                ?: uiState.value.tabs.firstOrNull()
+                            val providerId = tab?.providerId ?: "FOOTBALL_COM"
+                            val lobbyUrl = tab?.currentUrl?.takeIf { it.isNotBlank() }
+                                ?: "https://www.football.com/ng/games"
+                            container.hybridLobbyNavigator.saveCalibratedTarget(
+                                providerId = providerId,
+                                targetKey = normalizedKey,
+                                lobbyUrl = lobbyUrl,
+                                cssSelector = ev.cssSelector,
+                                textMatch = ev.textMatch,
+                                xNorm = ev.xNorm,
+                                yNorm = ev.yNorm
+                            )
+                            _activeCalibrationTarget.value = null
+                            val label = HybridLobbyNavigator.prettyGameTitle(normalizedKey)
+                            val detail = "Saved at (${ev.xNorm}, ${ev.yNorm})" +
+                                ev.textMatch.takeIf { it.isNotBlank() }?.let { " • \"$it\"" }.orEmpty()
+                            _calibrationTestFeedback.value = CalibrationTestFeedback(
+                                targetKey = normalizedKey,
+                                passed = true,
+                                detail = detail
+                            )
+                            _syncFeedback.value = "Calibrated $label ($detail)"
+                        }
                     }
                     is GameEvent.FingerprintTapResult -> {
                         val pendingTarget = _testingCalibrationTarget.value
@@ -1656,6 +1679,84 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun inspectSpatialPoint(xNorm: Int, yNorm: Int, targetKey: String) {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull() ?: return
+        val normalized = HybridLobbyNavigator.normalizeGameId(targetKey)
+        if (_lastInspectedSpatialHint.value?.targetKey != normalized) {
+            _lastInspectedSpatialHint.value = null
+        }
+        container.geckoBridgeManager.sendCommand(
+            GameCommand(
+                tabId = activeTab.tabId,
+                command = "INSPECT_POINT",
+                xNorm = xNorm.coerceIn(0, 1000),
+                yNorm = yNorm.coerceIn(0, 1000),
+                calibrationTarget = normalized
+            )
+        )
+    }
+
+    fun saveSpatialCalibration(
+        providerId: String,
+        targetKey: String,
+        lobbyUrl: String,
+        xNorm: Int,
+        yNorm: Int,
+        cssSelector: String = "",
+        textMatch: String = ""
+    ) = viewModelScope.launch(Dispatchers.IO) {
+        val normalized = HybridLobbyNavigator.normalizeGameId(targetKey)
+        val clampedX = xNorm.coerceIn(0, 1000)
+        val clampedY = yNorm.coerceIn(0, 1000)
+        val hint = _lastInspectedSpatialHint.value?.takeIf {
+            it.targetKey == normalized &&
+                kotlin.math.abs(it.xNorm - clampedX) <= 15 &&
+                kotlin.math.abs(it.yNorm - clampedY) <= 15
+        }
+        val resolvedCss = cssSelector.ifBlank { hint?.cssSelector.orEmpty() }
+        val resolvedText = textMatch.ifBlank { hint?.textMatch.orEmpty() }
+        val safeUrl = lobbyUrl.takeIf { it.isNotBlank() } ?: "https://www.football.com/ng/games"
+
+        container.hybridLobbyNavigator.saveCalibratedTarget(
+            providerId = providerId,
+            targetKey = normalized,
+            lobbyUrl = safeUrl,
+            cssSelector = resolvedCss,
+            textMatch = resolvedText,
+            xNorm = clampedX,
+            yNorm = clampedY
+        )
+        val label = HybridLobbyNavigator.prettyGameTitle(normalized)
+        val detail = "Saved at ($clampedX, $clampedY)" +
+            resolvedText.takeIf { it.isNotBlank() }?.let { " • \"$it\"" }.orEmpty()
+        _calibrationTestFeedback.value = CalibrationTestFeedback(
+            targetKey = normalized,
+            passed = true,
+            detail = detail
+        )
+        _syncFeedback.value = "Saved $label ($clampedX, $clampedY)"
+    }
+
+    fun testSpatialTap(xNorm: Int, yNorm: Int, targetKey: String) = viewModelScope.launch {
+        val normalized = HybridLobbyNavigator.normalizeGameId(targetKey)
+        val clampedX = xNorm.coerceIn(0, 1000)
+        val clampedY = yNorm.coerceIn(0, 1000)
+        val label = HybridLobbyNavigator.prettyGameTitle(normalized)
+        val tapped = container.geckoFrameCapturer.dispatchNativeTap(clampedX, clampedY)
+        val detail = if (tapped) {
+            "Test tap sent on $label at ($clampedX, $clampedY)"
+        } else {
+            "Browser viewport not ready — keep the webpage visible and retry"
+        }
+        _calibrationTestFeedback.value = CalibrationTestFeedback(
+            targetKey = normalized,
+            passed = tapped,
+            detail = detail
+        )
+        _syncFeedback.value = detail
+    }
+
     fun testCalibratedTarget(providerId: String, targetKey: String) = viewModelScope.launch(Dispatchers.IO) {
         val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
             ?: uiState.value.tabs.firstOrNull()
@@ -1674,6 +1775,23 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             return@launch
         }
         val coords = HybridLobbyNavigator.parseEncodedCoords(entry.lobbyUrlPattern)
+        if (coords != null) {
+            val tapped = container.geckoFrameCapturer.dispatchNativeTap(coords.first, coords.second)
+            val label = HybridLobbyNavigator.prettyGameTitle(normalized)
+            val detail = if (tapped) {
+                "Test tap sent on $label at (${coords.first}, ${coords.second})"
+            } else {
+                "Browser viewport not ready — wait for page to render and retry"
+            }
+            _calibrationTestFeedback.value = CalibrationTestFeedback(
+                targetKey = normalized,
+                passed = tapped,
+                detail = detail
+            )
+            _syncFeedback.value = detail
+            return@launch
+        }
+
         _testingCalibrationTarget.value = normalized
         val sent = container.geckoBridgeManager.sendCommand(
             GameCommand(
@@ -1681,8 +1799,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                 command = "TEST_CALIBRATION",
                 cssSelector = entry.cssSelector,
                 textMatch = entry.textMatch,
-                xNorm = coords?.first,
-                yNorm = coords?.second,
+                xNorm = null,
+                yNorm = null,
                 calibrationTarget = normalized
             )
         )
@@ -1712,6 +1830,9 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         db.domFingerprintDao().delete(providerId, normalized)
         if (_calibrationTestFeedback.value?.targetKey == normalized) {
             _calibrationTestFeedback.value = null
+        }
+        if (_lastInspectedSpatialHint.value?.targetKey == normalized) {
+            _lastInspectedSpatialHint.value = null
         }
         _syncFeedback.value = "Cleared calibration for ${HybridLobbyNavigator.prettyGameTitle(normalized)}"
     }
@@ -2412,7 +2533,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private data class CalibrationBundle(
         val activeTarget: String?,
         val fingerprints: List<DomLobbyFingerprintEntity>,
-        val testFeedback: CalibrationTestFeedback?
+        val testFeedback: CalibrationTestFeedback?,
+        val inspectedHint: SpatialInspectionHint?
     )
 
     private data class Phase6dBundle(
