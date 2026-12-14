@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import com.terbet.app.CalibrationTestFeedback
 import com.terbet.app.SpatialInspectionHint
 import com.terbet.core.browser.vision.HybridLobbyNavigator
+import com.terbet.core.browser.vision.LobbyNavStrategy
 import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.database.DomLobbyFingerprintEntity
 import com.terbet.core.designsystem.PillTone
@@ -117,13 +118,14 @@ fun LiveSpatialCalibratorOverlay(
     onTestSearchFlow: (providerId: String, targetGameId: String, lobbyUrl: String) -> Unit,
     onDeleteCalibration: (providerId: String, targetKey: String) -> Unit,
     onClose: () -> Unit,
+    navOrderOverrides: Map<String, List<LobbyNavStrategy>> = emptyMap(),
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onClose)
 
     val ext = TerBetThemeTokens.colors
-    val playbook = remember(providerId, currentUrl) {
-        ProviderPlaybookRegistry.resolvePlaybook(providerId, currentUrl)
+    val playbook = remember(providerId, currentUrl, navOrderOverrides) {
+        ProviderPlaybookRegistry.resolvePlaybook(providerId, currentUrl, navOrderOverrides)
     }
 
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }

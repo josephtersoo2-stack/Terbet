@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.StopCircle
@@ -85,6 +86,7 @@ import com.terbet.app.TerBetUiState
 import com.terbet.core.browser.TabManager
 import com.terbet.core.browser.vision.GeckoFrameCapturer
 import com.terbet.core.browser.vision.HybridLobbyNavigator
+import com.terbet.core.browser.vision.LobbyNavStrategy
 import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.database.SportsbookSiteEntity
 import com.terbet.core.designsystem.PillTone
@@ -147,6 +149,8 @@ fun BrowserScreen(
     onLaunchCrashGame: (String) -> Unit = {},
     onToggleCrashGame: (String) -> Unit = {},
     onSetSelectedCrashGames: (List<String>) -> Unit = {},
+    onSaveProviderNavOrder: (String, List<LobbyNavStrategy>) -> Unit = { _, _ -> },
+    onResetProviderNavOrder: (String) -> Unit = {},
     onResumeMission: () -> Unit = {},
     onCancelMission: () -> Unit = {},
     onDismissMissionBanner: () -> Unit = {}
@@ -183,6 +187,7 @@ fun BrowserScreen(
     var showAddGameTabDialog by remember { mutableStateOf(false) }
     var showSpatialCalibrator by remember { mutableStateOf(false) }
     var showCrashRosterDialog by remember { mutableStateOf(false) }
+    var showNavOrderDialog by remember { mutableStateOf(false) }
     val providerCalibrations = remember(state.calibratedFingerprints, activeProviderId) {
         state.calibratedFingerprints.filter { it.providerId.equals(activeProviderId, ignoreCase = true) }
     }
@@ -554,6 +559,44 @@ fun BrowserScreen(
                             )
                         }
                     }
+
+                    // Per-Provider Navigation Mode Priority & Fallback Configurator
+                    val activePlaybook = remember(activeProviderId, displayUrl, state.preferences.providerNavOrderOverrides) {
+                        ProviderPlaybookRegistry.resolvePlaybook(
+                            providerId = activeProviderId,
+                            currentUrl = displayUrl,
+                            customOrderOverrides = state.preferences.providerNavOrderOverrides
+                        )
+                    }
+                    val primaryNavLabel = activePlaybook.orderedStrategies.firstOrNull()?.shortLabel ?: "Search"
+                    Surface(
+                        shape = RoundedCornerShape(9.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, ext.borderSubtle),
+                        modifier = Modifier
+                            .clickable { showNavOrderDialog = true }
+                            .testTag("browser_nav_order_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Route,
+                                contentDescription = "Configure Navigation Order",
+                                tint = ext.profitEmerald,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "1st: $primaryNavLabel",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = ext.textPrimary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                 }
 
                 // Quick 1-tap test chip for the most recently calibrated item when on lobby
@@ -768,6 +811,7 @@ fun BrowserScreen(
                             showSpatialCalibrator = false
                             onClearCalibrationFeedback()
                         },
+                        navOrderOverrides = state.preferences.providerNavOrderOverrides,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -834,7 +878,11 @@ fun BrowserScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val liveNavMessage = state.visionBanner
+                                        ?.takeIf { activeMission.isRunning && it.isRunning && it.message.isNotBlank() }
+                                        ?.message
                                     val sub = activeMission.blockerMessage?.takeIf { it.isNotBlank() }
+                                        ?: liveNavMessage
                                         ?: currentStep?.detail?.takeIf { it.isNotBlank() }
                                         ?: activeMission.title
                                     if (sub.isNotBlank()) {
@@ -1923,6 +1971,18 @@ fun BrowserScreen(
                 onLaunchCrashGame(gameId)
             },
             onDismiss = { showCrashRosterDialog = false }
+        )
+    }
+
+    if (showNavOrderDialog) {
+        NavigationOrderDialog(
+            sportsbooks = state.sportsbooks,
+            initialProviderId = activeProviderId,
+            navOrderOverrides = state.preferences.providerNavOrderOverrides,
+            calibrations = state.calibratedFingerprints,
+            onSaveProviderOrder = onSaveProviderNavOrder,
+            onResetProviderOrder = onResetProviderNavOrder,
+            onDismiss = { showNavOrderDialog = false }
         )
     }
 

@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.SportsEsports
@@ -72,11 +73,13 @@ import com.terbet.core.designsystem.TerBetThemeTokens
 import com.terbet.core.model.MoneyMath
 import com.terbet.core.model.OrchestratorMode
 import com.terbet.core.model.ThemeMode
+import com.terbet.core.browser.vision.LobbyNavStrategy
 import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.realtime.RealtimeConnectionState
 import com.terbet.core.security.AuthState
 import com.terbet.core.security.BiometricAvailability
 import com.terbet.feature.browser.CrashGameRosterDialog
+import com.terbet.feature.browser.NavigationOrderDialog
 import com.terbet.feature.targets.export.LedgerExporter
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
@@ -113,6 +116,8 @@ fun AutopilotSettingsScreen(
     onCheckAppUpdate: () -> Unit = {},
     onToggleCrashGame: (String) -> Unit = {},
     onSetSelectedCrashGames: (List<String>) -> Unit = {},
+    onSaveProviderNavOrder: (String, List<LobbyNavStrategy>) -> Unit = { _, _ -> },
+    onResetProviderNavOrder: (String) -> Unit = {},
     onSaveCloudConfig: (String, String) -> Unit,
     onSyncNow: () -> Unit,
     onRestoreFromCloud: () -> Unit
@@ -128,6 +133,7 @@ fun AutopilotSettingsScreen(
     var showStopLossDialog by remember { mutableStateOf(false) }
     var showCloudConfigDialog by remember { mutableStateOf(false) }
     var showCrashRosterDialog by remember { mutableStateOf(false) }
+    var navOrderProviderTarget by remember { mutableStateOf<String?>(null) }
 
     if (openAntiKillDialogInitially) {
         onConsumeInitialAntiKillDialog()
@@ -359,6 +365,114 @@ fun AutopilotSettingsScreen(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = "Select Football.com Crash Games (${activeGames.size} Active)",
+                        color = ext.profitEmerald
+                    )
+                }
+            }
+        }
+
+        // 2c. Per-Provider Navigation Priority & Fallback Order
+        item {
+            val providerList = remember(state.sportsbooks) {
+                val base = state.sportsbooks.map { it.providerId.uppercase() to it.displayName }
+                val defaults = listOf(
+                    "FOOTBALL_COM" to "Football.com",
+                    "SPORTYBET" to "SportyBet",
+                    "BET9JA" to "Bet9ja"
+                )
+                (base + defaults).distinctBy { it.first }
+            }
+            TerBetCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "NAVIGATION PRIORITY PER PROVIDER",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ext.textSecondary
+                    )
+                    StatusPill(
+                        text = "${prefs.providerNavOrderOverrides.size} Custom",
+                        tone = if (prefs.providerNavOrderOverrides.isNotEmpty()) PillTone.EMERALD else PillTone.NEUTRAL
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Choose which navigation mode runs 1st and the fallback chain (or disable AI Vision) for each sportsbook.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ext.textSecondary
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    providerList.forEach { (provId, provName) ->
+                        val pb = ProviderPlaybookRegistry.resolvePlaybook(
+                            providerId = provId,
+                            currentUrl = null,
+                            customOrderOverrides = prefs.providerNavOrderOverrides
+                        )
+                        val chainText = pb.orderedStrategies.mapIndexed { idx, strat ->
+                            "${idx + 1}. ${strat.shortLabel}"
+                        }.joinToString(" → ")
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = ext.surfaceInput,
+                            border = BorderStroke(1.dp, ext.borderSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { navOrderProviderTarget = provId }
+                                .testTag("settings_nav_order_row_$provId")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        text = provName,
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = ext.textPrimary
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = chainText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ext.profitEmerald
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Filled.Edit,
+                                    contentDescription = "Edit $provName navigation order",
+                                    tint = ext.textSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { navOrderProviderTarget = providerList.firstOrNull()?.first ?: "FOOTBALL_COM" },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_configure_nav_order_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Route,
+                        contentDescription = null,
+                        tint = ext.profitEmerald,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Configure Primary & Fallback Modes",
                         color = ext.profitEmerald
                     )
                 }
@@ -950,6 +1064,19 @@ fun AutopilotSettingsScreen(
             onSetSelectedGames = onSetSelectedCrashGames,
             onLaunchGame = null,
             onDismiss = { showCrashRosterDialog = false }
+        )
+    }
+
+    val activeNavOrderProvider = navOrderProviderTarget
+    if (activeNavOrderProvider != null) {
+        NavigationOrderDialog(
+            sportsbooks = state.sportsbooks,
+            initialProviderId = activeNavOrderProvider,
+            navOrderOverrides = prefs.providerNavOrderOverrides,
+            calibrations = state.calibratedFingerprints,
+            onSaveProviderOrder = onSaveProviderNavOrder,
+            onResetProviderOrder = onResetProviderNavOrder,
+            onDismiss = { navOrderProviderTarget = null }
         )
     }
 }

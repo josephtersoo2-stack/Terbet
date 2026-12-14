@@ -508,6 +508,8 @@ private fun TerBetRootHost(
                         onLaunchCrashGame = { gameId -> viewModel.launchHybridVisionForActiveTab(gameId) },
                         onToggleCrashGame = viewModel::toggleCrashGameSelection,
                         onSetSelectedCrashGames = viewModel::setSelectedCrashGames,
+                        onSaveProviderNavOrder = viewModel::setProviderNavOrder,
+                        onResetProviderNavOrder = viewModel::resetProviderNavOrder,
                         onResumeMission = viewModel::resumeAutonomousMission,
                         onCancelMission = viewModel::cancelAutonomousMission,
                         onDismissMissionBanner = viewModel::dismissMissionBanner
@@ -593,6 +595,8 @@ private fun TerBetRootHost(
                         onCheckAppUpdate = viewModel::checkAppUpdateNow,
                         onToggleCrashGame = viewModel::toggleCrashGameSelection,
                         onSetSelectedCrashGames = viewModel::setSelectedCrashGames,
+                        onSaveProviderNavOrder = viewModel::setProviderNavOrder,
+                        onResetProviderNavOrder = viewModel::resetProviderNavOrder,
                         onSaveCloudConfig = viewModel::saveCloudSettings,
                         onSyncNow = viewModel::triggerManualCloudSync,
                         onRestoreFromCloud = viewModel::triggerCloudRestore

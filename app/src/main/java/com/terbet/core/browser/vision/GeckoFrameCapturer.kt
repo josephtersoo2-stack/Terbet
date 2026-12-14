@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -86,12 +87,16 @@ class GeckoFrameCapturer : FrameCaptureProvider {
             val px = (clampedX / 1000f) * geckoView.width.toFloat()
             val py = (clampedY / 1000f) * geckoView.height.toFloat()
             val downTime = SystemClock.uptimeMillis()
-            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0)
+            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
             val handledDown = runCatching { geckoView.dispatchTouchEvent(down) }.getOrDefault(false)
             down.recycle()
             delay(55L)
             val upTime = SystemClock.uptimeMillis()
-            val up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, px, py, 0)
+            val up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, px, py, 0).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
             val handledUp = runCatching { geckoView.dispatchTouchEvent(up) }.getOrDefault(false)
             up.recycle()
             Log.i(TAG, "Native spatial tap dispatched at norm=($clampedX,$clampedY) px=(${px.toInt()},${py.toInt()}) handled=$handledDown/$handledUp")

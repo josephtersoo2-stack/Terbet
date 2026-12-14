@@ -38,6 +38,7 @@ import com.terbet.core.model.browser.TabNavigationSnapshot
 import android.content.Intent
 import android.net.Uri
 import com.terbet.core.browser.vision.HybridLobbyNavigator
+import com.terbet.core.browser.vision.LobbyNavStrategy
 import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.browser.vision.VisionNavBannerState
 import com.terbet.core.browser.vision.VisionNavResult
@@ -204,7 +205,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         onStartEngineService = { startEngineService() },
         onEnqueueCloudSync = { CloudSyncWorker.enqueueImmediate(app) },
         onFeedback = { msg -> _syncFeedback.value = msg },
-        preferredCrashGamesProvider = { uiState.value.preferences.selectedCrashGames }
+        preferredCrashGamesProvider = { uiState.value.preferences.selectedCrashGames },
+        navOrderOverridesProvider = { uiState.value.preferences.providerNavOrderOverrides }
     )
 
     private val coreDataFlow = combine(
@@ -1624,10 +1626,22 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         _syncFeedback.value = "Updated bot crash roster (${gameIds.distinct().size.coerceAtLeast(1)} games)"
     }
 
+    fun setProviderNavOrder(providerId: String, strategies: List<LobbyNavStrategy>) = viewModelScope.launch {
+        container.preferencesRepository.setProviderNavOrder(providerId, strategies)
+        val preview = strategies.joinToString(" → ") { it.shortLabel }
+        _syncFeedback.value = "Saved navigation order for $providerId: $preview"
+    }
+
+    fun resetProviderNavOrder(providerId: String) = viewModelScope.launch {
+        container.preferencesRepository.resetProviderNavOrder(providerId)
+        _syncFeedback.value = "Restored default navigation order for $providerId"
+    }
+
     fun launchHybridVisionForActiveTab(overrideGameId: String? = null) = viewModelScope.launch {
         val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
             ?: uiState.value.tabs.firstOrNull() ?: return@launch
         val preferredRoster = uiState.value.preferences.selectedCrashGames
+        val navOverrides = uiState.value.preferences.providerNavOrderOverrides
         val targetGameId = overrideGameId?.takeIf { it.isNotBlank() } ?: activeTab.gameId
         val liveUrl = uiState.value.tabNavigation[activeTab.tabId]?.currentUrl?.takeIf { it.isNotBlank() }
             ?: activeTab.currentUrl
@@ -1636,7 +1650,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             providerId = activeTab.providerId,
             gameId = targetGameId,
             lobbyUrl = liveUrl,
-            preferredCrashGames = preferredRoster
+            preferredCrashGames = preferredRoster,
+            customNavOrderOverrides = navOverrides
         )
         when (result) {
             is VisionNavResult.Success -> {

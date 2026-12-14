@@ -701,6 +701,162 @@ class HybridLobbyNavigatorTest {
         assertFalse(bet9jaPlaybook.supportsSearchFlow)
         assertFalse(bet9jaPlaybook.orderedStrategies.contains(LobbyNavStrategy.CALIBRATED_SEARCH_FIRST_RESULT))
     }
+
+    @Test
+    fun customProviderOrder_visionFirstFailureFallsBackToCalibratedSearchAndSucceeds() = runTest {
+        val store = FakeFingerprintStore()
+        var visionCalls = 0
+        var bridgeEventsRef: MutableSharedFlow<GameEvent>? = null
+
+        val bridge = FakeBridgeClient { cmd, events ->
+            bridgeEventsRef = events
+            if (cmd.command == "TYPE_SEARCH_QUERY") {
+                launch {
+                    events.emit(
+                        GameEvent.FingerprintTapResult(
+                            tabId = cmd.tabId,
+                            found = true,
+                            selector = "SEARCH_TYPED"
+                        )
+                    )
+                }
+            }
+        }
+        val frameCapturer = object : FrameCaptureProvider {
+            override suspend fun captureCompressedJpeg(maxWidthPx: Int, maxBytes: Int): ByteArray = byteArrayOf(1, 2, 3)
+            override suspend fun dispatchNativeTap(xNorm: Int, yNorm: Int): Boolean {
+                if (xNorm == 210 && yNorm == 330) {
+                    launch {
+                        bridgeEventsRef?.emit(
+                            GameEvent.TelemetryUpdate(
+                                tabId = "tab-fallback-1",
+                                phase = "WAITING",
+                                detectedGame = true,
+                                frameUrl = "https://games.football.com/aviator"
+                            )
+                        )
+                    }
+                }
+                return true
+            }
+        }
+        val failingVisionClient = object : VisionApiClient {
+            override suspend fun requestVisionStep(
+                screenshotJpeg: ByteArray,
+                targetGame: String,
+                providerId: String,
+                stepIndex: Int
+            ): Result<VisionActionDto> {
+                visionCalls++
+                return Result.failure(RuntimeException("AI provider request failed or timed out."))
+            }
+        }
+
+        val navigator = HybridLobbyNavigator(
+            fingerprintStore = store,
+            bridgeClient = bridge,
+            visionApiClient = failingVisionClient,
+            frameCapturer = frameCapturer,
+            localCacheWaitMs = 400L,
+            domNavWaitMs = 200L,
+            stepSettleDelayMs = 200L,
+            searchSettleOverrideMs = 25L
+        )
+
+        navigator.saveCalibratedTarget(
+            providerId = "FOOTBALL_COM",
+            targetKey = ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX,
+            lobbyUrl = "https://www.football.com/ng/games",
+            cssSelector = "input[placeholder*='Search']",
+            textMatch = "Search games",
+            xNorm = 290,
+            yNorm = 140
+        )
+        navigator.saveCalibratedTarget(
+            providerId = "FOOTBALL_COM",
+            targetKey = ProviderPlaybookRegistry.ANCHOR_SEARCH_FIRST_RESULT,
+            lobbyUrl = "https://www.football.com/ng/games",
+            cssSelector = "a.first-hit",
+            textMatch = "First Result",
+            xNorm = 210,
+            yNorm = 330
+        )
+
+        val customOverrides = mapOf(
+            "FOOTBALL_COM" to listOf(
+                LobbyNavStrategy.GEMINI_VISION,
+                LobbyNavStrategy.CALIBRATED_SEARCH_FIRST_RESULT
+            )
+        )
+
+        val result = navigator.navigateToGame(
+            tabId = "tab-fallback-1",
+            providerId = "FOOTBALL_COM",
+            gameId = "AVIATOR",
+            lobbyUrl = "https://www.football.com/ng/games",
+            customNavOrderOverrides = customOverrides
+        )
+
+        assertEquals(1, visionCalls)
+        assertTrue(result is VisionNavResult.Success)
+        val success = result as VisionNavResult.Success
+        assertFalse(success.usedVision)
+        assertEquals("Aviator", success.selectedGameName)
+        assertEquals("https://games.football.com/aviator", success.iframeUrl)
+    }
+
+    @Test
+    fun customProviderOrder_visionDisabledNeverCallsVisionAndRoundTripsCodec() = runTest {
+        val store = FakeFingerprintStore()
+        var visionCalls = 0
+        val bridge = FakeBridgeClient { _, _ -> }
+        val visionClient = object : VisionApiClient {
+            override suspend fun requestVisionStep(
+                screenshotJpeg: ByteArray,
+                targetGame: String,
+                providerId: String,
+                stepIndex: Int
+            ): Result<VisionActionDto> {
+                visionCalls++
+                return Result.success(VisionActionDto(action = "GAME_READY"))
+            }
+        }
+        val navigator = HybridLobbyNavigator(
+            fingerprintStore = store,
+            bridgeClient = bridge,
+            visionApiClient = visionClient,
+            frameCapturer = fakeFrameCapturer(byteArrayOf(1, 2, 3)),
+            localCacheWaitMs = 100L,
+            domNavWaitMs = 100L,
+            stepSettleDelayMs = 100L,
+            searchSettleOverrideMs = 20L
+        )
+
+        val overrides = mapOf(
+            "FOOTBALL_COM" to listOf(
+                LobbyNavStrategy.CALIBRATED_SEARCH_FIRST_RESULT,
+                LobbyNavStrategy.DOM_NAVIGATOR
+            ),
+            "BET9JA" to listOf(
+                LobbyNavStrategy.DOM_NAVIGATOR,
+                LobbyNavStrategy.CALIBRATED_DIRECT_SPOT
+            )
+        )
+        val encoded = ProviderPlaybookRegistry.encodeNavOrderOverrides(overrides)
+        val decoded = ProviderPlaybookRegistry.decodeNavOrderOverrides(encoded)
+        assertEquals(overrides, decoded)
+
+        val result = navigator.navigateToGame(
+            tabId = "tab-novision-1",
+            providerId = "FOOTBALL_COM",
+            gameId = "AVIATOR",
+            lobbyUrl = "https://www.football.com/ng/games",
+            customNavOrderOverrides = decoded
+        )
+
+        assertTrue(result is VisionNavResult.Failed)
+        assertEquals(0, visionCalls)
+    }
 }
 
 

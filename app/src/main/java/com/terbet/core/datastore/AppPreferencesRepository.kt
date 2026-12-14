@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.BuildConfig
+import com.terbet.core.browser.vision.LobbyNavStrategy
 import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.model.MoneyMath
 import com.terbet.core.model.OrchestratorMode
@@ -57,7 +58,8 @@ data class AppPreferences(
     val showHomepageOnApp: Boolean = true,
     val homepageHeadline: String = "Precision Autonomous Trading Desk",
     val homepageAnnouncement: String = "",
-    val selectedCrashGames: List<String> = ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES
+    val selectedCrashGames: List<String> = ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES,
+    val providerNavOrderOverrides: Map<String, List<LobbyNavStrategy>> = emptyMap()
 )
 
 data class EncryptedSecretBlob(
@@ -113,6 +115,7 @@ class AppPreferencesRepository(private val context: Context) {
         val HOMEPAGE_HEADLINE = stringPreferencesKey("homepage_headline")
         val HOMEPAGE_ANNOUNCEMENT = stringPreferencesKey("homepage_announcement")
         val SELECTED_CRASH_GAMES = stringPreferencesKey("selected_crash_games_csv")
+        val PROVIDER_NAV_ORDER_OVERRIDES = stringPreferencesKey("provider_nav_order_overrides")
 
         // Keystore-wrapped secrets & PBKDF2 PIN storage
         val DB_PASS_CT = stringPreferencesKey("db_passphrase_ct")
@@ -174,7 +177,10 @@ class AppPreferencesRepository(private val context: Context) {
                 ?.takeIf { it.isNotBlank() }
                 ?: "Precision Autonomous Trading Desk",
             homepageAnnouncement = prefs[Keys.HOMEPAGE_ANNOUNCEMENT] ?: "",
-            selectedCrashGames = parseSelectedCrashGames(prefs[Keys.SELECTED_CRASH_GAMES])
+            selectedCrashGames = parseSelectedCrashGames(prefs[Keys.SELECTED_CRASH_GAMES]),
+            providerNavOrderOverrides = ProviderPlaybookRegistry.decodeNavOrderOverrides(
+                prefs[Keys.PROVIDER_NAV_ORDER_OVERRIDES]
+            )
         )
     }
 
@@ -316,6 +322,36 @@ class AppPreferencesRepository(private val context: Context) {
             .filter { it.isNotBlank() }
             .distinct()
         return parsed.ifEmpty { ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES }
+    }
+
+    suspend fun setProviderNavOrder(providerId: String, strategies: List<LobbyNavStrategy>) {
+        val cleanProv = providerId.trim().uppercase()
+        val cleanList = strategies.distinct()
+        if (cleanProv.isBlank() || cleanList.isEmpty()) return
+        context.terBetDataStore.edit { prefs ->
+            val current = ProviderPlaybookRegistry.decodeNavOrderOverrides(
+                prefs[Keys.PROVIDER_NAV_ORDER_OVERRIDES]
+            ).toMutableMap()
+            current[cleanProv] = cleanList
+            prefs[Keys.PROVIDER_NAV_ORDER_OVERRIDES] = ProviderPlaybookRegistry.encodeNavOrderOverrides(current)
+        }
+    }
+
+    suspend fun resetProviderNavOrder(providerId: String) {
+        val cleanProv = providerId.trim().uppercase()
+        if (cleanProv.isBlank()) return
+        context.terBetDataStore.edit { prefs ->
+            val current = ProviderPlaybookRegistry.decodeNavOrderOverrides(
+                prefs[Keys.PROVIDER_NAV_ORDER_OVERRIDES]
+            ).toMutableMap()
+            current.remove(cleanProv)
+            val encoded = ProviderPlaybookRegistry.encodeNavOrderOverrides(current)
+            if (encoded.isBlank()) {
+                prefs.remove(Keys.PROVIDER_NAV_ORDER_OVERRIDES)
+            } else {
+                prefs[Keys.PROVIDER_NAV_ORDER_OVERRIDES] = encoded
+            }
+        }
     }
 
     suspend fun recordSyncCompleted(epochMs: Long) {

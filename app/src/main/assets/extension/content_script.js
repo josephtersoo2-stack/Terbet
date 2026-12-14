@@ -1217,43 +1217,45 @@
       case "TYPE_SEARCH_QUERY": {
         if (isIframe) return;
         const query = String(cmd.textToType || "").trim();
-        let inputEl = null;
-
-        const active = document.activeElement;
-        if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
-          inputEl = active;
-        }
-        if (!inputEl && cmd.cssSelector && typeof cmd.cssSelector === "string" && cmd.cssSelector.trim().length > 0) {
-          try {
-            const candidate = document.querySelector(cmd.cssSelector);
-            if (candidate) {
-              inputEl = (candidate.tagName === "INPUT" || candidate.tagName === "TEXTAREA")
-                ? candidate
-                : candidate.querySelector("input, textarea");
-            }
-          } catch (_) {}
-        }
-        if (!inputEl) {
-          inputEl = findSearchGamesInput();
-        }
-        if (!inputEl && cmd.xNorm !== undefined && cmd.xNorm !== null && cmd.yNorm !== undefined && cmd.yNorm !== null) {
-          const px = Math.max(0, Math.min(window.innerWidth - 1, Math.round((Number(cmd.xNorm) / 1000) * window.innerWidth)));
-          const py = Math.max(0, Math.min(window.innerHeight - 1, Math.round((Number(cmd.yNorm) / 1000) * window.innerHeight)));
-          const hit = document.elementFromPoint(px, py);
-          if (hit) {
-            inputEl = (hit.tagName === "INPUT" || hit.tagName === "TEXTAREA")
-              ? hit
-              : (hit.closest && hit.closest("input, textarea")) || (hit.querySelector && hit.querySelector("input, textarea"));
+        const locateSearchInput = () => {
+          const active = document.activeElement;
+          if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA") && isElementVisible(active)) {
+            return active;
           }
-        }
+          if (cmd.cssSelector && typeof cmd.cssSelector === "string" && cmd.cssSelector.trim().length > 0) {
+            try {
+              const candidate = document.querySelector(cmd.cssSelector);
+              if (candidate) {
+                const resolved = (candidate.tagName === "INPUT" || candidate.tagName === "TEXTAREA")
+                  ? candidate
+                  : candidate.querySelector("input, textarea");
+                if (resolved && isElementVisible(resolved)) return resolved;
+              }
+            } catch (_) {}
+          }
+          const byHeuristic = findSearchGamesInput();
+          if (byHeuristic) return byHeuristic;
+          if (cmd.xNorm !== undefined && cmd.xNorm !== null && cmd.yNorm !== undefined && cmd.yNorm !== null) {
+            const px = Math.max(0, Math.min(window.innerWidth - 1, Math.round((Number(cmd.xNorm) / 1000) * window.innerWidth)));
+            const py = Math.max(0, Math.min(window.innerHeight - 1, Math.round((Number(cmd.yNorm) / 1000) * window.innerHeight)));
+            const hit = document.elementFromPoint(px, py);
+            if (hit) {
+              const resolved = (hit.tagName === "INPUT" || hit.tagName === "TEXTAREA")
+                ? hit
+                : (hit.closest && hit.closest("input, textarea")) || (hit.querySelector && hit.querySelector("input, textarea"));
+              if (resolved) return resolved;
+            }
+          }
+          return null;
+        };
 
-        if (inputEl && query.length > 0) {
+        const typeIntoInput = (el) => {
           try {
-            inputEl.focus();
-            setInputValue(inputEl, "");
-            setInputValue(inputEl, query);
-            inputEl.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter", code: "Enter" }));
-            inputEl.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, key: "Enter", code: "Enter" }));
+            el.focus();
+            setInputValue(el, "");
+            setInputValue(el, query);
+            el.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter", code: "Enter", keyCode: 13 }));
+            el.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, key: "Enter", code: "Enter", keyCode: 13 }));
           } catch (_) {}
           sendNative({
             type: "FINGERPRINT_TAP_RESULT",
@@ -1262,15 +1264,53 @@
             selector: `SEARCH_TYPED: ${query}`,
             timestamp: Date.now()
           });
-        } else {
+        };
+
+        if (query.length === 0) {
           sendNative({
             type: "FINGERPRINT_TAP_RESULT",
             tabId: "session",
             found: false,
-            selector: "SEARCH_INPUT_NOT_FOUND",
+            selector: "EMPTY_SEARCH_QUERY",
             timestamp: Date.now()
           });
+          break;
         }
+
+        const immediateInput = locateSearchInput();
+        if (immediateInput) {
+          typeIntoInput(immediateInput);
+          break;
+        }
+
+        // If tapping Search opened a modal/drawer or needs a DOM click on the calibrated trigger,
+        // click the calibrated element once and retry locating the newly mounted <input>.
+        let triggerEl = null;
+        if (cmd.cssSelector && typeof cmd.cssSelector === "string" && cmd.cssSelector.trim().length > 0) {
+          try { triggerEl = document.querySelector(cmd.cssSelector); } catch (_) {}
+        }
+        if (!triggerEl && cmd.xNorm !== undefined && cmd.xNorm !== null && cmd.yNorm !== undefined && cmd.yNorm !== null) {
+          const px = Math.max(0, Math.min(window.innerWidth - 1, Math.round((Number(cmd.xNorm) / 1000) * window.innerWidth)));
+          const py = Math.max(0, Math.min(window.innerHeight - 1, Math.round((Number(cmd.yNorm) / 1000) * window.innerHeight)));
+          triggerEl = document.elementFromPoint(px, py);
+        }
+        if (triggerEl) {
+          try { dispatchHumanClick(triggerEl); } catch (_) {}
+        }
+        setTimeout(() => {
+          const delayedInput = locateSearchInput();
+          if (delayedInput) {
+            typeIntoInput(delayedInput);
+          } else {
+            sendNative({
+              type: "FINGERPRINT_TAP_RESULT",
+              tabId: "session",
+              found: false,
+              selector: "SEARCH_INPUT_NOT_FOUND",
+              timestamp: Date.now()
+            });
+          }
+        }, 360);
         break;
       }
 

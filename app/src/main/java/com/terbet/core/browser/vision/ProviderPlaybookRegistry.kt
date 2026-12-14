@@ -3,11 +3,36 @@ package com.terbet.core.browser.vision
 /**
  * Navigation strategies that can be composed per sportsbook environment.
  */
-enum class LobbyNavStrategy {
-    CALIBRATED_SEARCH_FIRST_RESULT,
-    CALIBRATED_DIRECT_SPOT,
-    DOM_NAVIGATOR,
-    GEMINI_VISION
+enum class LobbyNavStrategy(
+    val shortLabel: String,
+    val title: String,
+    val description: String,
+    val costTag: String
+) {
+    CALIBRATED_SEARCH_FIRST_RESULT(
+        shortLabel = "Search",
+        title = "Calibrated Search + First Result",
+        description = "Taps your saved Search Box, types exact game name, and taps First Result",
+        costTag = "$0 Fast"
+    ),
+    CALIBRATED_DIRECT_SPOT(
+        shortLabel = "Direct Spot",
+        title = "Calibrated Direct Game Spot",
+        description = "Taps a saved game tile directly on the lobby screen",
+        costTag = "$0 Instant"
+    ),
+    DOM_NAVIGATOR(
+        shortLabel = "DOM Auto",
+        title = "DOM Auto-Navigator",
+        description = "Scans page elements & Crash category menu automatically",
+        costTag = "$0 Auto"
+    ),
+    GEMINI_VISION(
+        shortLabel = "AI Vision",
+        title = "Gemini AI Vision",
+        description = "Captures live screen & uses Gemini multimodal AI to find the game",
+        costTag = "Cloud AI"
+    )
 }
 
 /**
@@ -203,13 +228,18 @@ object ProviderPlaybookRegistry {
 
     /**
      * Resolves the active navigation playbook using the live URL host first (so TerBet always
-     * adapts to the actual site loaded in GeckoView), falling back to [providerId].
+     * adapts to the actual site loaded in GeckoView), falling back to [providerId], and applying
+     * any user-configured primary/fallback strategy overrides for that provider.
      */
-    fun resolvePlaybook(providerId: String, currentUrl: String? = null): ProviderPlaybook {
+    fun resolvePlaybook(
+        providerId: String,
+        currentUrl: String? = null,
+        customOrderOverrides: Map<String, List<LobbyNavStrategy>> = emptyMap()
+    ): ProviderPlaybook {
         val urlLower = currentUrl.orEmpty().lowercase()
         val idUpper = providerId.trim().uppercase()
 
-        return when {
+        val base = when {
             urlLower.contains("football.com") -> footballComPlaybook
             urlLower.contains("sportybet.com") -> sportyBetPlaybook
             urlLower.contains("bet9ja.com") -> bet9jaPlaybook
@@ -245,6 +275,61 @@ object ProviderPlaybookRegistry {
                 )
             }
         }
+
+        val customOrder = customOrderOverrides[base.providerId]
+            ?: customOrderOverrides[idUpper]
+        if (customOrder.isNullOrEmpty()) return base
+
+        val sanitized = customOrder.distinct()
+        val chainPreview = sanitized.joinToString(" → ") { it.shortLabel }
+        val supportsSearch = LobbyNavStrategy.CALIBRATED_SEARCH_FIRST_RESULT in sanitized
+        val nextTargets = if (supportsSearch) {
+            (listOf(ANCHOR_SEARCH_BOX, ANCHOR_SEARCH_FIRST_RESULT) + base.recommendedCalibrationTargets).distinct()
+        } else {
+            base.recommendedCalibrationTargets
+        }
+        return base.copy(
+            orderedStrategies = sanitized,
+            supportsSearchFlow = supportsSearch,
+            recommendedCalibrationTargets = nextTargets,
+            environmentBadge = "${base.displayName} • $chainPreview"
+        )
+    }
+
+    fun defaultStrategiesFor(providerId: String): List<LobbyNavStrategy> =
+        resolvePlaybook(providerId, currentUrl = null, customOrderOverrides = emptyMap()).orderedStrategies
+
+    fun encodeNavOrderOverrides(overrides: Map<String, List<LobbyNavStrategy>>): String {
+        if (overrides.isEmpty()) return ""
+        return overrides.entries
+            .mapNotNull { (prov, list) ->
+                val cleanProv = prov.trim().uppercase()
+                val cleanList = list.distinct()
+                if (cleanProv.isBlank() || cleanList.isEmpty()) null
+                else "$cleanProv=${cleanList.joinToString(",") { it.name }}"
+            }
+            .joinToString(";")
+    }
+
+    fun decodeNavOrderOverrides(raw: String?): Map<String, List<LobbyNavStrategy>> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val result = linkedMapOf<String, List<LobbyNavStrategy>>()
+        raw.split(";").forEach { entry ->
+            val idx = entry.indexOf('=')
+            if (idx <= 0) return@forEach
+            val prov = entry.substring(0, idx).trim().uppercase()
+            val strategies = entry.substring(idx + 1)
+                .split(",")
+                .mapNotNull { token ->
+                    val cleaned = token.trim()
+                    if (cleaned.isEmpty()) null else runCatching { LobbyNavStrategy.valueOf(cleaned) }.getOrNull()
+                }
+                .distinct()
+            if (prov.isNotBlank() && strategies.isNotEmpty()) {
+                result[prov] = strategies
+            }
+        }
+        return result
     }
 
     fun normalizeGameId(raw: String): String {

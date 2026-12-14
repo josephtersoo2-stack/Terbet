@@ -4,6 +4,7 @@ import android.util.Log
 import com.terbet.core.browser.TabManager
 import com.terbet.core.browser.vision.GeckoFrameCapturer
 import com.terbet.core.browser.vision.HybridLobbyNavigator
+import com.terbet.core.browser.vision.LobbyNavStrategy
 import com.terbet.core.browser.vision.ProviderPlaybookRegistry
 import com.terbet.core.browser.vision.VisionNavResult
 import com.terbet.core.database.BotRuntimeStateEntity
@@ -97,7 +98,8 @@ class AutonomousMissionExecutor(
     private val onStartEngineService: () -> Unit,
     private val onEnqueueCloudSync: () -> Unit,
     private val onFeedback: (String) -> Unit,
-    private val preferredCrashGamesProvider: () -> List<String> = { ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES }
+    private val preferredCrashGamesProvider: () -> List<String> = { ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES },
+    private val navOrderOverridesProvider: () -> Map<String, List<LobbyNavStrategy>> = { emptyMap() }
 ) {
     private val _missionState = MutableStateFlow<AutonomousMissionState?>(null)
     val missionState: StateFlow<AutonomousMissionState?> = _missionState.asStateFlow()
@@ -551,6 +553,7 @@ class AutonomousMissionExecutor(
 
         val currentUrl = tabManager.navigationStates.value[tabId]?.currentUrl?.ifBlank { tab.currentUrl }
             ?: tab.currentUrl
+        val navOverrides = navOrderOverridesProvider()
 
         return when (
             val navResult = hybridLobbyNavigator.navigateToGame(
@@ -558,13 +561,14 @@ class AutonomousMissionExecutor(
                 providerId = providerId,
                 gameId = targetGame,
                 lobbyUrl = currentUrl,
-                preferredCrashGames = preferredRoster
+                preferredCrashGames = preferredRoster,
+                customNavOrderOverrides = navOverrides
             )
         ) {
             is VisionNavResult.Success -> {
                 val chosenTitle = navResult.selectedGameName?.trim()?.takeIf { it.isNotBlank() }
                     ?: if (targetGame.uppercase() !in HybridLobbyNavigator.AUTO_DISCOVERY_TARGETS) {
-                        targetGame.replace('_', ' ').lowercase().replaceFirstChar { it.uppercase() }
+                        ProviderPlaybookRegistry.resolveDisplayName(targetGame)
                     } else {
                         "Crash Game"
                     }
@@ -588,7 +592,7 @@ class AutonomousMissionExecutor(
                 lastContext.selectedGameTitle = chosenTitle
                 engine.pushActiveOtaSelectorsToTab(tabId)
 
-                val via = if (navResult.usedVision) "AI Vision" else "Learned DOM shortcut"
+                val via = if (navResult.usedVision) "AI Vision" else "Calibrated / DOM Navigator"
                 StepExecutionOutcome.Success("$via entered $chosenTitle")
             }
 
@@ -871,9 +875,9 @@ class AutonomousMissionExecutor(
                 "LAUNCH_GAME_VISION" -> {
                     val tg = step.targetGame ?: step.gameId ?: "AUTO_CRASH"
                     if (tg.uppercase() in HybridLobbyNavigator.AUTO_DISCOVERY_TARGETS) {
-                        "Screenshot & pick crash game (Vision)"
+                        "Find & enter crash game"
                     } else {
-                        "Enter $tg via AI Vision"
+                        "Enter ${ProviderPlaybookRegistry.resolveDisplayName(tg)}"
                     }
                 }
                 "START_AUTOPILOT" -> "Arm & start live Autopilot"
