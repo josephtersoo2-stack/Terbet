@@ -88,5 +88,9 @@ data class TabRuntimeSnapshot(
     val isRunning: Boolean = false,
     val isPausedForDesync: Boolean = false,
     val statusLog: String = "Standby",
-    val updatedAtMs: Long = 0L
+    val updatedAtMs: Long = 0L,
+    val gameUiProfileLabel: String? = null,
+    val autoCashoutVerified: Boolean = false,
+    val configuredAutoCashoutOdds: BigDecimal? = null,
+    val isInRecovery: Boolean = false
 )

@@ -151,12 +151,38 @@ sealed class GameEvent {
         val searchResultsCount: Int = 0,
         val timestamp: Long = System.currentTimeMillis()
     ) : GameEvent()
+
+    @Serializable
+    @SerialName("GAME_UI_CONFIGURED")
+    data class GameUiConfigured(
+        override val tabId: String = "session",
+        val panel: Int = 1,
+        val profileId: String = "universal_heuristic",
+        val profileLabel: String = "Universal Auto",
+        val autoTabActive: Boolean = false,
+        val autoBetDisabled: Boolean = true,
+        val autoCashoutEnabled: Boolean = false,
+        val configuredOdds: Double? = null,
+        val ready: Boolean = false,
+        val message: String = "",
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
+
+    @Serializable
+    @SerialName("BET_ABORTED_LATE")
+    data class BetAbortedLate(
+        override val tabId: String = "session",
+        val panel: Int = 1,
+        val stake: Double = 0.0,
+        val reason: String = "Round started before entry completed",
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
 }
 
 @Serializable
 data class GameCommand(
     val tabId: String,
-    val command: String, // "PLACE_BET", "CASH_OUT", "SET_AUTO_BET", "APPLY_OTA_SELECTORS", "RUN_DOM_SELF_TEST", "TAP_LEARNED_FINGERPRINT", "VISION_POINT_ACTION", "DOM_NAVIGATE_LOBBY", "INSPECT_POINT", "TYPE_SEARCH_QUERY", "CHECK_PAGE_READY"
+    val command: String, // "CONFIGURE_GAME_UI", "PLACE_BET", "CASH_OUT", "SET_AUTO_BET", "APPLY_OTA_SELECTORS", "RUN_DOM_SELF_TEST", "TAP_LEARNED_FINGERPRINT", "VISION_POINT_ACTION", "DOM_NAVIGATE_LOBBY", "INSPECT_POINT", "TYPE_SEARCH_QUERY", "CHECK_PAGE_READY"
     val panel: Int = 1,
     val stake: Double? = null,
     val autoCashout: Double? = null,
@@ -173,7 +199,12 @@ data class GameCommand(
     val priorityGames: List<String>? = null,
     val calibrationTarget: String? = null,
     val humanPace: Boolean? = null,
-    val charDelayMs: Int? = null
+    val charDelayMs: Int? = null,
+    val profileHint: String? = null,
+    val entryDelayMs: Int? = null,
+    val preClickPauseMs: Int? = null,
+    val verifyAutoCashout: Boolean? = null,
+    val ensureAutoBetOff: Boolean? = null
 )
 
 object BrowserBridgeCodec {
@@ -202,6 +233,8 @@ object BrowserBridgeCodec {
             is GameEvent.DomLobbyNavResult -> decoded.copy(tabId = overrideTabId)
             is GameEvent.CalibrationCaptured -> decoded.copy(tabId = overrideTabId)
             is GameEvent.PageReadyStatus -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.GameUiConfigured -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.BetAbortedLate -> decoded.copy(tabId = overrideTabId)
         }
     }
 
@@ -235,5 +268,8 @@ data class LiveTabTelemetry(
     val recentMultipliers: List<BigDecimal> = emptyList(),
     val lastTelemetryAtMs: Long = 0L,
     val lastEventMessage: String = "Ready — navigate to a crash game to attach live telemetry",
-    val logs: List<HudLogEntry> = emptyList()
+    val logs: List<HudLogEntry> = emptyList(),
+    val gameUiProfileLabel: String? = null,
+    val autoCashoutVerified: Boolean = false,
+    val configuredAutoCashoutOdds: BigDecimal? = null
 )

@@ -73,6 +73,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.terbet.app.CalibrationTestFeedback
 import com.terbet.app.SpatialInspectionHint
+import com.terbet.core.browser.gameui.GameControlAnchor
+import com.terbet.core.browser.gameui.GameUiControlRegistry
 import com.terbet.core.browser.vision.HybridLobbyNavigator
 import com.terbet.core.browser.vision.LobbyNavStrategy
 import com.terbet.core.browser.vision.ProviderPlaybookRegistry
@@ -82,6 +84,11 @@ import com.terbet.core.designsystem.StatusPill
 import com.terbet.core.designsystem.TerBetThemeTokens
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+private enum class CalibratorScopeMode {
+    LOBBY_SPOTS,
+    GAME_CONTROLS
+}
 
 private val CALIBRATOR_ACCENT_BLUE = Color(0xFF1D84FF)
 private val CALIBRATOR_CYAN = Color(0xFF38BDF8)
@@ -120,6 +127,8 @@ fun LiveSpatialCalibratorOverlay(
     onClearAllCalibrations: (providerId: String) -> Unit = {},
     onClose: () -> Unit,
     navOrderOverrides: Map<String, List<LobbyNavStrategy>> = emptyMap(),
+    activeGameId: String = "AVIATOR",
+    initialGameControlsMode: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onClose)
@@ -128,10 +137,26 @@ fun LiveSpatialCalibratorOverlay(
     val playbook = remember(providerId, currentUrl, navOrderOverrides) {
         ProviderPlaybookRegistry.resolvePlaybook(providerId, currentUrl, navOrderOverrides)
     }
+    val normalizedGameId = remember(activeGameId) {
+        val norm = HybridLobbyNavigator.normalizeGameId(activeGameId)
+        if (norm.isBlank() || norm == "LOBBY" || norm == "AUTO_DISCOVER" || norm == "PAPER_TEST") "AVIATOR" else norm
+    }
+    val gameDisplayTitle = remember(normalizedGameId) {
+        HybridLobbyNavigator.prettyGameTitle(normalizedGameId)
+    }
 
+    var scopeMode by remember(initialGameControlsMode) {
+        mutableStateOf(if (initialGameControlsMode) CalibratorScopeMode.GAME_CONTROLS else CalibratorScopeMode.LOBBY_SPOTS)
+    }
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
-    var selectedTargetKey by remember(playbook.providerId) {
-        mutableStateOf(playbook.recommendedCalibrationTargets.firstOrNull() ?: "AVIATOR")
+    var selectedTargetKey by remember(playbook.providerId, normalizedGameId, initialGameControlsMode) {
+        mutableStateOf(
+            if (initialGameControlsMode) {
+                GameUiControlRegistry.anchorKey(normalizedGameId, GameControlAnchor.AUTO_TAB)
+            } else {
+                playbook.recommendedCalibrationTargets.firstOrNull() ?: "AVIATOR"
+            }
+        )
     }
     var pickModeEnabled by remember { mutableStateOf(true) }
     var dockAtTop by remember { mutableStateOf(false) }
@@ -161,10 +186,32 @@ fun LiveSpatialCalibratorOverlay(
         map
     }
 
-    val allTargetKeys = remember(playbook, savedByKey) {
-        val base = playbook.recommendedCalibrationTargets
-        val extras = savedByKey.keys.filterNot { it in base }
-        base + extras
+    val gameControlKeys = remember(normalizedGameId) {
+        GameUiControlRegistry.allAnchorKeysForGame(normalizedGameId)
+    }
+
+    val allTargetKeys = remember(playbook, savedByKey, scopeMode, gameControlKeys) {
+        if (scopeMode == CalibratorScopeMode.GAME_CONTROLS) {
+            gameControlKeys
+        } else {
+            val base = playbook.recommendedCalibrationTargets
+            val extras = savedByKey.keys.filterNot { it in base || GameUiControlRegistry.isGameControlAnchorKey(it) }
+            base + extras
+        }
+    }
+
+    LaunchedEffect(scopeMode, allTargetKeys) {
+        if (selectedTargetKey !in allTargetKeys && allTargetKeys.isNotEmpty()) {
+            selectedTargetKey = allTargetKeys.first()
+        }
+    }
+
+    val selectedDisplayLabel = remember(selectedTargetKey) {
+        if (GameUiControlRegistry.isGameControlAnchorKey(selectedTargetKey)) {
+            GameUiControlRegistry.displayLabelForAnchorKey(selectedTargetKey)
+        } else {
+            selectedTargetKey
+        }
     }
 
     val savedEntry = savedByKey[selectedTargetKey]
@@ -175,8 +222,9 @@ fun LiveSpatialCalibratorOverlay(
     val activeCoords = draftCoords ?: savedCoords
     val hasUnsavedDraft = draftCoords != null && draftCoords != savedCoords
 
-    val searchFlowReady = remember(playbook, savedByKey) {
-        playbook.supportsSearchFlow &&
+    val searchFlowReady = remember(playbook, savedByKey, scopeMode) {
+        scopeMode == CalibratorScopeMode.LOBBY_SPOTS &&
+            playbook.supportsSearchFlow &&
             savedByKey[ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX]?.let {
                 HybridLobbyNavigator.parseEncodedCoords(it.lobbyUrlPattern)
             } != null &&
@@ -186,7 +234,9 @@ fun LiveSpatialCalibratorOverlay(
     }
     val primarySearchTestGameId = remember(selectedCrashGames, selectedTargetKey) {
         val candidate = selectedTargetKey.takeIf {
-            !ProviderPlaybookRegistry.isSearchAnchorKey(it) && it != ProviderPlaybookRegistry.ANCHOR_CRASH_MENU
+            !ProviderPlaybookRegistry.isSearchAnchorKey(it) &&
+                it != ProviderPlaybookRegistry.ANCHOR_CRASH_MENU &&
+                !GameUiControlRegistry.isGameControlAnchorKey(it)
         }
         candidate ?: selectedCrashGames.firstOrNull() ?: "AVIATOR"
     }
@@ -259,9 +309,15 @@ fun LiveSpatialCalibratorOverlay(
                 )
             }
 
-            // Secondary markers for other already-saved anchors
+            // Secondary markers for other already-saved anchors in the active scope
             savedByKey.forEach { (key, entry) ->
                 if (key == selectedTargetKey) return@forEach
+                val belongsToScope = if (scopeMode == CalibratorScopeMode.GAME_CONTROLS) {
+                    key in gameControlKeys
+                } else {
+                    !GameUiControlRegistry.isGameControlAnchorKey(key)
+                }
+                if (!belongsToScope) return@forEach
                 val pt = HybridLobbyNavigator.parseEncodedCoords(entry.lobbyUrlPattern) ?: return@forEach
                 val cx = (pt.first / 1000f) * w
                 val cy = (pt.second / 1000f) * h
@@ -359,7 +415,7 @@ fun LiveSpatialCalibratorOverlay(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = selectedTargetKey,
+                            text = selectedDisplayLabel,
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                             color = ext.textPrimary,
                             maxLines = 1,
@@ -603,6 +659,73 @@ fun LiveSpatialCalibratorOverlay(
                         }
                     }
 
+                    // Scope Mode Switch: Lobby Spots | Game Controls (<active game>)
+                    val gameControlsSavedCount = gameControlKeys.count { savedByKey.containsKey(it) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val isLobby = scopeMode == CalibratorScopeMode.LOBBY_SPOTS
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isLobby) CALIBRATOR_ACCENT_BLUE.copy(alpha = 0.16f) else ext.surfaceInput,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isLobby) CALIBRATOR_ACCENT_BLUE else ext.borderSubtle
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable {
+                                    scopeMode = CalibratorScopeMode.LOBBY_SPOTS
+                                    showCustomInput = false
+                                }
+                                .testTag("calibrator_scope_lobby")
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Lobby Spots",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (isLobby) CALIBRATOR_ACCENT_BLUE else ext.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        val isControls = scopeMode == CalibratorScopeMode.GAME_CONTROLS
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isControls) ext.profitEmerald.copy(alpha = 0.16f) else ext.surfaceInput,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isControls) ext.profitEmerald else ext.borderSubtle
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable {
+                                    scopeMode = CalibratorScopeMode.GAME_CONTROLS
+                                    showCustomInput = false
+                                }
+                                .testTag("calibrator_scope_game_controls")
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Game Controls ($gameControlsSavedCount/5)",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (isControls) ext.profitEmerald else ext.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
                     // Environment-Aware Target Selector Chips Strip
                     Row(
                         modifier = Modifier
@@ -614,13 +737,18 @@ fun LiveSpatialCalibratorOverlay(
                         allTargetKeys.forEach { key ->
                             val isSelected = key == selectedTargetKey
                             val isSaved = savedByKey.containsKey(key)
+                            val chipText = if (scopeMode == CalibratorScopeMode.GAME_CONTROLS) {
+                                GameUiControlRegistry.displayLabelForAnchorKey(key)
+                            } else {
+                                key
+                            }
                             val chipBg = when {
-                                isSelected -> CALIBRATOR_ACCENT_BLUE
+                                isSelected -> if (scopeMode == CalibratorScopeMode.GAME_CONTROLS) ext.profitEmerald else CALIBRATOR_ACCENT_BLUE
                                 isSaved -> ext.profitEmerald.copy(alpha = 0.12f)
                                 else -> ext.surfaceInput
                             }
                             val chipBorder = when {
-                                isSelected -> CALIBRATOR_ACCENT_BLUE
+                                isSelected -> if (scopeMode == CalibratorScopeMode.GAME_CONTROLS) ext.profitEmerald else CALIBRATOR_ACCENT_BLUE
                                 isSaved -> ext.profitEmerald.copy(alpha = 0.55f)
                                 else -> ext.borderSubtle
                             }
@@ -649,7 +777,7 @@ fun LiveSpatialCalibratorOverlay(
                                         )
                                     }
                                     Text(
-                                        text = key,
+                                        text = chipText,
                                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                         color = when {
                                             isSelected -> Color.White
@@ -663,35 +791,37 @@ fun LiveSpatialCalibratorOverlay(
                             }
                         }
 
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (showCustomInput) ext.profitEmerald.copy(alpha = 0.16f) else ext.surfaceInput,
-                            border = BorderStroke(
-                                1.dp,
-                                if (showCustomInput) ext.profitEmerald else ext.borderSubtle
-                            ),
-                            modifier = Modifier
-                                .clickable { showCustomInput = !showCustomInput }
-                                .testTag("calibrator_custom_chip")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        if (scopeMode == CalibratorScopeMode.LOBBY_SPOTS) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (showCustomInput) ext.profitEmerald.copy(alpha = 0.16f) else ext.surfaceInput,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (showCustomInput) ext.profitEmerald else ext.borderSubtle
+                                ),
+                                modifier = Modifier
+                                    .clickable { showCustomInput = !showCustomInput }
+                                    .testTag("calibrator_custom_chip")
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Add,
-                                    contentDescription = "Add custom spot",
-                                    tint = ext.textPrimary,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = "Custom",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = ext.textPrimary,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Add,
+                                        contentDescription = "Add custom spot",
+                                        tint = ext.textPrimary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Custom",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = ext.textPrimary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                             }
                         }
 
@@ -797,7 +927,11 @@ fun LiveSpatialCalibratorOverlay(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Selected: $selectedTargetKey",
+                                    text = if (scopeMode == CalibratorScopeMode.GAME_CONTROLS) {
+                                        "$gameDisplayTitle • $selectedDisplayLabel"
+                                    } else {
+                                        "Selected: $selectedDisplayLabel"
+                                    },
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                                     color = ext.textPrimary,
                                     maxLines = 1,
@@ -832,7 +966,7 @@ fun LiveSpatialCalibratorOverlay(
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Filled.DeleteOutline,
-                                                contentDescription = "Clear saved spot $selectedTargetKey",
+                                                contentDescription = "Clear saved spot $selectedDisplayLabel",
                                                 tint = ext.dangerCrimson,
                                                 modifier = Modifier.size(18.dp)
                                             )
@@ -852,13 +986,15 @@ fun LiveSpatialCalibratorOverlay(
                                     modifier = Modifier.testTag("calibrator_coords_readout")
                                 )
                             } else {
-                                val tip = when (selectedTargetKey) {
-                                    ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX ->
+                                val controlAnchor = GameControlAnchor.fromKey(selectedTargetKey)
+                                val tip = when {
+                                    controlAnchor != null -> controlAnchor.tip
+                                    selectedTargetKey == ProviderPlaybookRegistry.ANCHOR_SEARCH_BOX ->
                                         "Tap the \"Search games\" box on $providerDisplayName"
-                                    ProviderPlaybookRegistry.ANCHOR_SEARCH_FIRST_RESULT ->
+                                    selectedTargetKey == ProviderPlaybookRegistry.ANCHOR_SEARCH_FIRST_RESULT ->
                                         "Switch to Browse, search a game, then Pick & tap the 1st result card"
                                     else ->
-                                        "Tap $selectedTargetKey on $providerDisplayName (flip Top/Bottom if covered)"
+                                        "Tap $selectedDisplayLabel on $providerDisplayName (flip Top/Bottom if covered)"
                                 }
                                 Text(
                                     text = tip,

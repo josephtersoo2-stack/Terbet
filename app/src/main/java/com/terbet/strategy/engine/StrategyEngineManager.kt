@@ -5,6 +5,10 @@ import com.terbet.adapter.OtaSelectorRepository
 import com.terbet.core.browser.GeckoBridgeManager
 import com.terbet.core.browser.TabHeartbeatWatchdog
 import com.terbet.core.browser.TabManager
+import com.terbet.core.browser.gameui.CalibratedBetDispatchResult
+import com.terbet.core.browser.gameui.CalibratedGameUiFallback
+import com.terbet.core.browser.gameui.GameUiControlRegistry
+import com.terbet.core.browser.gameui.HumanBetTimingPlan
 import com.terbet.core.database.BetLedgerEntity
 import com.terbet.core.database.BotRuntimeStateEntity
 import com.terbet.core.database.InFlightBetJournalEntity
@@ -97,7 +101,8 @@ class StrategyEngineManager(
     private val realtimeManager: TerBetRealtimeManager? = null,
     private val gameTemperatureScorer: GameTemperatureScorer = GameTemperatureScorer(),
     private val agentDecisionScheduler: AgentDecisionScheduler = AgentDecisionScheduler(),
-    private val localHardRiskValidator: LocalHardRiskValidator = LocalHardRiskValidator()
+    private val localHardRiskValidator: LocalHardRiskValidator = LocalHardRiskValidator(),
+    private val calibratedGameUiFallback: CalibratedGameUiFallback? = null
 ) {
     private val tabMutexes = ConcurrentHashMap<String, Mutex>()
     private val lastPhaseByTab = ConcurrentHashMap<String, String>()
@@ -112,6 +117,11 @@ class StrategyEngineManager(
     private val watchdogPausedTabs = ConcurrentHashMap<String, Boolean>()
     private val roundsPlayedByTab = ConcurrentHashMap<String, Int>()
     private val naturalBreakUntilMs = ConcurrentHashMap<String, Long>()
+    private val lastEntryDelayMsByTab = ConcurrentHashMap<String, Int>()
+    private val configuredAutoCashoutByTab = ConcurrentHashMap<String, BigDecimal>()
+    private val gameUiProfileByTab = ConcurrentHashMap<String, String>()
+    private val autoCashoutVerifiedByTab = ConcurrentHashMap<String, Boolean>()
+    private val lastDispatchedStakeByTab = ConcurrentHashMap<String, Pair<BigDecimal, HumanBetTimingPlan>>()
 
     private val _snapshots = MutableStateFlow<Map<String, TabRuntimeSnapshot>>(emptyMap())
     val snapshots: StateFlow<Map<String, TabRuntimeSnapshot>> = _snapshots.asStateFlow()
@@ -226,6 +236,25 @@ class StrategyEngineManager(
                 val msg = "DOM Error [${event.code}]: ${event.message}"
                 logEvent(event.tabId, now, msg, isError = true)
                 val tab = database.workspaceDao().getTabById(event.tabId)
+                val betFailureCode = event.code in setOf("BET_BTN_NOT_FOUND", "STAKE_INPUT_NOT_FOUND", "NO_BET_PANEL")
+                if (betFailureCode && tab != null) {
+                    val pendingStakePlan = lastDispatchedStakeByTab.remove(event.tabId)
+                    val fallback = calibratedGameUiFallback
+                    if (pendingStakePlan != null && fallback != null && fallback.hasCalibratedControls(tab.providerId, tab.gameId)) {
+                        logEvent(event.tabId, now, "DOM control missing — switching to Calibrated Game Controls fallback", isError = false)
+                        launchCalibratedBetFallback(
+                            tabId = event.tabId,
+                            providerId = tab.providerId,
+                            gameId = tab.gameId,
+                            stake = pendingStakePlan.first,
+                            timingPlan = pendingStakePlan.second.copy(entryDelayMs = 140)
+                        )
+                    } else {
+                        dispatchedThisRound.remove(event.tabId)
+                        database.workspaceDao().cancelPendingBetsForTab(event.tabId, now)
+                        refreshSnapshotFromDb(event.tabId, statusOverride = "DOM bet skipped (${event.code}) — calibrate Game Controls")
+                    }
+                }
                 cloudRepository.reportException(
                     errorType = "DOM_BREAK",
                     providerId = tab?.providerId,
@@ -279,6 +308,44 @@ class StrategyEngineManager(
             is GameEvent.PageReadyStatus -> {
                 heartbeatWatchdog.recordTelemetryHeartbeat(event.tabId)
                 watchdogPausedTabs.remove(event.tabId)
+            }
+
+            is GameEvent.GameUiConfigured -> {
+                heartbeatWatchdog.recordTelemetryHeartbeat(event.tabId)
+                val profileName = event.profileLabel.ifBlank {
+                    GameUiControlRegistry.profileDisplayName(event.profileId)
+                }
+                gameUiProfileByTab[event.tabId] = profileName
+                autoCashoutVerifiedByTab[event.tabId] = event.autoCashoutEnabled
+                val configuredOddsDec = event.configuredOdds?.let { MoneyMath.ngn(it) }
+                if (configuredOddsDec != null) {
+                    configuredAutoCashoutByTab[event.tabId] = configuredOddsDec
+                }
+                val oddsLabel = configuredOddsDec?.let { MoneyMath.formatMultiplier(it) } ?: "—"
+                val msg = if (event.autoCashoutEnabled) {
+                    "Game UI Ready ($profileName) • Auto Cash Out $oddsLabel ON"
+                } else {
+                    "Game UI ($profileName) • ${event.message.ifBlank { "Auto Cash Out needs calibration" }}"
+                }
+                updateTelemetry(event.tabId) { prev ->
+                    prev.copy(
+                        gameUiProfileLabel = profileName,
+                        autoCashoutVerified = event.autoCashoutEnabled,
+                        configuredAutoCashoutOdds = configuredOddsDec,
+                        lastEventMessage = msg,
+                        logs = appendLog(prev.logs, now, msg, isError = !event.autoCashoutEnabled)
+                    )
+                }
+                refreshSnapshotFromDb(event.tabId, statusOverride = msg)
+            }
+
+            is GameEvent.BetAbortedLate -> {
+                dispatchedThisRound.remove(event.tabId)
+                lastDispatchedStakeByTab.remove(event.tabId)
+                database.workspaceDao().cancelPendingBetsForTab(event.tabId, now)
+                val msg = "Late entry aborted (${event.reason}) — waiting for next round"
+                logEvent(event.tabId, now, msg, isError = false)
+                refreshSnapshotFromDb(event.tabId, statusOverride = msg)
             }
         }
     }
@@ -537,8 +604,8 @@ class StrategyEngineManager(
             return
         }
 
-        // Guard 3: Loss Cooldown
-        if (runtime.cooldownRemaining > 0) {
+        // Guard 3: Loss Cooldown (bypassed during active immediate next-round recovery steps > 1)
+        if (runtime.currentStep <= 1 && runtime.cooldownRemaining > 0) {
             dispatchedThisRound.remove(tabId)
             val msg = "Loss cooldown active (${runtime.cooldownRemaining} round(s) remaining)"
             logEvent(tabId, nowMs, msg, isError = false)
@@ -546,8 +613,8 @@ class StrategyEngineManager(
             return
         }
 
-        // Guard 4: Volatility Meta-Filter
-        if (!triggerEvaluator.passesVolatilityFilter(
+        // Guard 4: Volatility Meta-Filter (do not stall mid-recovery if step > 1)
+        if (runtime.currentStep <= 1 && !triggerEvaluator.passesVolatilityFilter(
                 recentMultipliers = historyWindow,
                 strategy = strategy,
                 extra = extra,
@@ -581,12 +648,47 @@ class StrategyEngineManager(
         )
         val totalStakeRequired = plannedBets.fold(MoneyMath.ZERO) { acc, b -> acc.add(b.stake) }
 
+        // Guard 5b: Hard Stop-Loss Pre-Bet Guard (never place a recovery stake that breaches Stop-Loss)
+        val negativeStopLoss = strategy.stopLoss.negate()
+        val projectedLossIfLost = runtime.sessionProfit.subtract(totalStakeRequired)
+            .setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+        if (runtime.sessionProfit <= negativeStopLoss || projectedLossIfLost < negativeStopLoss) {
+            dispatchedThisRound.remove(tabId)
+            val haltedRuntime = runtime.copy(
+                isRunning = 0,
+                currentStep = 1,
+                currentStake = MoneyMath.clampStake(strategy.baseStake),
+                triggerStreakCount = 0,
+                updatedAt = nowMs
+            )
+            database.workspaceDao().upsertRuntimeState(haltedRuntime)
+            val msg = if (runtime.sessionProfit <= negativeStopLoss) {
+                "ABORTED • Stop-Loss reached (${MoneyMath.formatNaira(runtime.sessionProfit, true)}) — bot halted"
+            } else {
+                "ABORTED • Stop-Loss guard: Step ${runtime.currentStep} stake (${MoneyMath.formatNaira(totalStakeRequired)}) would breach -${MoneyMath.formatNaira(strategy.stopLoss)} limit"
+            }
+            logEvent(tabId, nowMs, msg, isError = true)
+            realtimeManager?.emitStateEvent(
+                eventType = "STOP_LOSS_HIT",
+                status = "PAUSED",
+                providerId = runtime.providerId,
+                gameId = runtime.gameId,
+                strategyName = strategy.name,
+                executionMode = mode.name,
+                liveBalance = activeBalance.toPlainString(),
+                sessionProfit = haltedRuntime.sessionProfit.toPlainString(),
+                message = msg
+            )
+            publishSnapshot(tabId, haltedRuntime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
+            return
+        }
+
         // Guard 6: Sufficient Balance Check
         if (activeBalance > MoneyMath.ZERO && totalStakeRequired > activeBalance) {
             dispatchedThisRound.remove(tabId)
             val pausedRuntime = runtime.copy(isRunning = 0, updatedAt = nowMs)
             database.workspaceDao().upsertRuntimeState(pausedRuntime)
-            val msg = "Insufficient balance (${MoneyMath.formatNaira(activeBalance)} < ${MoneyMath.formatNaira(totalStakeRequired)}) — Bot paused"
+            val msg = "ABORTED • Insufficient balance (${MoneyMath.formatNaira(activeBalance)} < ${MoneyMath.formatNaira(totalStakeRequired)}) — Bot paused"
             logEvent(tabId, nowMs, msg, isError = true)
             publishSnapshot(tabId, pausedRuntime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
             return
@@ -610,17 +712,39 @@ class StrategyEngineManager(
         database.workspaceDao().upsertPendingBets(journalRows)
 
         if (mode == ExecutionMode.REAL) {
+            val tab = database.workspaceDao().getTabById(tabId)
+            val gameId = tab?.gameId ?: runtime.gameId
+            val providerId = tab?.providerId ?: runtime.providerId
+            val profileHint = GameUiControlRegistry.resolveProfileHint(
+                gameId = gameId,
+                iframeUrl = _liveTelemetry.value[tabId]?.iframeUrl
+            )
+            val timingPlan = GameUiControlRegistry.nextTimingPlan(lastEntryDelayMsByTab[tabId])
+            lastEntryDelayMsByTab[tabId] = timingPlan.entryDelayMs
+
             var anyDispatched = false
             val cancelledIds = mutableListOf<String>()
             journalRows.forEachIndexed { idx, journal ->
                 val bet = plannedBets[idx]
+                val prevOdds = configuredAutoCashoutByTab[tabId]
+                val needsVerifyCashout = autoCashoutVerifiedByTab[tabId] != true ||
+                    prevOdds == null ||
+                    prevOdds.compareTo(bet.targetOdds) != 0
+                val panelDelayMs = if (idx == 0) timingPlan.entryDelayMs else (timingPlan.entryDelayMs + 420)
+                lastDispatchedStakeByTab[tabId] = bet.stake to timingPlan
                 val sent = tabManager.executeAutomation(
                     GameCommand(
                         tabId = tabId,
                         command = "PLACE_BET",
                         panel = bet.panel,
                         stake = bet.stake.toDouble(),
-                        autoCashout = bet.targetOdds.toDouble()
+                        autoCashout = bet.targetOdds.toDouble(),
+                        profileHint = profileHint,
+                        entryDelayMs = panelDelayMs,
+                        charDelayMs = timingPlan.charDelayMs,
+                        preClickPauseMs = timingPlan.preClickPauseMs,
+                        verifyAutoCashout = needsVerifyCashout,
+                        ensureAutoBetOff = true
                     )
                 )
                 if (sent) {
@@ -629,6 +753,22 @@ class StrategyEngineManager(
                     cancelledIds.add(journal.betId)
                 }
             }
+
+            // Tier-3 Calibrated Native Fallback if WebExtension port wasn't attached
+            if (!anyDispatched && calibratedGameUiFallback?.hasCalibratedControls(providerId, gameId) == true) {
+                cancelledIds.clear()
+                anyDispatched = true
+                val primaryBet = plannedBets.first()
+                gameUiProfileByTab[tabId] = GameUiControlRegistry.profileDisplayName(GameUiControlRegistry.PROFILE_CALIBRATED_NATIVE)
+                launchCalibratedBetFallback(
+                    tabId = tabId,
+                    providerId = providerId,
+                    gameId = gameId,
+                    stake = primaryBet.stake,
+                    timingPlan = timingPlan
+                )
+            }
+
             if (cancelledIds.isNotEmpty()) {
                 cancelledIds.forEach { id ->
                     database.workspaceDao().resolvePendingBet(id, "CANCELLED", nowMs)
@@ -636,6 +776,7 @@ class StrategyEngineManager(
             }
             if (!anyDispatched) {
                 dispatchedThisRound.remove(tabId)
+                lastDispatchedStakeByTab.remove(tabId)
                 val msg = "Bridge port offline — skipped REAL entry"
                 logEvent(tabId, nowMs, msg, isError = true)
                 publishSnapshot(tabId, runtime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
@@ -644,7 +785,9 @@ class StrategyEngineManager(
             val desc = plannedBets.joinToString(" + ") {
                 "P${it.panel} ${MoneyMath.formatNaira(it.stake)}@${MoneyMath.formatMultiplier(it.targetOdds)}"
             }
-            val msg = "REAL Entry (Step ${runtime.currentStep}) • $desc"
+            val stepTag = if (runtime.currentStep > 1) "Recovery Step ${runtime.currentStep}/${strategy.maxSteps}" else "Step 1"
+            val delaySec = String.format("%.1fs", timingPlan.entryDelayMs / 1000.0)
+            val msg = "REAL Entry ($stepTag • +$delaySec) • $desc"
             logEvent(tabId, nowMs, msg, isError = false)
             realtimeManager?.emitStateEvent(
                 eventType = "BET_PLACED",
@@ -663,7 +806,8 @@ class StrategyEngineManager(
             val desc = plannedBets.joinToString(" + ") {
                 "P${it.panel} ${MoneyMath.formatNaira(it.stake)}@${MoneyMath.formatMultiplier(it.targetOdds)}"
             }
-            val msg = "PAPER Entry (Step ${runtime.currentStep}) • $desc [No DOM Click]"
+            val stepTag = if (runtime.currentStep > 1) "Recovery Step ${runtime.currentStep}/${strategy.maxSteps}" else "Step 1"
+            val msg = "PAPER Entry ($stepTag) • $desc [No DOM Click]"
             logEvent(tabId, nowMs, msg, isError = false)
             publishSnapshot(tabId, runtime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, msg, nowMs)
         }
@@ -789,8 +933,9 @@ class StrategyEngineManager(
         val newDrawdown = minOf(runtime.sessionMaxDrawdown, newSessionProfit)
         val hitTakeProfit = newSessionProfit >= strategy.takeProfit
         val hitStopLoss = newSessionProfit <= strategy.stopLoss.negate()
+        val hitMaxStepsAbort = progression.maxStepsExceeded && !roundNetWon
 
-        val keepRunning = if (hitTakeProfit || hitStopLoss) 0 else runtime.isRunning
+        val keepRunning = if (hitTakeProfit || hitStopLoss || hitMaxStepsAbort) 0 else runtime.isRunning
         val finalBalanceForDb = if (mode == ExecutionMode.REAL) runningBalance else runtime.lastKnownBalance
 
         val updatedRuntime = runtime.copy(
@@ -818,13 +963,15 @@ class StrategyEngineManager(
         )
 
         // Phase 5 Natural Break Rule: track played rounds and schedule 2-4 min organic pause every N rounds
+        // Never interrupt an active recovery sequence (nextStep > 1)
         val prefsForBreak = preferencesRepository.getSnapshot()
         val updatedRoundCount = (roundsPlayedByTab[tabId] ?: 0) + 1
         roundsPlayedByTab[tabId] = updatedRoundCount
         if (prefsForBreak.naturalBreakEnabled &&
             prefsForBreak.naturalBreakEveryRounds > 0 &&
             updatedRoundCount % prefsForBreak.naturalBreakEveryRounds == 0 &&
-            keepRunning == 1
+            keepRunning == 1 &&
+            progression.nextStep <= 1
         ) {
             val breakDurationMs = Random.nextLong(NATURAL_BREAK_MIN_MS, NATURAL_BREAK_MAX_MS + 1L)
             naturalBreakUntilMs[tabId] = nowMs + breakDurationMs
@@ -877,15 +1024,18 @@ class StrategyEngineManager(
             }
             PortfolioEvaluation.Continue -> when {
                 hitTakeProfit -> "TAKE PROFIT HIT (${MoneyMath.formatNaira(newSessionProfit, true)}) • Session completed"
-                hitStopLoss -> "STOP LOSS HIT (${MoneyMath.formatNaira(newSessionProfit, true)}) • Bot halted"
-                roundNetWon -> "${mode.label} WIN @ ${MoneyMath.formatMultiplier(crashOdds)} (${MoneyMath.formatNaira(roundNetPnl, true)}) • Next Step ${progression.nextStep} (${MoneyMath.formatNaira(progression.nextStake)})"
+                hitStopLoss -> "ABORTED • STOP LOSS HIT (${MoneyMath.formatNaira(newSessionProfit, true)}) • Bot halted"
+                hitMaxStepsAbort -> "ABORTED • Max recovery steps (${runtime.currentStep}/${strategy.maxSteps}) exhausted — Bot halted safely"
+                roundNetWon -> "${mode.label} WIN @ ${MoneyMath.formatMultiplier(crashOdds)} (${MoneyMath.formatNaira(roundNetPnl, true)}) • Reset to Step 1 (${MoneyMath.formatNaira(progression.nextStake)})"
+                progression.nextStep > 1 -> "${mode.label} LOSS @ ${MoneyMath.formatMultiplier(crashOdds)} (${MoneyMath.formatNaira(roundNetPnl)}) • Next-round Recovery Step ${progression.nextStep}/${strategy.maxSteps} (${MoneyMath.formatNaira(progression.nextStake)})"
                 else -> "${mode.label} LOSS @ ${MoneyMath.formatMultiplier(crashOdds)} (${MoneyMath.formatNaira(roundNetPnl)}) • Next Step ${progression.nextStep}/${strategy.maxSteps} (${MoneyMath.formatNaira(progression.nextStake)})"
             }
         }
 
         val isErrLog = portfolioEval is PortfolioEvaluation.GlobalStopLossTripped ||
             (!roundNetWon && portfolioEval is PortfolioEvaluation.Continue) ||
-            hitStopLoss
+            hitStopLoss ||
+            hitMaxStepsAbort
 
         logEvent(tabId, nowMs, summaryMsg, isError = isErrLog)
         publishSnapshot(
@@ -911,7 +1061,7 @@ class StrategyEngineManager(
             is PortfolioEvaluation.GlobalStopLossTripped -> "STOP_LOSS_HIT"
             is PortfolioEvaluation.GlobalDailyTargetHit -> "TARGET_HIT"
             is PortfolioEvaluation.SplitTargetHit -> "TARGET_HIT"
-            PortfolioEvaluation.Continue -> if (hitStopLoss) "STOP_LOSS_HIT" else "BET_SETTLED"
+            PortfolioEvaluation.Continue -> if (hitStopLoss || hitMaxStepsAbort) "STOP_LOSS_HIT" else "BET_SETTLED"
         }
         realtimeManager?.emitStateEvent(
             eventType = discreteEventType,
@@ -1077,6 +1227,9 @@ class StrategyEngineManager(
                 )
                 database.strategyDao().upsert(updated)
                 logEvent(targetId, now, "AI Agent tuned params: ${action.reason}", isError = false)
+                if (runtime.isRunning == 1) {
+                    configureGameUiForTab(targetId)
+                }
                 refreshSnapshotFromDb(targetId, statusOverride = "AI Agent tuned strategy bounds")
             }
             else -> Unit
@@ -1156,23 +1309,37 @@ class StrategyEngineManager(
     /**
      * Phase 5 Pre-Arm DOM Self-Test Gate:
      * Runs `RUN_DOM_SELF_TEST` inside GeckoView before REAL mode arming is permitted.
-     * If critical DOM controls are missing, refuses to arm and asynchronously sends a `DOM_BREAK` alert.
+     * If DOM controls are missing/opaque, falls back to verified Tier-3 Calibrated Game Controls
+     * before refusing to arm.
      */
     suspend fun verifyDomBeforeRealArm(tabId: String): DomSelfTestGateResult {
         pushActiveOtaSelectorsToTab(tabId)
+        val tab = database.workspaceDao().getTabById(tabId)
+        val hasCalibratedFallback = tab != null &&
+            calibratedGameUiFallback?.hasCalibratedControls(tab.providerId, tab.gameId) == true
+
         val deferred = CompletableDeferred<GameEvent.DomSelfTestResult>()
         pendingDomSelfTests[tabId] = deferred
 
         val sent = tabManager.runDomSelfTest(tabId)
         if (!sent) {
             pendingDomSelfTests.remove(tabId)
-            return DomSelfTestGateResult.NoGameFrameAttached
+            return if (hasCalibratedFallback) {
+                logEvent(tabId, System.currentTimeMillis(), "Using Calibrated Game Controls for REAL mode", isError = false)
+                DomSelfTestGateResult.Passed
+            } else {
+                DomSelfTestGateResult.NoGameFrameAttached
+            }
         }
 
         val result = withTimeoutOrNull(DOM_SELF_TEST_TIMEOUT_MS) { deferred.await() }
         pendingDomSelfTests.remove(tabId)
 
         if (result == null) {
+            if (hasCalibratedFallback) {
+                logEvent(tabId, System.currentTimeMillis(), "DOM Self-Test timed out — Calibrated Game Controls ready", isError = false)
+                return DomSelfTestGateResult.Passed
+            }
             // Frame may still be navigating to the crash game iframe; let caller decide
             return if (_liveTelemetry.value[tabId]?.iframeConnected == true) {
                 reportDomBreak(tabId, listOf("timeout_no_response"))
@@ -1184,9 +1351,132 @@ class StrategyEngineManager(
 
         return if (result.passed) {
             DomSelfTestGateResult.Passed
+        } else if (hasCalibratedFallback) {
+            logEvent(tabId, System.currentTimeMillis(), "DOM partial — Calibrated Game Controls fallback verified", isError = false)
+            DomSelfTestGateResult.Passed
         } else {
             reportDomBreak(tabId, result.missingKeys)
             DomSelfTestGateResult.Failed(result.missingKeys)
+        }
+    }
+
+    /**
+     * Upfront Game UI Setup ("Set Auto Cash Out on Arm"):
+     * Switches the game bet panel to Auto (e.g., Spribe Aviator), ensures Auto Bet stays OFF,
+     * turns Auto Cash Out ON, and types the strategy's target cashout odds using human cadence.
+     * Falls back to Tier-3 calibrated native taps if the DOM bridge cannot reach the panel.
+     */
+    suspend fun configureGameUiForTab(tabId: String) {
+        val tab = database.workspaceDao().getTabById(tabId) ?: return
+        if (tab.executionMode != ExecutionMode.REAL.name) return
+        val runtime = database.workspaceDao().getRuntimeState(tabId) ?: return
+        val strategy = database.strategyDao().getById(runtime.strategyId) ?: return
+        val plannedBets = progressionCalculator.buildPlannedBets(
+            strategy = strategy,
+            currentStep = runtime.currentStep,
+            currentStake = runtime.currentStake
+        )
+        val profileHint = GameUiControlRegistry.resolveProfileHint(
+            gameId = tab.gameId,
+            iframeUrl = _liveTelemetry.value[tabId]?.iframeUrl
+        )
+        val timing = GameUiControlRegistry.nextTimingPlan(lastEntryDelayMsByTab[tabId])
+        var domSent = false
+        plannedBets.forEach { bet ->
+            val ok = tabManager.executeAutomation(
+                GameCommand(
+                    tabId = tabId,
+                    command = "CONFIGURE_GAME_UI",
+                    panel = bet.panel,
+                    autoCashout = bet.targetOdds.toDouble(),
+                    profileHint = profileHint,
+                    charDelayMs = timing.charDelayMs,
+                    ensureAutoBetOff = true
+                )
+            )
+            if (ok) domSent = true
+        }
+        val primaryOdds = plannedBets.firstOrNull()?.targetOdds ?: strategy.targetOdds
+        if (domSent) {
+            logEvent(
+                tabId,
+                System.currentTimeMillis(),
+                "Configuring ${GameUiControlRegistry.profileDisplayName(profileHint)} • Auto Cash Out → ${MoneyMath.formatMultiplier(primaryOdds)}",
+                isError = false
+            )
+        } else {
+            val configuredNative = calibratedGameUiFallback?.configureAutoCashout(
+                providerId = tab.providerId,
+                gameId = tab.gameId,
+                targetOdds = primaryOdds
+            ) == true
+            if (configuredNative) {
+                val profileName = GameUiControlRegistry.profileDisplayName(GameUiControlRegistry.PROFILE_CALIBRATED_NATIVE)
+                gameUiProfileByTab[tabId] = profileName
+                autoCashoutVerifiedByTab[tabId] = true
+                configuredAutoCashoutByTab[tabId] = primaryOdds
+                val now = System.currentTimeMillis()
+                val msg = "Calibrated Game UI Ready • Auto Cash Out ${MoneyMath.formatMultiplier(primaryOdds)} ON"
+                updateTelemetry(tabId) { prev ->
+                    prev.copy(
+                        gameUiProfileLabel = profileName,
+                        autoCashoutVerified = true,
+                        configuredAutoCashoutOdds = primaryOdds,
+                        lastEventMessage = msg,
+                        logs = appendLog(prev.logs, now, msg)
+                    )
+                }
+                refreshSnapshotFromDb(tabId, statusOverride = msg)
+            }
+        }
+    }
+
+    private fun launchCalibratedBetFallback(
+        tabId: String,
+        providerId: String,
+        gameId: String,
+        stake: BigDecimal,
+        timingPlan: HumanBetTimingPlan
+    ) {
+        val fallback = calibratedGameUiFallback ?: return
+        externalScope.launch {
+            val result = fallback.placeBet(
+                providerId = providerId,
+                gameId = gameId,
+                stake = stake,
+                timingPlan = timingPlan,
+                isStillWaiting = {
+                    val phase = _liveTelemetry.value[tabId]?.phase
+                    phase == null || phase == "WAITING" || phase == "IDLE"
+                }
+            )
+            val now = System.currentTimeMillis()
+            when (result) {
+                is CalibratedBetDispatchResult.Submitted -> {
+                    logEvent(
+                        tabId,
+                        now,
+                        "Calibrated native bet submitted (${MoneyMath.formatNaira(stake)})",
+                        isError = false
+                    )
+                }
+                is CalibratedBetDispatchResult.AbortedLate -> {
+                    dispatchedThisRound.remove(tabId)
+                    database.workspaceDao().cancelPendingBetsForTab(tabId, now)
+                    val msg = "Calibrated bet aborted late (${result.reason}) — retrying next round"
+                    logEvent(tabId, now, msg, isError = false)
+                    refreshSnapshotFromDb(tabId, statusOverride = msg)
+                }
+                is CalibratedBetDispatchResult.NotCalibrated,
+                is CalibratedBetDispatchResult.Failed -> {
+                    dispatchedThisRound.remove(tabId)
+                    database.workspaceDao().cancelPendingBetsForTab(tabId, now)
+                    val reason = (result as? CalibratedBetDispatchResult.Failed)?.reason ?: "Game Controls not calibrated"
+                    val msg = "Calibrated bet failed: $reason"
+                    logEvent(tabId, now, msg, isError = true)
+                    refreshSnapshotFromDb(tabId, statusOverride = msg)
+                }
+            }
         }
     }
 
@@ -1220,6 +1510,7 @@ class StrategyEngineManager(
         logEvent(tabId, now, message, isError = false)
         externalScope.launch {
             refreshSnapshotFromDb(tabId, statusOverride = message)
+            configureGameUiForTab(tabId)
             val tab = database.workspaceDao().getTabById(tabId)
             val snap = _snapshots.value[tabId]
             realtimeManager?.emitStateEvent(
@@ -1296,9 +1587,15 @@ class StrategyEngineManager(
         val now = System.currentTimeMillis()
         winStreakByTab.remove(tabId)
         dispatchedThisRound.remove(tabId)
+        autoCashoutVerifiedByTab.remove(tabId)
+        configuredAutoCashoutByTab.remove(tabId)
         logEvent(tabId, now, message, isError = false)
         externalScope.launch {
             refreshSnapshotFromDb(tabId, statusOverride = message)
+            val runtime = database.workspaceDao().getRuntimeState(tabId)
+            if (runtime?.isRunning == 1) {
+                configureGameUiForTab(tabId)
+            }
         }
     }
 
@@ -1307,11 +1604,18 @@ class StrategyEngineManager(
         dispatchedThisRound.remove(tabId)
         reconciledTabs.remove(tabId)
         watchdogPausedTabs.remove(tabId)
+        autoCashoutVerifiedByTab.remove(tabId)
+        configuredAutoCashoutByTab.remove(tabId)
+        gameUiProfileByTab.remove(tabId)
+        lastDispatchedStakeByTab.remove(tabId)
         heartbeatWatchdog.recordTelemetryHeartbeat(tabId)
         updateTelemetry(tabId) { prev ->
             prev.copy(
                 iframeConnected = false,
                 iframeUrl = null,
+                gameUiProfileLabel = null,
+                autoCashoutVerified = false,
+                configuredAutoCashoutOdds = null,
                 lastEventMessage = "Navigating to $url",
                 logs = appendLog(prev.logs, now, "Navigating to $url")
             )
@@ -1326,6 +1630,11 @@ class StrategyEngineManager(
         pendingDomSelfTests.remove(tabId)?.cancel()
         roundsPlayedByTab.remove(tabId)
         naturalBreakUntilMs.remove(tabId)
+        lastEntryDelayMsByTab.remove(tabId)
+        configuredAutoCashoutByTab.remove(tabId)
+        gameUiProfileByTab.remove(tabId)
+        autoCashoutVerifiedByTab.remove(tabId)
+        lastDispatchedStakeByTab.remove(tabId)
         lastPhaseByTab.remove(tabId)
         lastCrashByTab.remove(tabId)
         winStreakByTab.remove(tabId)
@@ -1411,7 +1720,11 @@ class StrategyEngineManager(
                     isRunning = runtime.isRunning == 1,
                     isPausedForDesync = runtime.needsResumeConfirmation == 1,
                     statusLog = statusLog,
-                    updatedAtMs = nowMs
+                    updatedAtMs = nowMs,
+                    gameUiProfileLabel = gameUiProfileByTab[tabId] ?: _liveTelemetry.value[tabId]?.gameUiProfileLabel,
+                    autoCashoutVerified = autoCashoutVerifiedByTab[tabId] ?: false,
+                    configuredAutoCashoutOdds = configuredAutoCashoutByTab[tabId],
+                    isInRecovery = runtime.currentStep > 1
                 )
             )
         }

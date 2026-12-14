@@ -30,7 +30,8 @@ class ProgressionCalculator {
         val nextStake: BigDecimal,
         val nextWinStreak: Int,
         val resetTriggerStreak: Boolean,
-        val applyCooldown: Boolean
+        val applyCooldown: Boolean,
+        val maxStepsExceeded: Boolean = false
     )
 
     fun parseExtra(raw: String?): ExtraStrategyConfig {
@@ -120,6 +121,12 @@ class ProgressionCalculator {
 
     /**
      * Advances progression state after a round settles as WIN or LOSS.
+     *
+     * Recovery semantics:
+     * - Active recovery steps (`nextStep > 1`) proceed on the immediate next round (`applyCooldown = false`)
+     *   so the bot recovers right away (e.g. 3x stake after a loss).
+     * - If a loss occurs at `currentStep >= maxSteps` on a recovery strategy, `maxStepsExceeded = true`
+     *   so the engine executes a hard abort instead of silently looping back to Step 1.
      */
     fun advanceAfterOutcome(
         strategy: StrategyEntity,
@@ -141,11 +148,13 @@ class ProgressionCalculator {
                         nextStake = baseStake,
                         nextWinStreak = currentWinStreak + 1,
                         resetTriggerStreak = true,
-                        applyCooldown = false
+                        applyCooldown = false,
+                        maxStepsExceeded = false
                     )
                 } else {
-                    val nextStep = if (currentStep >= maxSteps) 1 else currentStep + 1
-                    val nextStake = if (nextStep == 1) {
+                    val exceeded = currentStep >= maxSteps
+                    val nextStep = if (exceeded) 1 else currentStep + 1
+                    val nextStake = if (exceeded) {
                         baseStake
                     } else {
                         MoneyMath.clampStake(currentStake.multiply(lossMult))
@@ -154,8 +163,9 @@ class ProgressionCalculator {
                         nextStep = nextStep,
                         nextStake = nextStake,
                         nextWinStreak = 0,
-                        resetTriggerStreak = (nextStep == 1),
-                        applyCooldown = true
+                        resetTriggerStreak = exceeded,
+                        applyCooldown = exceeded,
+                        maxStepsExceeded = exceeded
                     )
                 }
             }
@@ -169,20 +179,23 @@ class ProgressionCalculator {
                         nextStake = firstStepStake,
                         nextWinStreak = currentWinStreak + 1,
                         resetTriggerStreak = true,
-                        applyCooldown = false
+                        applyCooldown = false,
+                        maxStepsExceeded = false
                     )
                 } else {
                     val effectiveMax = if (ladder.isNotEmpty()) ladder.size else maxSteps
-                    val nextStep = if (currentStep >= effectiveMax) 1 else currentStep + 1
+                    val exceeded = currentStep >= effectiveMax
+                    val nextStep = if (exceeded) 1 else currentStep + 1
                     val nextStake = ladder.firstOrNull { it.step == nextStep }
                         ?.let { MoneyMath.clampStake(MoneyMath.ngn(it.stake)) }
-                        ?: if (nextStep == 1) firstStepStake else MoneyMath.clampStake(currentStake.multiply(lossMult))
+                        ?: if (exceeded) firstStepStake else MoneyMath.clampStake(currentStake.multiply(lossMult))
                     ProgressionStepResult(
                         nextStep = nextStep,
                         nextStake = nextStake,
                         nextWinStreak = 0,
-                        resetTriggerStreak = (nextStep == 1),
-                        applyCooldown = true
+                        resetTriggerStreak = exceeded,
+                        applyCooldown = exceeded,
+                        maxStepsExceeded = exceeded
                     )
                 }
             }
@@ -199,7 +212,8 @@ class ProgressionCalculator {
                             nextStake = baseStake,
                             nextWinStreak = 0,
                             resetTriggerStreak = true,
-                            applyCooldown = false
+                            applyCooldown = false,
+                            maxStepsExceeded = false
                         )
                     } else {
                         ProgressionStepResult(
@@ -207,7 +221,8 @@ class ProgressionCalculator {
                             nextStake = MoneyMath.clampStake(currentStake.multiply(winMult)),
                             nextWinStreak = newStreak,
                             resetTriggerStreak = false,
-                            applyCooldown = false
+                            applyCooldown = false,
+                            maxStepsExceeded = false
                         )
                     }
                 } else {
@@ -216,7 +231,8 @@ class ProgressionCalculator {
                         nextStake = baseStake,
                         nextWinStreak = 0,
                         resetTriggerStreak = true,
-                        applyCooldown = true
+                        applyCooldown = true,
+                        maxStepsExceeded = false
                     )
                 }
             }
@@ -233,24 +249,27 @@ class ProgressionCalculator {
                         nextStake = MoneyMath.clampStake(reduced),
                         nextWinStreak = currentWinStreak + 1,
                         resetTriggerStreak = (nextStep == 1),
-                        applyCooldown = false
+                        applyCooldown = false,
+                        maxStepsExceeded = false
                     )
                 } else {
+                    val exceeded = currentStep >= maxSteps
                     val increased = currentStake.add(lossUnit).min(ceiling)
-                    val nextStep = (currentStep + 1).coerceAtMost(maxSteps)
+                    val nextStep = if (exceeded) 1 else (currentStep + 1).coerceAtMost(maxSteps)
                     ProgressionStepResult(
                         nextStep = nextStep,
-                        nextStake = MoneyMath.clampStake(increased),
+                        nextStake = if (exceeded) baseStake else MoneyMath.clampStake(increased),
                         nextWinStreak = 0,
-                        resetTriggerStreak = false,
-                        applyCooldown = true
+                        resetTriggerStreak = exceeded,
+                        applyCooldown = exceeded,
+                        maxStepsExceeded = exceeded
                     )
                 }
             }
 
             "FIBONACCI" -> {
                 // Standard Fibonacci sequence: 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89...
-                // On Loss: move +1 forward (clamped to maxSteps, wraps to 1 if exceeding maxSteps)
+                // On Loss: move +1 forward; abort when exceeding maxSteps
                 // On Win: move -2 back (clamped to step 1)
                 if (roundWon) {
                     val nextStep = (currentStep - 2).coerceAtLeast(1)
@@ -260,17 +279,20 @@ class ProgressionCalculator {
                         nextStake = nextStake,
                         nextWinStreak = currentWinStreak + 1,
                         resetTriggerStreak = (nextStep == 1),
-                        applyCooldown = false
+                        applyCooldown = false,
+                        maxStepsExceeded = false
                     )
                 } else {
-                    val nextStep = if (currentStep >= maxSteps) 1 else currentStep + 1
+                    val exceeded = currentStep >= maxSteps
+                    val nextStep = if (exceeded) 1 else currentStep + 1
                     val nextStake = MoneyMath.clampStake(baseStake.multiply(BigDecimal.valueOf(fibonacci(nextStep))))
                     ProgressionStepResult(
                         nextStep = nextStep,
                         nextStake = nextStake,
                         nextWinStreak = 0,
-                        resetTriggerStreak = (nextStep == 1),
-                        applyCooldown = true
+                        resetTriggerStreak = exceeded,
+                        applyCooldown = exceeded,
+                        maxStepsExceeded = exceeded
                     )
                 }
             }
@@ -281,7 +303,8 @@ class ProgressionCalculator {
                     nextStake = baseStake,
                     nextWinStreak = if (roundWon) currentWinStreak + 1 else 0,
                     resetTriggerStreak = true,
-                    applyCooldown = !roundWon
+                    applyCooldown = !roundWon,
+                    maxStepsExceeded = false
                 )
             }
 
@@ -291,7 +314,8 @@ class ProgressionCalculator {
                     nextStake = baseStake,
                     nextWinStreak = if (roundWon) currentWinStreak + 1 else 0,
                     resetTriggerStreak = true,
-                    applyCooldown = !roundWon
+                    applyCooldown = !roundWon,
+                    maxStepsExceeded = false
                 )
             }
         }

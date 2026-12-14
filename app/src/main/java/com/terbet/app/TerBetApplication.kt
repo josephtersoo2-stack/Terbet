@@ -11,6 +11,7 @@ import com.terbet.core.browser.GeckoBridgeManager
 import com.terbet.core.browser.GeckoRuntimeProvider
 import com.terbet.core.browser.TabHeartbeatWatchdog
 import com.terbet.core.browser.TabManager
+import com.terbet.core.browser.gameui.CalibratedGameUiFallback
 import com.terbet.core.browser.vision.CloudVisionApiClient
 import com.terbet.core.browser.vision.GeckoFrameCapturer
 import com.terbet.core.browser.vision.HybridLobbyNavigator
@@ -211,6 +212,13 @@ class TerBetAppContainer(private val application: Application) {
         CrashRecoveryReconciler(database, preferencesRepository, progressionCalculator)
     }
 
+    val calibratedGameUiFallback: CalibratedGameUiFallback by lazy {
+        CalibratedGameUiFallback(
+            fingerprintDao = database.domFingerprintDao(),
+            frameCapturer = geckoFrameCapturer
+        )
+    }
+
     val strategyEngineManager: StrategyEngineManager by lazy {
         StrategyEngineManager(
             database = database,
@@ -229,7 +237,8 @@ class TerBetAppContainer(private val application: Application) {
             realtimeManager = realtimeManager,
             gameTemperatureScorer = gameTemperatureScorer,
             agentDecisionScheduler = agentDecisionScheduler,
-            localHardRiskValidator = localHardRiskValidator
+            localHardRiskValidator = localHardRiskValidator,
+            calibratedGameUiFallback = calibratedGameUiFallback
         )
     }
 }

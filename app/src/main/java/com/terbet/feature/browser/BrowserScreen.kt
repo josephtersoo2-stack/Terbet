@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -184,6 +185,7 @@ fun BrowserScreen(
     var showTargetPickerDialog by remember { mutableStateOf(false) }
     var showAddGameTabDialog by remember { mutableStateOf(false) }
     var showSpatialCalibrator by remember { mutableStateOf(false) }
+    var calibratorOpenInGameControls by remember { mutableStateOf(false) }
     var showCrashRosterDialog by remember { mutableStateOf(false) }
     var showNavOrderDialog by remember { mutableStateOf(false) }
     val providerCalibrations = remember(state.calibratedFingerprints, activeProviderId) {
@@ -235,7 +237,14 @@ fun BrowserScreen(
     val nextStake = engineSnapshot?.nextStake ?: activeRuntime?.currentStake ?: activeStrategy?.baseStake ?: MoneyMath.ngn(100)
     val currentStep = engineSnapshot?.currentStep ?: activeRuntime?.currentStep ?: 1
     val maxSteps = engineSnapshot?.maxSteps ?: activeStrategy?.maxSteps ?: 6
+    val isInRecovery = engineSnapshot?.isInRecovery ?: (currentStep > 1)
+    val autoCashoutVerified = engineSnapshot?.autoCashoutVerified ?: telemetry.autoCashoutVerified
+    val configuredCashoutOdds = engineSnapshot?.configuredAutoCashoutOdds ?: telemetry.configuredAutoCashoutOdds
+    val gameUiProfileLabel = engineSnapshot?.gameUiProfileLabel ?: telemetry.gameUiProfileLabel
     val statusLogText = engineSnapshot?.statusLog?.takeIf { it.isNotBlank() } ?: telemetry.lastEventMessage
+    val isAbortedStatus = statusLogText.startsWith("ABORTED", ignoreCase = true) ||
+        statusLogText.contains("STOP LOSS", ignoreCase = true) ||
+        statusLogText.contains("STOP-LOSS", ignoreCase = true)
 
     val geckoViewHolder = remember { mutableStateOf<GeckoView?>(null) }
 
@@ -483,8 +492,11 @@ fun BrowserScreen(
                     ),
                     modifier = Modifier
                         .clickable {
-                            showSpatialCalibrator = !showSpatialCalibrator
                             if (!showSpatialCalibrator) {
+                                calibratorOpenInGameControls = iframeAttached
+                                showSpatialCalibrator = true
+                            } else {
+                                showSpatialCalibrator = false
                                 onClearCalibrationFeedback()
                             }
                         }
@@ -770,9 +782,12 @@ fun BrowserScreen(
                         onClearAllCalibrations = onClearAllCalibrations,
                         onClose = {
                             showSpatialCalibrator = false
+                            calibratorOpenInGameControls = false
                             onClearCalibrationFeedback()
                         },
                         navOrderOverrides = state.preferences.providerNavOrderOverrides,
+                        activeGameId = activeTab.gameId,
+                        initialGameControlsMode = calibratorOpenInGameControls,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -1094,8 +1109,18 @@ fun BrowserScreen(
                                             modifier = Modifier.weight(1f, fill = false)
                                         )
                                         StatusPill(
-                                            text = if (isBotRunning) "RUNNING" else "STOPPED",
-                                            tone = if (isBotRunning) PillTone.EMERALD else PillTone.NEUTRAL,
+                                            text = when {
+                                                isBotRunning && isInRecovery -> "RECOVERY"
+                                                isBotRunning -> "RUNNING"
+                                                isAbortedStatus -> "ABORTED"
+                                                else -> "STOPPED"
+                                            },
+                                            tone = when {
+                                                isBotRunning && isInRecovery -> PillTone.AMBER
+                                                isBotRunning -> PillTone.EMERALD
+                                                isAbortedStatus -> PillTone.CRIMSON
+                                                else -> PillTone.NEUTRAL
+                                            },
                                             showDot = isBotRunning,
                                             modifier = Modifier.testTag("hud_status_pill")
                                         )
@@ -1444,47 +1469,151 @@ fun BrowserScreen(
                                 }
                             }
 
+                            // Game UI Controller & Active Recovery Status Strip
+                            if (currentMode == ExecutionMode.REAL || isInRecovery) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = when {
+                                        isInRecovery -> ext.warningAmber.copy(alpha = 0.14f)
+                                        autoCashoutVerified -> ext.profitEmerald.copy(alpha = 0.12f)
+                                        else -> ext.surfaceInput
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        when {
+                                            isInRecovery -> ext.warningAmber.copy(alpha = 0.55f)
+                                            autoCashoutVerified -> ext.profitEmerald.copy(alpha = 0.45f)
+                                            else -> ext.borderSubtle
+                                        }
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("hud_game_ui_status_strip")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.weight(1f),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isInRecovery) Icons.Filled.Warning else Icons.Filled.GpsFixed,
+                                                contentDescription = null,
+                                                tint = when {
+                                                    isInRecovery -> ext.warningAmber
+                                                    autoCashoutVerified -> ext.profitEmerald
+                                                    else -> ext.textSecondary
+                                                },
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            val controllerStatusText = when {
+                                                isInRecovery -> "Recovery Step $currentStep/$maxSteps • Next ${MoneyMath.formatNaira(nextStake)}"
+                                                autoCashoutVerified -> {
+                                                    val profilePrefix = gameUiProfileLabel?.let { "$it • " }.orEmpty()
+                                                    val oddsStr = configuredCashoutOdds?.let { MoneyMath.formatMultiplier(it) }
+                                                        ?: activeStrategy?.let { MoneyMath.formatMultiplier(it.targetOdds) }
+                                                        ?: "—"
+                                                    "${profilePrefix}Auto Cash Out $oddsStr ON"
+                                                }
+                                                else -> {
+                                                    val oddsStr = activeStrategy?.let { MoneyMath.formatMultiplier(it.targetOdds) } ?: "—"
+                                                    "Game UI • Auto $oddsStr configures on Arm"
+                                                }
+                                            }
+                                            Text(
+                                                text = controllerStatusText,
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontFeatureSettings = "tnum"
+                                                ),
+                                                color = when {
+                                                    isInRecovery -> ext.warningAmber
+                                                    autoCashoutVerified -> ext.profitEmerald
+                                                    else -> ext.textSecondary
+                                                },
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (currentMode == ExecutionMode.REAL) {
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = MaterialTheme.colorScheme.surface,
+                                                border = BorderStroke(1.dp, ext.borderSubtle),
+                                                modifier = Modifier
+                                                    .clickable {
+                                                        calibratorOpenInGameControls = true
+                                                        showSpatialCalibrator = true
+                                                    }
+                                                    .testTag("hud_calibrate_game_controls_button")
+                                            ) {
+                                                Text(
+                                                    text = "Controls",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                    color = ext.textPrimary,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             // 3 Live Telemetry Tiles: Trigger/Cooldown | Next Stake | Step
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 HudMetricTile(
-                                    label = if (cooldownRemaining > 0) "Cooldown" else "Trigger",
-                                    value = if (cooldownRemaining > 0) {
+                                    label = if (cooldownRemaining > 0 && !isInRecovery) "Cooldown" else "Trigger",
+                                    value = if (cooldownRemaining > 0 && !isInRecovery) {
                                         "$cooldownRemaining rnd"
+                                    } else if (isInRecovery) {
+                                        "Immediate"
                                     } else {
                                         "$triggerStreak/$triggerRequired $triggerDirSymbol${MoneyMath.formatMultiplier(waitOdds)}"
                                     },
-                                    valueColor = if (cooldownRemaining > 0) ext.warningAmber else ext.profitEmerald,
+                                    valueColor = when {
+                                        isInRecovery -> ext.warningAmber
+                                        cooldownRemaining > 0 -> ext.warningAmber
+                                        else -> ext.profitEmerald
+                                    },
                                     modifier = Modifier.weight(1f)
                                 )
                                 HudMetricTile(
                                     label = "Next Stake",
                                     value = MoneyMath.formatNaira(nextStake),
-                                    valueColor = ext.textPrimary,
+                                    valueColor = if (isInRecovery) ext.warningAmber else ext.textPrimary,
                                     modifier = Modifier.weight(1f)
                                 )
                                 HudMetricTile(
                                     label = "Step",
                                     value = "$currentStep / $maxSteps",
-                                    valueColor = ext.textPrimary,
+                                    valueColor = if (isInRecovery) ext.warningAmber else ext.textPrimary,
                                     modifier = Modifier.weight(1f)
                                 )
                             }
 
                             // Live Strategy Engine Status Log Strip
                             val latestLog = telemetry.logs.firstOrNull()
+                            val isAlertLog = latestLog?.isError == true || isDesyncPaused || isAbortedStatus
                             val timePrefix = latestLog?.let {
                                 SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(it.timestampMs)) + " • "
                             }.orEmpty()
                             Surface(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(10.dp),
-                                color = if (latestLog?.isError == true || isDesyncPaused) ext.dangerCrimson.copy(alpha = 0.14f) else ext.profitPillBg,
+                                color = if (isAlertLog) ext.dangerCrimson.copy(alpha = 0.14f) else ext.profitPillBg,
                                 border = BorderStroke(
                                     1.dp,
-                                    if (latestLog?.isError == true || isDesyncPaused) ext.dangerCrimson.copy(alpha = 0.45f) else ext.profitEmerald.copy(alpha = 0.35f)
+                                    if (isAlertLog) ext.dangerCrimson.copy(alpha = 0.45f) else ext.profitEmerald.copy(alpha = 0.35f)
                                 )
                             ) {
                                 Row(
@@ -1496,12 +1625,12 @@ fun BrowserScreen(
                                         modifier = Modifier
                                             .size(7.dp)
                                             .clip(CircleShape)
-                                            .background(if (latestLog?.isError == true || isDesyncPaused) ext.dangerCrimson else ext.profitEmerald)
+                                            .background(if (isAlertLog) ext.dangerCrimson else ext.profitEmerald)
                                     )
                                     Text(
                                         text = "$timePrefix$statusLogText",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = ext.textPrimary,
+                                        color = if (isAbortedStatus) ext.dangerCrimson else ext.textPrimary,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )

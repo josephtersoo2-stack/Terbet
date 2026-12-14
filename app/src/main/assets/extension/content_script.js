@@ -1105,6 +1105,604 @@
     } catch (_) {}
   }
 
+  // =========================================================================
+  // HYBRID UNIVERSAL CRASH GAME UI CONTROLLER (Spribe Aviator + Inline + Heuristic)
+  // =========================================================================
+
+  const panelActionBusy = { 1: false, 2: false };
+  const panelLastConfiguredOdds = { 1: null, 2: null };
+
+  function formatStakeForTyping(stakeVal) {
+    const num = Number(stakeVal);
+    if (!Number.isFinite(num) || num <= 0) return "";
+    const rounded = Math.round(num * 100) / 100;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
+  }
+
+  function formatOddsForTyping(oddsVal) {
+    const num = Number(oddsVal);
+    if (!Number.isFinite(num) || num < 1.01) return "";
+    return (Math.round(num * 100) / 100).toFixed(2);
+  }
+
+  async function dispatchHumanClickAsync(el, reticleLabel, reticleColor) {
+    if (!el) return false;
+    try {
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (_) {}
+    const rect = el.getBoundingClientRect();
+    // Sample inside inner 60% of the element so clicks never repeat dead-center coordinates
+    const rx = (Math.random() - 0.5) * Math.min(rect.width * 0.52, 26);
+    const ry = (Math.random() - 0.5) * Math.min(rect.height * 0.52, 16);
+    const clientX = rect.left + rect.width / 2 + rx;
+    const clientY = rect.top + rect.height / 2 + ry;
+    const opts = { bubbles: true, cancelable: true, view: window, clientX, clientY };
+
+    if (reticleLabel) {
+      flashTargetReticle(clientX, clientY, rect, reticleLabel, reticleColor || "#10B981");
+    }
+
+    try {
+      el.dispatchEvent(new PointerEvent("pointerdown", opts));
+      el.dispatchEvent(new MouseEvent("mousedown", opts));
+      await sleepMs(gaussianDelayMs(45, 112));
+      el.dispatchEvent(new PointerEvent("pointerup", opts));
+      el.dispatchEvent(new MouseEvent("mouseup", opts));
+      el.dispatchEvent(new MouseEvent("click", opts));
+      return true;
+    } catch (_) {
+      try {
+        el.click();
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+  }
+
+  async function typeNumericValueHumanLike(inputEl, targetText, baseCharDelayMs, clearBtnEl) {
+    if (!inputEl || !targetText) return false;
+    try {
+      inputEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (_) {}
+
+    await dispatchHumanClickAsync(inputEl, null, null);
+    try { inputEl.focus(); } catch (_) {}
+    await sleepMs(gaussianDelayMs(110, 230));
+
+    // Clear existing value like a real player (prefer adjacent clear 'x' button if present)
+    if (clearBtnEl && isElementVisible(clearBtnEl)) {
+      await dispatchHumanClickAsync(clearBtnEl, null, null);
+      await sleepMs(gaussianDelayMs(90, 180));
+      try { inputEl.focus(); } catch (_) {}
+    } else {
+      try {
+        if (typeof inputEl.select === "function") inputEl.select();
+        else if (typeof inputEl.setSelectionRange === "function") {
+          inputEl.setSelectionRange(0, String(inputEl.value || "").length);
+        }
+      } catch (_) {}
+      try {
+        inputEl.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Backspace", code: "Backspace", keyCode: 8 }));
+      } catch (_) {}
+      setInputValue(inputEl, "");
+      try {
+        inputEl.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, cancelable: true, key: "Backspace", code: "Backspace", keyCode: 8 }));
+      } catch (_) {}
+      await sleepMs(gaussianDelayMs(100, 210));
+    }
+
+    const proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
+    const valueSetter = proto && Object.getOwnPropertyDescriptor(proto, "value")
+      ? Object.getOwnPropertyDescriptor(proto, "value").set
+      : null;
+
+    const delayBase = Number.isFinite(Number(baseCharDelayMs)) && Number(baseCharDelayMs) >= 40
+      ? Number(baseCharDelayMs)
+      : gaussianDelayMs(95, 145);
+
+    let typed = "";
+    for (let i = 0; i < targetText.length; i++) {
+      const ch = targetText[i];
+      const keyCode = ch === "." ? 190 : ch.charCodeAt(0);
+      try {
+        inputEl.focus();
+        inputEl.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: ch, keyCode, which: keyCode }));
+        inputEl.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, data: ch, inputType: "insertText" }));
+      } catch (_) {}
+
+      typed += ch;
+      try {
+        if (valueSetter) valueSetter.call(inputEl, typed);
+        else inputEl.value = typed;
+      } catch (_) {
+        inputEl.value = typed;
+      }
+
+      try {
+        inputEl.dispatchEvent(new InputEvent("input", { bubbles: true, data: ch, inputType: "insertText" }));
+      } catch (_) {
+        inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      try {
+        inputEl.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, cancelable: true, key: ch, keyCode, which: keyCode }));
+      } catch (_) {}
+
+      const minStep = ch === "." ? Math.round(delayBase * 1.15) : Math.round(delayBase * 0.68);
+      const maxStep = ch === "." ? Math.round(delayBase * 1.75) : Math.round(delayBase * 1.48);
+      let pause = gaussianDelayMs(minStep, maxStep);
+      // Occasional organic micro-hesitation (~15% chance)
+      if (Math.random() < 0.15) pause += gaussianDelayMs(60, 140);
+      await sleepMs(pause);
+    }
+
+    try {
+      inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+    } catch (_) {}
+    return true;
+  }
+
+  function resolveBetPanelContainer(panel) {
+    const selectors = [
+      "app-bet-control",
+      ".bet-control",
+      ".bet-block",
+      "[class*='bet-control']",
+      "[class*='bet-panel']",
+      "[class*='bet-box']",
+      "[class*='betting-panel']"
+    ];
+    for (const sel of selectors) {
+      try {
+        const nodes = Array.from(document.querySelectorAll(sel)).filter((n) => {
+          if (!isElementVisible(n)) return false;
+          const r = n.getBoundingClientRect();
+          return r.width >= 180 && r.height >= 90;
+        });
+        if (nodes.length > 0) {
+          return panel === 2 && nodes.length > 1 ? nodes[1] : nodes[0];
+        }
+      } catch (_) {}
+    }
+    // Fallback: climb from the panel's bet button to a reasonable card container
+    const betBtn = findBetButtonHeuristic(panel);
+    if (betBtn) {
+      let cur = betBtn.parentElement;
+      for (let depth = 0; depth < 6 && cur && cur !== document.body; depth++) {
+        const r = cur.getBoundingClientRect();
+        if (r.width >= 240 && r.height >= 120 && r.height <= window.innerHeight * 0.65) {
+          if (cur.querySelector("input")) return cur;
+        }
+        cur = cur.parentElement;
+      }
+    }
+    return document;
+  }
+
+  function detectActiveGameUiProfile(profileHint, root) {
+    const href = (window.location.href || "").toLowerCase();
+    const hint = String(profileHint || "").toLowerCase();
+    const hasSpribeControl = Boolean(document.querySelector("app-bet-control")) ||
+      href.includes("spribe") ||
+      href.includes("aviator");
+    if (hasSpribeControl || hint === "spribe_aviator") {
+      return { id: "spribe_aviator", label: "Spribe Aviator", hasAutoTab: true };
+    }
+    const autoTab = findAutoTabInPanel(root || document);
+    if (autoTab) {
+      return { id: "spribe_aviator", label: "Tabbed Crash UI", hasAutoTab: true };
+    }
+    if (hint === "inline_auto_crash") {
+      return { id: "inline_auto_crash", label: "Inline Crash", hasAutoTab: false };
+    }
+    return { id: "universal_heuristic", label: "Universal Auto", hasAutoTab: false };
+  }
+
+  function findAutoTabInPanel(root) {
+    const scope = root || document;
+    const candidates = scope.querySelectorAll("button, [role='tab'], [role='button'], .tab, [class*='tab'], div, span");
+    let best = null;
+    let bestArea = Number.MAX_SAFE_INTEGER;
+    for (const el of candidates) {
+      if (!isElementVisible(el)) continue;
+      const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (txt !== "auto") continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 36 || rect.height < 18 || rect.height > 64 || rect.width > 240) continue;
+      const area = rect.width * rect.height;
+      if (area < bestArea) {
+        bestArea = area;
+        best = el.closest("button, [role='tab'], [role='button']") || el;
+      }
+    }
+    return best;
+  }
+
+  function isToggleElementOn(el) {
+    if (!el) return false;
+    if (el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio")) {
+      return Boolean(el.checked);
+    }
+    const nestedInput = el.querySelector && el.querySelector("input[type='checkbox']");
+    if (nestedInput) return Boolean(nestedInput.checked);
+    const aria = (el.getAttribute && el.getAttribute("aria-checked")) || "";
+    if (aria === "true") return true;
+    if (aria === "false") return false;
+    const cls = String(el.className || "").toLowerCase();
+    if (cls.includes("checked") || cls.includes("active") || cls.includes("enabled") || cls.includes("switch-on") || /\bon\b/.test(cls)) {
+      return true;
+    }
+    const parentCls = String((el.parentElement && el.parentElement.className) || "").toLowerCase();
+    return parentCls.includes("checked") || parentCls.includes("active") || parentCls.includes("switch-on");
+  }
+
+  function findLabeledToggleInPanel(root, labelPatterns, excludePatterns) {
+    const scope = root || document;
+    const nodes = scope.querySelectorAll("div, span, label, p");
+    let labelNode = null;
+    let smallestArea = Number.MAX_SAFE_INTEGER;
+
+    for (const node of nodes) {
+      if (!isElementVisible(node)) continue;
+      const txt = (node.innerText || node.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (!txt || txt.length > 36) continue;
+      const matches = labelPatterns.some((p) => txt === p || txt.includes(p));
+      const excluded = excludePatterns && excludePatterns.some((p) => txt.includes(p));
+      if (!matches || excluded) continue;
+      const rect = node.getBoundingClientRect();
+      const area = rect.width * rect.height;
+      if (area < smallestArea) {
+        smallestArea = area;
+        labelNode = node;
+      }
+    }
+    if (!labelNode) return null;
+
+    // Walk up 1-3 ancestors to find the toggle switch paired with this label
+    let container = labelNode.parentElement;
+    for (let depth = 0; depth < 3 && container && container !== scope; depth++) {
+      const switchEl = container.querySelector(
+        "input[type='checkbox'], [role='switch'], .input-switch, [class*='switch'], [class*='toggle']"
+      );
+      if (switchEl && isElementVisible(switchEl)) {
+        return switchEl;
+      }
+      container = container.parentElement;
+    }
+    return null;
+  }
+
+  function findAutoCashoutControlsInPanel(root, panel) {
+    const scope = root || document;
+    const toggleEl =
+      findLabeledToggleInPanel(scope, ["auto cash out", "auto cashout", "cash out"], ["auto bet"]) ||
+      queryFirst(panel === 2 ? "panel2AutoCashoutToggle" : "panel1AutoCashoutToggle");
+
+    const autoBetToggleEl = findLabeledToggleInPanel(scope, ["auto bet", "autobet"], ["cash out", "cashout"]);
+
+    let inputEl = null;
+    // 1. Check direct OTA / default selectors inside panel scope
+    const otaKeys = getSelectors(panel === 2 ? "panel2AutoCashoutInput" : "panel1AutoCashoutInput");
+    for (const sel of otaKeys) {
+      try {
+        const candidate = scope.querySelector(sel);
+        if (candidate && isElementVisible(candidate)) {
+          inputEl = candidate;
+          break;
+        }
+      } catch (_) {}
+    }
+
+    // 2. Semantic proximity: input inside the same row as the Auto Cash Out toggle/label
+    if (!inputEl && toggleEl) {
+      let row = toggleEl.parentElement;
+      for (let depth = 0; depth < 4 && row && row !== scope; depth++) {
+        const candidates = Array.from(row.querySelectorAll("input[type='text'], input[type='number'], input:not([type])"))
+          .filter((inp) => inp.type !== "checkbox" && isElementVisible(inp));
+        if (candidates.length > 0) {
+          inputEl = candidates[candidates.length - 1];
+          break;
+        }
+        row = row.parentElement;
+      }
+    }
+
+    // 3. Fallback: second visible numeric input in the panel (first is Stake, second is Auto Cash Out)
+    if (!inputEl) {
+      const stakeEl = findStakeInputInPanel(scope, panel);
+      const visibleInputs = Array.from(scope.querySelectorAll("input[type='text'], input[type='number'], input:not([type])"))
+        .filter((inp) => inp !== stakeEl && inp.type !== "checkbox" && isElementVisible(inp));
+      if (visibleInputs.length > 0) {
+        inputEl = visibleInputs[visibleInputs.length - 1];
+      }
+    }
+
+    // Locate adjacent clear '×' button next to Auto Cash Out input (as on Spribe Aviator)
+    let clearBtnEl = null;
+    if (inputEl && inputEl.parentElement) {
+      const siblingBtns = Array.from(inputEl.parentElement.querySelectorAll("button, span, div, i")).filter((b) => {
+        if (b === inputEl || !isElementVisible(b)) return false;
+        const r = b.getBoundingClientRect();
+        if (r.width > 42 || r.height > 42) return false;
+        const t = (b.innerText || b.textContent || "").trim();
+        const cls = String(b.className || "").toLowerCase();
+        return t === "×" || t === "x" || t === "X" || cls.includes("clear") || cls.includes("close");
+      });
+      if (siblingBtns.length > 0) clearBtnEl = siblingBtns[0];
+    }
+
+    return { toggleEl, autoBetToggleEl, inputEl, clearBtnEl };
+  }
+
+  function findStakeInputInPanel(root, panel) {
+    const scope = root || document;
+    const selectors = getSelectors(panel === 2 ? "panel2Stake" : "panel1Stake");
+    for (const sel of selectors) {
+      try {
+        const el = scope.querySelector(sel);
+        if (el && el.type !== "checkbox" && isElementVisible(el)) return el;
+      } catch (_) {}
+    }
+    const candidates = Array.from(scope.querySelectorAll("input[type='text'], input[type='number'], input:not([type])"))
+      .filter((inp) => {
+        if (inp.type === "checkbox" || !isElementVisible(inp)) return false;
+        const ph = (inp.getAttribute("placeholder") || "").toLowerCase();
+        if (ph.includes("search") || ph.includes("phone") || ph.includes("email") || ph.includes("password")) return false;
+        return true;
+      });
+    if (candidates.length > 0) return candidates[0];
+    return findStakeInputHeuristic(panel);
+  }
+
+  function findBetButtonInPanel(root, panel) {
+    const scope = root || document;
+    const selectors = getSelectors(panel === 2 ? "panel2BetBtn" : "panel1BetBtn");
+    for (const sel of selectors) {
+      try {
+        const el = scope.querySelector(sel);
+        if (el && isElementVisible(el)) return el;
+      } catch (_) {}
+    }
+    const btns = Array.from(scope.querySelectorAll("button")).filter((b) => {
+      if (!isElementVisible(b)) return false;
+      const txt = (b.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      return txt === "bet" || txt.startsWith("bet ") || txt.includes("place bet");
+    });
+    if (btns.length > 0) return btns[0];
+    return findBetButtonHeuristic(panel);
+  }
+
+  function isBetButtonSafeToClick(betBtn) {
+    if (!betBtn || !isElementVisible(betBtn) || betBtn.disabled) return { ok: false, reason: "Bet button disabled or hidden" };
+    const txt = (betBtn.innerText || betBtn.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+    if (txt.includes("cancel") || txt.includes("cash out") || txt.includes("cashout") || txt.includes("waiting")) {
+      return { ok: false, reason: `Button already in '${txt.slice(0, 24)}' state` };
+    }
+    const multEl = queryFirst("multiplier");
+    const multVal = multEl ? parseMultiplier(multEl.textContent) : null;
+    const phase = detectPhase(multEl, multVal);
+    if (phase === "RUNNING") {
+      return { ok: false, reason: "Round already started flying (RUNNING) before entry completed" };
+    }
+    return { ok: true, reason: "" };
+  }
+
+  async function configureGameUiPanel(panel, targetOdds, profileHint, charDelayMs, ensureAutoBetOff) {
+    if (!detectedGame && !isCrashGameFrame()) return;
+    if (panelActionBusy[panel]) return;
+    panelActionBusy[panel] = true;
+
+    try {
+      const root = resolveBetPanelContainer(panel);
+      const profile = detectActiveGameUiProfile(profileHint, root);
+      const oddsStr = formatOddsForTyping(targetOdds);
+      let autoTabActive = !profile.hasAutoTab;
+
+      // 1. Switch panel from "Bet" tab to "Auto" tab so Auto Cash Out controls appear (e.g. Spribe Aviator)
+      const autoTab = findAutoTabInPanel(root);
+      if (autoTab) {
+        const controlsBefore = findAutoCashoutControlsInPanel(root, panel);
+        if (!controlsBefore.inputEl || !controlsBefore.toggleEl) {
+          await dispatchHumanClickAsync(autoTab, "Auto Tab", "#38BDF8");
+          await sleepMs(gaussianDelayMs(300, 520));
+        }
+        autoTabActive = true;
+      }
+
+      const controls = findAutoCashoutControlsInPanel(root, panel);
+
+      // 2. Ensure "Auto bet" stays OFF so TerBet retains exact strategy & progression control
+      let autoBetDisabled = true;
+      if (ensureAutoBetOff !== false && controls.autoBetToggleEl) {
+        if (isToggleElementOn(controls.autoBetToggleEl)) {
+          await dispatchHumanClickAsync(controls.autoBetToggleEl, "Auto Bet OFF", "#F59E0B");
+          await sleepMs(gaussianDelayMs(220, 380));
+        }
+        autoBetDisabled = !isToggleElementOn(controls.autoBetToggleEl);
+      }
+
+      // 3. Turn ON "Auto Cash Out" toggle (only clicking if currently OFF!)
+      let autoCashoutEnabled = false;
+      if (controls.toggleEl) {
+        if (!isToggleElementOn(controls.toggleEl)) {
+          await dispatchHumanClickAsync(controls.toggleEl, "Auto Cashout ON", "#10B981");
+          await sleepMs(gaussianDelayMs(260, 440));
+        }
+        autoCashoutEnabled = isToggleElementOn(controls.toggleEl) || Boolean(controls.inputEl && !controls.inputEl.disabled);
+      } else if (controls.inputEl) {
+        autoCashoutEnabled = true;
+      }
+
+      // 4. Clear and type target odds character-by-character into Auto Cash Out input
+      let configuredOddsNum = null;
+      if (controls.inputEl && oddsStr) {
+        const currentVal = parseNumericText(controls.inputEl.value);
+        const targetNum = parseFloat(oddsStr);
+        if (currentVal === null || Math.abs(currentVal - targetNum) >= 0.005) {
+          await typeNumericValueHumanLike(controls.inputEl, oddsStr, charDelayMs, controls.clearBtnEl);
+          await sleepMs(gaussianDelayMs(160, 300));
+        }
+        configuredOddsNum = parseNumericText(controls.inputEl.value) || targetNum;
+        panelLastConfiguredOdds[panel] = configuredOddsNum;
+      }
+
+      const hasStakeAndBet = Boolean(findStakeInputInPanel(root, panel) && findBetButtonInPanel(root, panel));
+      const ready = hasStakeAndBet && (configuredOddsNum !== null || !oddsStr);
+
+      sendNative({
+        type: "GAME_UI_CONFIGURED",
+        tabId: "session",
+        panel: panel,
+        profileId: profile.id,
+        profileLabel: profile.label,
+        autoTabActive: autoTabActive,
+        autoBetDisabled: autoBetDisabled,
+        autoCashoutEnabled: autoCashoutEnabled,
+        configuredOdds: configuredOddsNum,
+        ready: ready,
+        message: ready
+          ? `${profile.label} ready • Auto Cash Out ${oddsStr || "—"}x`
+          : `${profile.label} partial setup — calibrate Game Controls if needed`,
+        timestamp: Date.now()
+      });
+    } catch (err) {
+      sendNative({
+        type: "AUTOMATION_ERROR",
+        tabId: "session",
+        code: "GAME_UI_CONFIG_ERROR",
+        message: String(err)
+      });
+    } finally {
+      panelActionBusy[panel] = false;
+    }
+  }
+
+  async function executeHumanizedPlaceBet(cmd, panel) {
+    if (!detectedGame && !isCrashGameFrame()) return;
+    if (panelActionBusy[panel]) return;
+    panelActionBusy[panel] = true;
+
+    try {
+      // 1. Randomized waiting-window reaction delay so consecutive entries never fire on the same second
+      const entryDelay = Number.isFinite(Number(cmd.entryDelayMs)) && Number(cmd.entryDelayMs) > 0
+        ? Number(cmd.entryDelayMs)
+        : gaussianDelayMs(680, 2150);
+      await sleepMs(entryDelay);
+
+      const root = resolveBetPanelContainer(panel);
+      const stakeEl = findStakeInputInPanel(root, panel);
+      const betBtn = findBetButtonInPanel(root, panel);
+
+      if (!betBtn) {
+        if (detectedGame) {
+          sendNative({
+            type: "AUTOMATION_ERROR",
+            tabId: "session",
+            code: "BET_BTN_NOT_FOUND",
+            message: `Panel ${panel} bet button not found in DOM`
+          });
+        }
+        return;
+      }
+
+      const earlySafety = isBetButtonSafeToClick(betBtn);
+      if (!earlySafety.ok) {
+        sendNative({
+          type: "BET_ABORTED_LATE",
+          tabId: "session",
+          panel: panel,
+          stake: Number(cmd.stake || 0),
+          reason: earlySafety.reason,
+          timestamp: Date.now()
+        });
+        return;
+      }
+
+      // 2. Quick verification of Auto Cash Out ONLY if target odds changed or toggle fell off
+      const desiredOdds = Number(cmd.autoCashout);
+      const oddsChanged = Number.isFinite(desiredOdds) &&
+        (panelLastConfiguredOdds[panel] === null || Math.abs(panelLastConfiguredOdds[panel] - desiredOdds) >= 0.005);
+
+      if (cmd.verifyAutoCashout === true || oddsChanged) {
+        const autoTab = findAutoTabInPanel(root);
+        let controls = findAutoCashoutControlsInPanel(root, panel);
+        if (autoTab && (!controls.inputEl || !controls.toggleEl)) {
+          await dispatchHumanClickAsync(autoTab, "Auto Tab", "#38BDF8");
+          await sleepMs(gaussianDelayMs(240, 420));
+          controls = findAutoCashoutControlsInPanel(root, panel);
+        }
+        if (controls.autoBetToggleEl && isToggleElementOn(controls.autoBetToggleEl)) {
+          await dispatchHumanClickAsync(controls.autoBetToggleEl, "Auto Bet OFF", "#F59E0B");
+          await sleepMs(gaussianDelayMs(160, 280));
+        }
+        if (controls.toggleEl && !isToggleElementOn(controls.toggleEl)) {
+          await dispatchHumanClickAsync(controls.toggleEl, "Auto Cashout ON", "#10B981");
+          await sleepMs(gaussianDelayMs(180, 320));
+        }
+        if (controls.inputEl && Number.isFinite(desiredOdds)) {
+          const curOdds = parseNumericText(controls.inputEl.value);
+          if (curOdds === null || Math.abs(curOdds - desiredOdds) >= 0.005) {
+            await typeNumericValueHumanLike(
+              controls.inputEl,
+              formatOddsForTyping(desiredOdds),
+              cmd.charDelayMs,
+              controls.clearBtnEl
+            );
+            panelLastConfiguredOdds[panel] = desiredOdds;
+            await sleepMs(gaussianDelayMs(140, 260));
+          }
+        }
+      }
+
+      // 3. Manually type stake amount digit-by-digit with randomized human typing rhythm
+      const stakeStr = formatStakeForTyping(cmd.stake);
+      if (stakeEl && stakeStr) {
+        await typeNumericValueHumanLike(stakeEl, stakeStr, cmd.charDelayMs, null);
+      }
+
+      // 4. Natural pause after typing before pressing Bet
+      const preClickPause = Number.isFinite(Number(cmd.preClickPauseMs)) && Number(cmd.preClickPauseMs) > 0
+        ? Number(cmd.preClickPauseMs)
+        : gaussianDelayMs(290, 640);
+      await sleepMs(preClickPause);
+
+      // 5. Final phase-safety check right before clicking Bet so late rounds abort cleanly
+      const finalSafety = isBetButtonSafeToClick(betBtn);
+      if (!finalSafety.ok) {
+        sendNative({
+          type: "BET_ABORTED_LATE",
+          tabId: "session",
+          panel: panel,
+          stake: Number(cmd.stake || 0),
+          reason: finalSafety.reason,
+          timestamp: Date.now()
+        });
+        return;
+      }
+
+      const clicked = await dispatchHumanClickAsync(betBtn, `Bet ₦${stakeStr}`, "#10B981");
+      if (clicked) {
+        sendNative({
+          type: "BET_SUBMITTED",
+          tabId: "session",
+          panel: panel,
+          stake: Number(cmd.stake || 0),
+          timestamp: Date.now()
+        });
+        setTimeout(checkAndConfirmOneTapModal, gaussianDelayMs(250, 500));
+      }
+    } catch (err) {
+      sendNative({
+        type: "AUTOMATION_ERROR",
+        tabId: "session",
+        code: "PLACE_BET_ERROR",
+        message: String(err)
+      });
+    } finally {
+      panelActionBusy[panel] = false;
+    }
+  }
+
   function handleCommand(rawMsg) {
     const cmd = typeof rawMsg === "string" ? JSON.parse(rawMsg) : rawMsg;
     if (!cmd || !cmd.command) return;
@@ -1137,53 +1735,19 @@
         break;
       }
 
+      case "CONFIGURE_GAME_UI": {
+        configureGameUiPanel(
+          panel,
+          cmd.autoCashout,
+          cmd.profileHint,
+          cmd.charDelayMs,
+          cmd.ensureAutoBetOff
+        );
+        break;
+      }
+
       case "PLACE_BET": {
-        if (!detectedGame && !isCrashGameFrame()) return;
-        const stakeEl = findStakeInputHeuristic(panel);
-        const autoToggleEl = queryFirst(panel === 2 ? "panel2AutoCashoutToggle" : "panel1AutoCashoutToggle");
-        const autoEl = queryFirst(panel === 2 ? "panel2AutoCashoutInput" : "panel1AutoCashoutInput");
-        const betBtn = findBetButtonHeuristic(panel);
-
-        if (!betBtn) {
-          if (detectedGame) {
-            sendNative({
-              type: "AUTOMATION_ERROR",
-              tabId: "session",
-              code: "BET_BTN_NOT_FOUND",
-              message: `Panel ${panel} bet button not found in DOM`
-            });
-          }
-          return;
-        }
-
-        if (stakeEl && cmd.stake !== undefined && cmd.stake !== null) {
-          setInputValue(stakeEl, cmd.stake);
-        }
-
-        const delayBeforeAuto = gaussianDelayMs(250, 850);
-        setTimeout(() => {
-          if (autoToggleEl && autoToggleEl.type === "checkbox" && !autoToggleEl.checked && cmd.autoCashout !== undefined && cmd.autoCashout !== null) {
-            dispatchHumanClick(autoToggleEl);
-          }
-          if (autoEl && cmd.autoCashout !== undefined && cmd.autoCashout !== null) {
-            setInputValue(autoEl, cmd.autoCashout);
-          }
-
-          const delayBeforeClick = gaussianDelayMs(250, 850);
-          setTimeout(() => {
-            const clicked = dispatchHumanClick(betBtn);
-            if (clicked) {
-              sendNative({
-                type: "BET_SUBMITTED",
-                tabId: "session",
-                panel: panel,
-                stake: Number(cmd.stake || 0),
-                timestamp: Date.now()
-              });
-              setTimeout(checkAndConfirmOneTapModal, gaussianDelayMs(250, 500));
-            }
-          }, delayBeforeClick);
-        }, delayBeforeAuto);
+        executeHumanizedPlaceBet(cmd, panel);
         break;
       }
 
@@ -1207,17 +1771,13 @@
       }
 
       case "SET_AUTO_BET": {
-        if (!detectedGame && !isCrashGameFrame()) return;
-        const autoEl = queryFirst(panel === 2 ? "panel2AutoCashoutInput" : "panel1AutoCashoutInput");
-        if (autoEl && cmd.autoCashout !== undefined && cmd.autoCashout !== null) {
-          setInputValue(autoEl, cmd.autoCashout);
-          sendNative({
-            type: "AUTO_BET_TOGGLED",
-            tabId: "session",
-            panel: panel,
-            enabled: Boolean(cmd.enableAutoBet)
-          });
-        }
+        configureGameUiPanel(
+          panel,
+          cmd.autoCashout,
+          cmd.profileHint,
+          cmd.charDelayMs,
+          cmd.enableAutoBet !== true
+        );
         break;
       }
 

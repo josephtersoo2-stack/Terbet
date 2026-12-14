@@ -37,6 +37,7 @@ import com.terbet.core.model.browser.LiveTabTelemetry
 import com.terbet.core.model.browser.TabNavigationSnapshot
 import android.content.Intent
 import android.net.Uri
+import com.terbet.core.browser.gameui.GameUiControlRegistry
 import com.terbet.core.browser.vision.HybridLobbyNavigator
 import com.terbet.core.browser.vision.LobbyNavStrategy
 import com.terbet.core.browser.vision.ProviderPlaybookRegistry
@@ -1001,6 +1002,14 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val sanitized = sanitizeStrategy(config)
         db.strategyDao().upsert(sanitized.toEntity())
         CloudSyncWorker.enqueueImmediate(app)
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull()
+        if (activeTab != null && activeTab.executionMode == ExecutionMode.REAL.name) {
+            val runtime = db.workspaceDao().getRuntimeState(activeTab.tabId)
+            if (runtime?.isRunning == 1 && runtime.strategyId == sanitized.id) {
+                engine.configureGameUiForTab(activeTab.tabId)
+            }
+        }
         _syncFeedback.value = "Strategy '${sanitized.name}' saved & queued for cloud sync"
     }
 
@@ -1706,7 +1715,11 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             xNorm = clampedX,
             yNorm = clampedY
         )
-        val label = HybridLobbyNavigator.prettyGameTitle(normalized)
+        val label = if (GameUiControlRegistry.isGameControlAnchorKey(normalized)) {
+            GameUiControlRegistry.displayLabelForAnchorKey(normalized)
+        } else {
+            HybridLobbyNavigator.prettyGameTitle(normalized)
+        }
         val detail = "Saved at ($clampedX, $clampedY)" +
             resolvedText.takeIf { it.isNotBlank() }?.let { " • \"$it\"" }.orEmpty()
         _calibrationTestFeedback.value = CalibrationTestFeedback(
@@ -1721,7 +1734,11 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val normalized = HybridLobbyNavigator.normalizeGameId(targetKey)
         val clampedX = xNorm.coerceIn(0, 1000)
         val clampedY = yNorm.coerceIn(0, 1000)
-        val label = HybridLobbyNavigator.prettyGameTitle(normalized)
+        val label = if (GameUiControlRegistry.isGameControlAnchorKey(normalized)) {
+            GameUiControlRegistry.displayLabelForAnchorKey(normalized)
+        } else {
+            HybridLobbyNavigator.prettyGameTitle(normalized)
+        }
         val tapped = container.geckoFrameCapturer.dispatchNativeTap(clampedX, clampedY)
         val detail = if (tapped) {
             "Test tap sent on $label at ($clampedX, $clampedY)"
@@ -1745,7 +1762,12 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         if (_lastInspectedSpatialHint.value?.targetKey == normalized) {
             _lastInspectedSpatialHint.value = null
         }
-        _syncFeedback.value = "Cleared calibration for ${HybridLobbyNavigator.prettyGameTitle(normalized)}"
+        val label = if (GameUiControlRegistry.isGameControlAnchorKey(normalized)) {
+            GameUiControlRegistry.displayLabelForAnchorKey(normalized)
+        } else {
+            HybridLobbyNavigator.prettyGameTitle(normalized)
+        }
+        _syncFeedback.value = "Cleared calibration for $label"
     }
 
     fun clearAllCalibrationsForProvider(providerId: String) = viewModelScope.launch(Dispatchers.IO) {
