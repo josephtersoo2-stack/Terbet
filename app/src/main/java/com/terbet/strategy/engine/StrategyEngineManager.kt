@@ -123,6 +123,7 @@ class StrategyEngineManager(
     private val paperBalanceByTab = ConcurrentHashMap<String, BigDecimal>()
     private val rollingHistoryByTab = ConcurrentHashMap<String, MutableList<BigDecimal>>()
     private val dispatchedThisRound = ConcurrentHashMap<String, Boolean>()
+    private val domBetSubmittedThisRound = ConcurrentHashMap<String, Boolean>()
     private val reconciledTabs = ConcurrentHashMap<String, Boolean>()
     private val pendingDomSelfTests = ConcurrentHashMap<String, CompletableDeferred<GameEvent.DomSelfTestResult>>()
     private val pendingDomSelfTestLastFailure = ConcurrentHashMap<String, GameEvent.DomSelfTestResult>()
@@ -256,6 +257,8 @@ class StrategyEngineManager(
             }
 
             is GameEvent.BetSubmitted -> {
+                domBetSubmittedThisRound[event.tabId] = true
+                lastDispatchedStakeByTab.remove(event.tabId)
                 val stakeDec = MoneyMath.ngn(event.stake)
                 val msg = "Panel ${event.panel} bet submitted (${MoneyMath.formatNaira(stakeDec)})"
                 logEvent(event.tabId, now, msg, isError = false)
@@ -282,21 +285,30 @@ class StrategyEngineManager(
                 val tab = database.workspaceDao().getTabById(event.tabId)
                 val betFailureCode = event.code in setOf("BET_BTN_NOT_FOUND", "STAKE_INPUT_NOT_FOUND", "NO_BET_PANEL")
                 if (betFailureCode && tab != null) {
-                    val pendingStakePlan = lastDispatchedStakeByTab.remove(event.tabId)
-                    val fallback = calibratedGameUiFallback
-                    if (pendingStakePlan != null && fallback != null && fallback.hasCalibratedControls(tab.providerId, tab.gameId)) {
-                        logEvent(event.tabId, now, "DOM control missing — switching to Calibrated Game Controls fallback", isError = false)
-                        launchCalibratedBetFallback(
-                            tabId = event.tabId,
-                            providerId = tab.providerId,
-                            gameId = tab.gameId,
-                            stake = pendingStakePlan.first,
-                            timingPlan = pendingStakePlan.second.copy(entryDelayMs = 140)
-                        )
+                    val liveTel = _liveTelemetry.value[event.tabId]
+                    val domAlreadySubmitted = domBetSubmittedThisRound[event.tabId] == true
+                    val domPanelActive = liveTel?.betPanelReady == true || autoCashoutVerifiedByTab[event.tabId] == true
+                    // CRITICAL: Never launch Calibrated native taps on top of an active DOM game panel or
+                    // an already-submitted DOM bet — doing so double-taps the Bet button and immediately clicks Cancel!
+                    if (domAlreadySubmitted || domPanelActive) {
+                        Log.i(TAG, "Ignoring secondary-frame ${event.code} while live DOM bet panel is active (submitted=$domAlreadySubmitted)")
                     } else {
-                        dispatchedThisRound.remove(event.tabId)
-                        database.workspaceDao().cancelPendingBetsForTab(event.tabId, now)
-                        refreshSnapshotFromDb(event.tabId, statusOverride = "DOM bet skipped (${event.code}) — calibrate Game Controls")
+                        val pendingStakePlan = lastDispatchedStakeByTab.remove(event.tabId)
+                        val fallback = calibratedGameUiFallback
+                        if (pendingStakePlan != null && fallback != null && fallback.hasCalibratedControls(tab.providerId, tab.gameId)) {
+                            logEvent(event.tabId, now, "DOM control missing — switching to Calibrated Game Controls fallback", isError = false)
+                            launchCalibratedBetFallback(
+                                tabId = event.tabId,
+                                providerId = tab.providerId,
+                                gameId = tab.gameId,
+                                stake = pendingStakePlan.first,
+                                timingPlan = pendingStakePlan.second.copy(entryDelayMs = 140)
+                            )
+                        } else {
+                            dispatchedThisRound.remove(event.tabId)
+                            database.workspaceDao().cancelPendingBetsForTab(event.tabId, now)
+                            refreshSnapshotFromDb(event.tabId, statusOverride = "DOM bet skipped (${event.code}) — calibrate Game Controls")
+                        }
                     }
                 }
                 cloudRepository.reportException(
@@ -600,6 +612,7 @@ class StrategyEngineManager(
         // 3. CRASHED EDGE -> Settle any pending journal bets atomically, or update trigger streak & cooldown
         if (event.phase == "CRASHED" && prevPhase != "CRASHED") {
             dispatchedThisRound.remove(tabId)
+            domBetSubmittedThisRound.remove(tabId)
             lastCrashByTab[tabId] = liveMult
             historyBuffer.add(liveMult)
             while (historyBuffer.size > MAX_ROLLING_HISTORY) {
@@ -1588,7 +1601,9 @@ class StrategyEngineManager(
                 "Configuring ${GameUiControlRegistry.profileDisplayName(profileHint)} • Stake ${MoneyMath.formatNaira(primaryStake)} • Auto Cash Out → ${MoneyMath.formatMultiplier(primaryOdds)}",
                 isError = false
             )
-            domResult = withTimeoutOrNull(4_200L) { deferred.await() }
+            // Humanized backspacing + typing both Auto Cash Out odds & Stake takes ~4-7s;
+            // allow 9.5s so DOM finishes cleanly without colliding with Calibrated fallback.
+            domResult = withTimeoutOrNull(9_500L) { deferred.await() }
         }
         pendingGameUiSetup.remove(tabId, deferred)
 
@@ -1605,13 +1620,19 @@ class StrategyEngineManager(
             )
         }
 
-        // Automatic Tier-3 fallback whenever DOM didn't respond or couldn't toggle Auto Cash Out
-        val configuredNative = calibratedGameUiFallback?.configureAutoCashout(
-            providerId = tab.providerId,
-            gameId = tab.gameId,
-            targetOdds = primaryOdds,
-            baseStake = primaryStake
-        ) == true
+        // Only invoke Tier-3 Calibrated native taps when DOM could not reach the game controls at all
+        // (never layer native taps on top of a live DOM panel that already configured controls).
+        val domPartiallyConfigured = domResult != null && (domResult.configuredOdds != null || domResult.configuredStake != null)
+        val configuredNative = if (!domPartiallyConfigured) {
+            calibratedGameUiFallback?.configureAutoCashout(
+                providerId = tab.providerId,
+                gameId = tab.gameId,
+                targetOdds = primaryOdds,
+                baseStake = primaryStake
+            ) == true
+        } else {
+            false
+        }
         if (configuredNative) {
             val profileName = GameUiControlRegistry.profileDisplayName(GameUiControlRegistry.PROFILE_CALIBRATED_NATIVE)
             gameUiProfileByTab[tabId] = profileName
@@ -1724,6 +1745,7 @@ class StrategyEngineManager(
     fun onBotArmed(tabId: String, message: String) {
         val now = System.currentTimeMillis()
         dispatchedThisRound.remove(tabId)
+        domBetSubmittedThisRound.remove(tabId)
         watchdogPausedTabs.remove(tabId)
         heartbeatWatchdog.registerArmedTab(tabId)
         logEvent(tabId, now, message, isError = false)
@@ -1898,6 +1920,7 @@ class StrategyEngineManager(
     fun onBotPaused(tabId: String, message: String) {
         val now = System.currentTimeMillis()
         dispatchedThisRound.remove(tabId)
+        domBetSubmittedThisRound.remove(tabId)
         watchdogPausedTabs.remove(tabId)
         heartbeatWatchdog.unregisterTab(tabId)
         logEvent(tabId, now, message, isError = false)
@@ -1910,6 +1933,7 @@ class StrategyEngineManager(
     fun onAllBotsPaused(tabIds: List<String>) {
         val now = System.currentTimeMillis()
         dispatchedThisRound.clear()
+        domBetSubmittedThisRound.clear()
         watchdogPausedTabs.clear()
         heartbeatWatchdog.clearAll()
         tabIds.forEach { tabId ->
@@ -1924,6 +1948,7 @@ class StrategyEngineManager(
     fun onEmergencyStop(tabIds: List<String>, message: String) {
         val now = System.currentTimeMillis()
         dispatchedThisRound.clear()
+        domBetSubmittedThisRound.clear()
         watchdogPausedTabs.clear()
         heartbeatWatchdog.clearAll()
         tabIds.forEach { tabId ->
@@ -1955,6 +1980,7 @@ class StrategyEngineManager(
         val now = System.currentTimeMillis()
         winStreakByTab.remove(tabId)
         dispatchedThisRound.remove(tabId)
+        domBetSubmittedThisRound.remove(tabId)
         autoCashoutVerifiedByTab.remove(tabId)
         autoConfiguredOnReadyTabs.remove(tabId)
         configuredAutoCashoutByTab.remove(tabId)
@@ -1972,6 +1998,7 @@ class StrategyEngineManager(
     fun onNavigationStarted(tabId: String, url: String) {
         val now = System.currentTimeMillis()
         dispatchedThisRound.remove(tabId)
+        domBetSubmittedThisRound.remove(tabId)
         reconciledTabs.remove(tabId)
         watchdogPausedTabs.remove(tabId)
         autoCashoutVerifiedByTab.remove(tabId)
@@ -1999,6 +2026,7 @@ class StrategyEngineManager(
 
     fun onTabClosed(tabId: String) {
         dispatchedThisRound.remove(tabId)
+        domBetSubmittedThisRound.remove(tabId)
         reconciledTabs.remove(tabId)
         watchdogPausedTabs.remove(tabId)
         heartbeatWatchdog.unregisterTab(tabId)

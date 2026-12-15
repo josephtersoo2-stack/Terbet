@@ -1245,7 +1245,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     ) = viewModelScope.launch {
         val current = db.targetDao().getTargetById(targetId) ?: return@launch
         val cleanTitle = newTitle.trim().ifBlank { current.title }
-        val cleanAmount = newAmount.max(MoneyMath.ngn(500))
+        val cleanAmount = newAmount.max(MoneyMath.ngn(50))
         val resolvedStrategyId = newStrategyId?.takeIf { it.isNotBlank() } ?: current.strategyId
         db.targetDao().updateTarget(
             current.copy(
@@ -1290,7 +1290,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val current = db.targetDao().getSplitById(splitId) ?: return@launch
         db.targetDao().updateSplit(
             current.copy(
-                allocatedAmount = newAllocated.max(MoneyMath.ngn(100)),
+                allocatedAmount = newAllocated.max(MoneyMath.ngn(50)),
                 status = newStatus.name,
                 strategyId = newStrategyId?.takeIf { it.isNotBlank() } ?: current.strategyId,
                 updatedAt = System.currentTimeMillis()

@@ -62,8 +62,8 @@ class TargetPortfolioManager(
         nowMs: Long = System.currentTimeMillis()
     ): TargetEntity {
         val bounds = TargetTimeframeHelper.boundsFor(timeframe, nowMs)
-        val cleanGoal = targetAmount.max(MoneyMath.ngn(100)).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
-        val cleanStopLoss = globalStopLoss.max(MoneyMath.ngn(100)).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+        val cleanGoal = targetAmount.max(MoneyMath.ngn(50)).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+        val cleanStopLoss = globalStopLoss.max(MoneyMath.ngn(50)).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
         val cleanTitle = title.trim().ifBlank { "${timeframe.label} Profit Target" }
         val targetId = "target_${timeframe.name.lowercase()}_${UUID.randomUUID().toString().take(8)}"
 
@@ -88,7 +88,7 @@ class TargetPortfolioManager(
                 targetId = targetId,
                 providerId = input.providerId,
                 gameId = input.gameId.trim().uppercase().replace(Regex("[^A-Z0-9]+"), "_").ifBlank { "CRASH" },
-                allocatedAmount = input.allocatedAmount.max(MoneyMath.ngn(100)).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING),
+                allocatedAmount = input.allocatedAmount.max(MoneyMath.ngn(50)).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING),
                 currentAmount = MoneyMath.ZERO,
                 strategyId = input.strategyId,
                 status = "WAITING",

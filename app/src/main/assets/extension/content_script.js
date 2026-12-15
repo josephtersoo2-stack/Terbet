@@ -1396,6 +1396,7 @@
 
   const panelActionBusy = { 1: false, 2: false };
   const panelLastConfiguredOdds = { 1: null, 2: null };
+  const lastBetClickTsByPanel = { 1: 0, 2: 0 };
 
   function formatStakeForTyping(stakeVal) {
     const num = Number(stakeVal);
@@ -1442,6 +1443,87 @@
       } catch (e) {
         return false;
       }
+    }
+  }
+
+  function isBetButtonNowActiveOrCancel(betBtn) {
+    if (!betBtn) return false;
+    const txt = (betBtn.innerText || betBtn.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+    const cls = String(betBtn.className || "").toLowerCase();
+    return (
+      betBtn.disabled ||
+      txt.includes("cancel") ||
+      txt.includes("cash out") ||
+      txt.includes("cashout") ||
+      txt.includes("waiting") ||
+      cls.includes("btn-danger") ||
+      cls.includes("cancel") ||
+      cls.includes("cashout")
+    );
+  }
+
+  /**
+   * Single-fire Bet click immune to double-triggering (Bet -> Cancel).
+   * Spribe Aviator and similar Angular crash games can accept a bet on pointerdown/mousedown
+   * and immediately flip the SAME <button> into a red "Cancel" button — meaning a trailing
+   * synthetic click 80ms later would cancel the bet that was just placed!
+   * Here we fire ONE native click, wait 180ms to see if the bet was accepted, and ONLY if
+   * the button is still untouched green "Bet" do we fall back to a single pointer tap.
+   */
+  async function dispatchSingleSafeBetClick(betBtn, panel, reticleLabel, reticleColor) {
+    if (!betBtn) return false;
+    const now = Date.now();
+    if (now - (lastBetClickTsByPanel[panel] || 0) < 3000) {
+      return false;
+    }
+    const check = isBetButtonSafeToClick(betBtn);
+    if (!check.ok) return false;
+
+    try {
+      betBtn.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (_) {}
+
+    const rect = betBtn.getBoundingClientRect();
+    const rx = (Math.random() - 0.5) * Math.min(rect.width * 0.45, 22);
+    const ry = (Math.random() - 0.5) * Math.min(rect.height * 0.45, 14);
+    const clientX = rect.left + rect.width / 2 + rx;
+    const clientY = rect.top + rect.height / 2 + ry;
+
+    if (reticleLabel) {
+      flashTargetReticle(clientX, clientY, rect, reticleLabel, reticleColor || "#10B981");
+    }
+
+    lastBetClickTsByPanel[panel] = now;
+    try {
+      betBtn.click();
+    } catch (_) {
+      try {
+        betBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window, clientX, clientY }));
+      } catch (e) {
+        return false;
+      }
+    }
+
+    await sleepMs(190);
+    if (isBetButtonNowActiveOrCancel(betBtn)) {
+      return true;
+    }
+
+    // Fallback ONLY if the button completely ignored native .click() and is STILL an untouched Bet button
+    const recheck = isBetButtonSafeToClick(betBtn);
+    if (!recheck.ok) {
+      return true;
+    }
+    const opts = { bubbles: true, cancelable: true, view: window, clientX, clientY };
+    try {
+      betBtn.dispatchEvent(new PointerEvent("pointerdown", opts));
+      await sleepMs(gaussianDelayMs(35, 70));
+      if (!isBetButtonNowActiveOrCancel(betBtn)) {
+        betBtn.dispatchEvent(new PointerEvent("pointerup", opts));
+      }
+      return true;
+    } catch (_) {
+      return true;
     }
   }
 
@@ -1712,10 +1794,16 @@
     if (aria === "true") return true;
     if (aria === "false") return false;
     const cls = String(el.className || "").toLowerCase();
+    if (cls.includes("input-switch")) {
+      return !cls.includes("off") && !cls.includes("disabled");
+    }
     if (cls.includes("checked") || cls.includes("active") || cls.includes("enabled") || cls.includes("switch-on") || /\bon\b/.test(cls)) {
       return true;
     }
     const parentCls = String((el.parentElement && el.parentElement.className) || "").toLowerCase();
+    if (parentCls.includes("input-switch")) {
+      return !parentCls.includes("off") && !parentCls.includes("disabled");
+    }
     return parentCls.includes("checked") || parentCls.includes("active") || parentCls.includes("switch-on");
   }
 
@@ -1858,7 +1946,16 @@
   function isBetButtonSafeToClick(betBtn) {
     if (!betBtn || !isElementVisible(betBtn) || betBtn.disabled) return { ok: false, reason: "Bet button disabled or hidden" };
     const txt = (betBtn.innerText || betBtn.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
-    if (txt.includes("cancel") || txt.includes("cash out") || txt.includes("cashout") || txt.includes("waiting")) {
+    const cls = String(betBtn.className || "").toLowerCase();
+    if (
+      txt.includes("cancel") ||
+      txt.includes("cash out") ||
+      txt.includes("cashout") ||
+      txt.includes("waiting") ||
+      cls.includes("btn-danger") ||
+      cls.includes("cancel") ||
+      cls.includes("cashout")
+    ) {
       return { ok: false, reason: `Button already in '${txt.slice(0, 24)}' state` };
     }
     const inPostCrashWindow = lastCrashDetectedTs > 0 && (Date.now() - lastCrashDetectedTs) < 5400;
@@ -1873,6 +1970,7 @@
   }
 
   async function configureGameUiPanel(panel, targetOdds, targetStake, profileHint, charDelayMs, ensureAutoBetOff) {
+    if (isOuterGameWrapperFrame()) return;
     if (!detectedGame && !isCrashGameFrame()) return;
     if (panelActionBusy[panel]) return;
     panelActionBusy[panel] = true;
@@ -2011,6 +2109,7 @@
   }
 
   async function executeHumanizedPlaceBet(cmd, panel) {
+    if (isOuterGameWrapperFrame()) return;
     if (!detectedGame && !isCrashGameFrame()) return;
     if (panelActionBusy[panel]) return;
     panelActionBusy[panel] = true;
@@ -2174,7 +2273,7 @@
         return;
       }
 
-      const clicked = await dispatchHumanClickAsync(betBtn, `Bet ₦${stakeStr}`, "#10B981");
+      const clicked = await dispatchSingleSafeBetClick(betBtn, panel, `Bet ₦${stakeStr}`, "#10B981");
       if (clicked) {
         sendNative({
           type: "BET_SUBMITTED",
