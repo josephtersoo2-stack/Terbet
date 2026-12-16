@@ -40,9 +40,8 @@ class TokenRefreshAuthenticator(
     private val refreshMutex = Mutex()
 
     override fun authenticate(route: Route?, response: Response): Request? {
-        // Prevent infinite retry loops
+        // Prevent infinite retry loops without wiping a valid local session on endpoint-specific 401s
         if (responseCount(response) >= 2) {
-            tokenVault.clearSession()
             return null
         }
 
@@ -63,8 +62,8 @@ class TokenRefreshAuthenticator(
                         .build()
                 }
 
-                val currentRefresh = tokenVault.getRefreshToken() ?: run {
-                    tokenVault.clearSession()
+                val currentRefresh = tokenVault.getRefreshToken()
+                if (currentRefresh.isNullOrBlank()) {
                     return@withLock null
                 }
 

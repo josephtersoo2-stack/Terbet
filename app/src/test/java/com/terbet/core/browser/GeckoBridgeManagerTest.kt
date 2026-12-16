@@ -109,4 +109,52 @@ class GeckoBridgeManagerTest {
         assertFalse(bridge.parseAndEmit("{invalid_json", forcedTabId = "tab_1"))
         assertFalse(bridge.parseAndEmit("""{"type":"UNKNOWN_EVENT"}""", forcedTabId = "tab_1"))
     }
+
+    @Test
+    fun decodeLoginEvents_andEncodeAutofillCommand() {
+        val focusedJson = """
+            {
+              "type": "LOGIN_FORM_FOCUSED",
+              "tabId": "session",
+              "domain": "www.football.com",
+              "pageUrl": "https://www.football.com/ng/games",
+              "fieldKind": "username",
+              "currentUsername": "08012345678",
+              "timestamp": 1730000005000
+            }
+        """.trimIndent()
+        val focused = BrowserBridgeCodec.decodeEvent(focusedJson, overrideTabId = "tab_fb") as GameEvent.LoginFormFocused
+        assertEquals("tab_fb", focused.tabId)
+        assertEquals("www.football.com", focused.domain)
+        assertEquals("08012345678", focused.currentUsername)
+
+        val submittedJson = """
+            {
+              "type": "LOGIN_FORM_SUBMITTED",
+              "tabId": "session",
+              "domain": "www.football.com",
+              "pageUrl": "https://www.football.com/ng/games",
+              "username": "08012345678",
+              "password": "secret-value",
+              "timestamp": 1730000006000
+            }
+        """.trimIndent()
+        val submitted = BrowserBridgeCodec.decodeEvent(submittedJson, overrideTabId = "tab_fb") as GameEvent.LoginFormSubmitted
+        assertEquals("tab_fb", submitted.tabId)
+        assertEquals("08012345678", submitted.username)
+        assertEquals("secret-value", submitted.password)
+
+        val autofillJson = BrowserBridgeCodec.encodeCommand(
+            GameCommand(
+                tabId = "tab_fb",
+                command = "AUTOFILL_LOGIN",
+                username = "08012345678",
+                password = "secret-value"
+            )
+        )
+        assertTrue(autofillJson.contains("\"command\":\"AUTOFILL_LOGIN\""))
+        assertTrue(autofillJson.contains("\"username\":\"08012345678\""))
+        assertTrue(autofillJson.contains("\"password\":\"secret-value\""))
+    }
 }
+

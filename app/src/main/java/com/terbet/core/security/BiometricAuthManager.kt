@@ -23,9 +23,12 @@ class BiometricAuthManager(
     private val context: Context,
     private val cryptoManager: KeystoreCryptoManager
 ) {
+    private val allowedAuthenticators: Int =
+        BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK
+
     fun checkAvailability(): BiometricAvailability {
         val manager = BiometricManager.from(context)
-        return when (manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)) {
+        return when (manager.canAuthenticate(allowedAuthenticators)) {
             BiometricManager.BIOMETRIC_SUCCESS -> BiometricAvailability.Available
             BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> BiometricAvailability.NotEnrolled
             else -> BiometricAvailability.Unavailable
@@ -36,13 +39,14 @@ class BiometricAuthManager(
         activity: FragmentActivity,
         onResult: (BiometricAuthOutcome) -> Unit
     ) {
-        val cipher = try {
-            cryptoManager.initBiometricEncryptCipher()
-        } catch (_: KeyPermanentlyInvalidatedException) {
-            onResult(BiometricAuthOutcome.KeyInvalidatedRequirePin)
-            return
-        } catch (e: Exception) {
-            onResult(BiometricAuthOutcome.FailedOrCancelled(e.localizedMessage ?: "Biometric unavailable"))
+        val availability = checkAvailability()
+        if (availability != BiometricAvailability.Available) {
+            val msg = if (availability == BiometricAvailability.NotEnrolled) {
+                "No Face ID or fingerprint enrolled on device"
+            } else {
+                "Biometric unlock unavailable"
+            }
+            onResult(BiometricAuthOutcome.FailedOrCancelled(msg))
             return
         }
 
@@ -67,12 +71,16 @@ class BiometricAuthManager(
 
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
             .setTitle("Unlock TerBet")
-            .setSubtitle("Verify fingerprint to access trading console")
+            .setSubtitle("Verify Face ID or fingerprint to access trading console")
             .setNegativeButtonText("Use PIN")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setAllowedAuthenticators(allowedAuthenticators)
             .build()
 
-        prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        runCatching {
+            prompt.authenticate(promptInfo)
+        }.onFailure { err ->
+            onResult(BiometricAuthOutcome.FailedOrCancelled(err.localizedMessage ?: "Biometric prompt failed"))
+        }
     }
 
     fun regenerateKeyAfterPinUnlock() {

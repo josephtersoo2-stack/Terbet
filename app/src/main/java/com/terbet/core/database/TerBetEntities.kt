@@ -230,3 +230,21 @@ data class DomLobbyFingerprintEntity(
     @ColumnInfo(name = "last_verified_at") val lastVerifiedAt: Long
 )
 
+@Entity(
+    tableName = "saved_logins",
+    indices = [
+        Index(value = ["domain"], name = "idx_saved_logins_domain"),
+        Index(value = ["domain", "username"], unique = true, name = "idx_saved_logins_domain_user")
+    ]
+)
+data class SavedLoginEntity(
+    @PrimaryKey val id: String,
+    @ColumnInfo(name = "provider_id") val providerId: String,
+    val domain: String,
+    val label: String,
+    val username: String,
+    @ColumnInfo(name = "password_ct") val passwordCt: String,
+    @ColumnInfo(name = "password_iv") val passwordIv: String,
+    @ColumnInfo(name = "updated_at") val updatedAt: Long
+)
+

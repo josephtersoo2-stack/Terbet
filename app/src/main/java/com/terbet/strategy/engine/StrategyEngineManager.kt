@@ -414,6 +414,11 @@ class StrategyEngineManager(
                 logEvent(event.tabId, now, msg, isError = false)
                 refreshSnapshotFromDb(event.tabId, statusOverride = msg)
             }
+
+            is GameEvent.LoginFormFocused,
+            is GameEvent.LoginFormSubmitted -> {
+                // Handled directly by TerBetViewModel for saved login picker & save prompts.
+            }
         }
     }
 

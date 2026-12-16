@@ -36,9 +36,12 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloseFullscreen
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GpsFixed
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -64,6 +67,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -74,16 +78,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.terbet.app.SavedLoginUiModel
 import com.terbet.app.TerBetUiState
 import com.terbet.core.browser.TabManager
 import com.terbet.core.browser.vision.GeckoFrameCapturer
@@ -100,6 +109,7 @@ import com.terbet.core.model.MoneyMath
 import com.terbet.core.model.TargetTimeframe
 import com.terbet.core.model.browser.LiveTabTelemetry
 import com.terbet.core.model.browser.TabNavigationSnapshot
+import com.terbet.core.security.SavedLoginVault
 import org.mozilla.geckoview.GeckoView
 import java.math.BigDecimal
 import java.text.SimpleDateFormat
@@ -155,7 +165,16 @@ fun BrowserScreen(
     onResetProviderNavOrder: (String) -> Unit = {},
     onResumeMission: () -> Unit = {},
     onCancelMission: () -> Unit = {},
-    onDismissMissionBanner: () -> Unit = {}
+    onDismissMissionBanner: () -> Unit = {},
+    isBrowserVisible: Boolean = true,
+    onRecoverLobby: () -> Unit = {},
+    onOpenSavedLogins: () -> Unit = {},
+    onDismissSavedLogins: () -> Unit = {},
+    onAutofillSavedLogin: (String) -> Unit = {},
+    onSaveManualLogin: (providerId: String, domain: String, label: String, username: String, password: String) -> Unit = { _, _, _, _, _ -> },
+    onDeleteSavedLogin: (String) -> Unit = {},
+    onConfirmSavePendingLogin: () -> Unit = {},
+    onDismissSavePendingLogin: () -> Unit = {}
 ) {
     val ext = TerBetThemeTokens.colors
     val focusManager = LocalFocusManager.current
@@ -182,6 +201,7 @@ fun BrowserScreen(
 
     val displayUrl = navSnapshot.currentUrl.ifBlank { activeTab?.currentUrl ?: activeSite?.baseUrl ?: "https://www.football.com/ng/games" }
     var urlInput by remember(activeTab?.tabId) { mutableStateOf(displayUrl) }
+    var isUrlEditing by remember(activeTab?.tabId) { mutableStateOf(false) }
     var hudMode by remember { mutableStateOf(BotHudMode.COMPACT) }
     val hudExpanded = hudMode == BotHudMode.EXPANDED
     var strategyMenuExpanded by remember { mutableStateOf(false) }
@@ -196,8 +216,10 @@ fun BrowserScreen(
         state.calibratedFingerprints.filter { it.providerId.equals(activeProviderId, ignoreCase = true) }
     }
 
-    LaunchedEffect(displayUrl) {
-        urlInput = displayUrl
+    LaunchedEffect(displayUrl, isUrlEditing) {
+        if (!isUrlEditing) {
+            urlInput = displayUrl
+        }
     }
 
     val currentMode = activeTab?.executionMode?.let {
@@ -251,8 +273,19 @@ fun BrowserScreen(
         statusLogText.contains("STOP-LOSS", ignoreCase = true)
 
     val geckoViewHolder = remember { mutableStateOf<GeckoView?>(null) }
+    val viewportBgArgb = MaterialTheme.colorScheme.background.toArgb()
 
-    // Cleanly detach session from the view when leaving BrowserScreen while keeping GeckoSession alive in TabManager
+    LaunchedEffect(isBrowserVisible, activeTab?.tabId) {
+        val tabId = activeTab?.tabId ?: return@LaunchedEffect
+        if (isBrowserVisible) {
+            tabManager.reactivateSession(tabId)
+            geckoViewHolder.value?.let { view ->
+                frameCapturer?.attachView(view)
+            }
+        }
+    }
+
+    // Release session only when BrowserScreen itself is genuinely disposed (e.g., all tabs closed or sign-out)
     DisposableEffect(Unit) {
         onDispose {
             geckoViewHolder.value?.let { view ->
@@ -267,6 +300,7 @@ fun BrowserScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            .then(if (!isBrowserVisible) Modifier.clearAndSetSemantics {} else Modifier)
     ) {
         // 1. Same-Provider Multi-Game Tab Strip (strictly scoped to the active sportsbook)
         Row(
@@ -281,6 +315,14 @@ fun BrowserScreen(
                 text = activeSite?.displayName ?: activeProviderId,
                 tone = PillTone.EMERALD,
                 modifier = Modifier.testTag("browser_active_provider_badge")
+            )
+            StatusPill(
+                text = if (iframeAttached) "IFRAME OK" else if (state.extensionConnected) "BRIDGE OK" else "LOADING",
+                tone = when {
+                    iframeAttached -> PillTone.EMERALD
+                    state.extensionConnected -> PillTone.AMBER
+                    else -> PillTone.NEUTRAL
+                }
             )
 
             providerTabs.forEach { tab ->
@@ -361,45 +403,50 @@ fun BrowserScreen(
             }
         }
 
-        // 2. Live HTTPS Address & Navigation Bar
+        // 2. Live HTTPS Address & Navigation Bar (expands full-width when editing so long URLs never clip)
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp, vertical = 2.dp),
             shape = RoundedCornerShape(12.dp),
             color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, ext.borderSubtle)
+            border = BorderStroke(1.dp, if (isUrlEditing) ext.profitEmerald.copy(alpha = 0.75f) else ext.borderSubtle)
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                IconButton(
-                    onClick = onGoBack,
-                    enabled = navSnapshot.canGoBack,
-                    modifier = Modifier.size(36.dp).testTag("browser_back_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
-                        tint = if (navSnapshot.canGoBack) ext.textPrimary else ext.textSecondary.copy(alpha = 0.4f),
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                IconButton(
-                    onClick = onGoForward,
-                    enabled = navSnapshot.canGoForward,
-                    modifier = Modifier.size(36.dp).testTag("browser_forward_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                        contentDescription = "Forward",
-                        tint = if (navSnapshot.canGoForward) ext.textPrimary else ext.textSecondary.copy(alpha = 0.4f),
-                        modifier = Modifier.size(18.dp)
-                    )
+                if (!isUrlEditing) {
+                    IconButton(
+                        onClick = onGoBack,
+                        enabled = navSnapshot.canGoBack,
+                        modifier = Modifier.testTag("browser_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = if (navSnapshot.canGoBack) ext.textPrimary else ext.textSecondary.copy(alpha = 0.4f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    if (navSnapshot.canGoForward) {
+                        IconButton(
+                            onClick = onGoForward,
+                            modifier = Modifier.testTag("browser_forward_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                contentDescription = "Forward",
+                                tint = ext.textPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                } else {
+                    Spacer(modifier = Modifier.width(6.dp))
                 }
                 Icon(
                     imageVector = Icons.Filled.Lock,
@@ -420,38 +467,82 @@ fun BrowserScreen(
                     ),
                     keyboardActions = KeyboardActions(
                         onGo = {
+                            isUrlEditing = false
                             focusManager.clearFocus()
                             onNavigateUrl(urlInput)
                         }
                     ),
                     modifier = Modifier
                         .weight(1f)
-                        .padding(vertical = 6.dp)
+                        .padding(vertical = 10.dp)
+                        .onFocusChanged { isUrlEditing = it.isFocused }
                         .testTag("browser_url_input")
                 )
-                StatusPill(
-                    text = if (iframeAttached) "IFRAME OK" else if (state.extensionConnected) "BRIDGE OK" else "LOADING",
-                    tone = when {
-                        iframeAttached -> PillTone.EMERALD
-                        state.extensionConnected -> PillTone.AMBER
-                        else -> PillTone.NEUTRAL
+                if (isUrlEditing) {
+                    IconButton(
+                        onClick = {
+                            urlInput = displayUrl
+                            isUrlEditing = false
+                            focusManager.clearFocus()
+                        },
+                        modifier = Modifier.testTag("browser_url_cancel_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Cancel URL edit",
+                            tint = ext.textSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
-                )
-                IconButton(
-                    onClick = onReload,
-                    modifier = Modifier.size(36.dp).testTag("browser_reload_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = "Reload page",
-                        tint = ext.textPrimary,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    IconButton(
+                        onClick = {
+                            isUrlEditing = false
+                            focusManager.clearFocus()
+                            onNavigateUrl(urlInput)
+                        },
+                        modifier = Modifier.testTag("browser_url_go_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                            contentDescription = "Open URL",
+                            tint = ext.profitEmerald,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                } else {
+                    val hasMatchingLogin = remember(state.savedLogins, displayUrl) {
+                        state.savedLogins.any { SavedLoginVault.domainsMatch(it.domain, displayUrl) }
+                    }
+                    IconButton(
+                        onClick = onOpenSavedLogins,
+                        modifier = Modifier.testTag("browser_saved_logins_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Key,
+                            contentDescription = "Saved sportsbook logins",
+                            tint = if (hasMatchingLogin) ext.profitEmerald else ext.textPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            geckoViewHolder.value?.let { v -> runCatching { v.requestNewSurface() } }
+                            onReload()
+                        },
+                        modifier = Modifier.testTag("browser_reload_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = "Reload page",
+                            tint = ext.textPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }
 
-        // 2b. Dedicated Non-Wrapping Smart Tools Bar (Auto-Find, Live Spatial Calibrator, Quick Test)
+        // 2b. Dedicated Non-Wrapping Smart Tools Bar (Lobby Recovery, Auto-Find, Live Spatial Calibrator, Games)
         if (activeTab != null) {
             val calibratorOpen = showSpatialCalibrator
             val savedCount = providerCalibrations.size
@@ -463,6 +554,38 @@ fun BrowserScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Surface(
+                    shape = RoundedCornerShape(9.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, ext.borderSubtle),
+                    modifier = Modifier
+                        .clickable {
+                            geckoViewHolder.value?.let { v -> runCatching { v.requestNewSurface() } }
+                            onRecoverLobby()
+                        }
+                        .testTag("browser_recover_lobby_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Home,
+                            contentDescription = "Return to sportsbook games lobby",
+                            tint = ext.textPrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Lobby",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = ext.textPrimary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
                 if (!iframeAttached) {
                     Surface(
                         shape = RoundedCornerShape(9.dp),
@@ -764,6 +887,8 @@ fun BrowserScreen(
                 AndroidView(
                     factory = { context ->
                         GeckoView(context).also { view ->
+                            view.setBackgroundColor(viewportBgArgb)
+                            view.coverUntilFirstPaint(viewportBgArgb)
                             geckoViewHolder.value = view
                             frameCapturer?.attachView(view)
                             val session = tabManager.getOrCreateSession(activeTab.tabId, activeTab.currentUrl)
@@ -772,7 +897,10 @@ fun BrowserScreen(
                     },
                     update = { view ->
                         geckoViewHolder.value = view
-                        frameCapturer?.attachView(view)
+                        if (isBrowserVisible) {
+                            frameCapturer?.attachView(view)
+                            tabManager.reactivateSession(activeTab.tabId)
+                        }
                         val targetSession = tabManager.getOrCreateSession(activeTab.tabId, activeTab.currentUrl)
                         if (view.session !== targetSession) {
                             view.releaseSession()
@@ -1010,6 +1138,84 @@ fun BrowserScreen(
                                         tint = if (isBlocker) Color.White else ext.textSecondary,
                                         modifier = Modifier.size(16.dp)
                                     )
+                                }
+                            }
+                        }
+                    }
+
+                    val pendingSaveLogin = state.pendingSaveLogin
+                    if (pendingSaveLogin != null) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("browser_save_login_banner"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
+                            border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.7f)),
+                            shadowElevation = 6.dp
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Key,
+                                        contentDescription = null,
+                                        tint = ext.profitEmerald,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Save login info for ${pendingSaveLogin.label}?",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                            color = ext.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${pendingSaveLogin.username} • ${pendingSaveLogin.domain}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = ext.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onDismissSavePendingLogin,
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, ext.borderSubtle),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("browser_save_login_dismiss")
+                                    ) {
+                                        Text("Not Now", color = ext.textSecondary)
+                                    }
+                                    Button(
+                                        onClick = onConfirmSavePendingLogin,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = ext.profitEmerald,
+                                            contentColor = Color.White
+                                        ),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("browser_save_login_confirm")
+                                    ) {
+                                        Text("Save Login")
+                                    }
                                 }
                             }
                         }
@@ -2305,6 +2511,239 @@ fun BrowserScreen(
         )
     }
 
+    if (state.showSavedLoginsPicker) {
+        SavedLoginsPickerDialog(
+            savedLogins = state.savedLogins,
+            currentUrl = displayUrl,
+            providerId = activeProviderId,
+            siteLabel = activeSite?.displayName ?: SavedLoginVault.normalizeDomain(displayUrl),
+            onAutofill = onAutofillSavedLogin,
+            onSaveManual = onSaveManualLogin,
+            onDelete = onDeleteSavedLogin,
+            onDismiss = onDismissSavedLogins
+        )
+    }
+
+}
+
+@Composable
+private fun SavedLoginsPickerDialog(
+    savedLogins: List<SavedLoginUiModel>,
+    currentUrl: String,
+    providerId: String,
+    siteLabel: String,
+    onAutofill: (String) -> Unit,
+    onSaveManual: (providerId: String, domain: String, label: String, username: String, password: String) -> Unit,
+    onDelete: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val ext = TerBetThemeTokens.colors
+    val currentDomain = remember(currentUrl) { SavedLoginVault.normalizeDomain(currentUrl) }
+    val matching = remember(savedLogins, currentDomain) {
+        savedLogins.filter { SavedLoginVault.domainsMatch(it.domain, currentDomain) }
+    }
+    val others = remember(savedLogins, matching) {
+        val matchIds = matching.map { it.id }.toSet()
+        savedLogins.filterNot { it.id in matchIds }
+    }
+    var showAddForm by remember { mutableStateOf(savedLogins.isEmpty()) }
+    var usernameInput by remember { mutableStateOf("") }
+    var passwordInput by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Key,
+                    contentDescription = null,
+                    tint = ext.profitEmerald,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text("Saved Logins")
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Tap an account to fill the open login form on ${siteLabel.ifBlank { currentDomain }}. Passwords are Keystore-encrypted.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ext.textSecondary
+                )
+
+                if (matching.isNotEmpty()) {
+                    Text(
+                        text = "THIS SITE (${currentDomain.ifBlank { siteLabel }})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ext.profitEmerald
+                    )
+                    matching.forEach { entry ->
+                        SavedLoginAccountRow(
+                            entry = entry,
+                            isCurrentSite = true,
+                            onAutofill = { onAutofill(entry.id) },
+                            onDelete = { onDelete(entry.id) }
+                        )
+                    }
+                }
+
+                if (others.isNotEmpty()) {
+                    Text(
+                        text = "OTHER SAVED ACCOUNTS",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ext.textSecondary
+                    )
+                    others.forEach { entry ->
+                        SavedLoginAccountRow(
+                            entry = entry,
+                            isCurrentSite = false,
+                            onAutofill = { onAutofill(entry.id) },
+                            onDelete = { onDelete(entry.id) }
+                        )
+                    }
+                }
+
+                if (savedLogins.isEmpty()) {
+                    Text(
+                        text = "No saved sportsbook accounts yet. Sign in on any site or add an account below.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ext.textSecondary
+                    )
+                }
+
+                TextButton(
+                    onClick = { showAddForm = !showAddForm },
+                    modifier = Modifier.testTag("saved_logins_toggle_add_button")
+                ) {
+                    Text(
+                        text = if (showAddForm) "Hide Add Account" else "+ Add Account for ${currentDomain.ifBlank { siteLabel }}",
+                        color = ext.profitEmerald
+                    )
+                }
+
+                if (showAddForm) {
+                    OutlinedTextField(
+                        value = usernameInput,
+                        onValueChange = { usernameInput = it },
+                        label = { Text("Phone, Email, or Username") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("saved_login_add_username")
+                    )
+                    OutlinedTextField(
+                        value = passwordInput,
+                        onValueChange = { passwordInput = it },
+                        label = { Text("Password") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("saved_login_add_password")
+                    )
+                    Button(
+                        onClick = {
+                            onSaveManual(
+                                providerId,
+                                currentDomain.ifBlank { "football.com" },
+                                siteLabel.ifBlank { currentDomain },
+                                usernameInput,
+                                passwordInput
+                            )
+                            usernameInput = ""
+                            passwordInput = ""
+                            showAddForm = false
+                        },
+                        enabled = usernameInput.isNotBlank() && passwordInput.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ext.profitEmerald,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("saved_login_add_save_button")
+                    ) {
+                        Text("Save Encrypted Login")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close")
+            }
+        }
+    )
+}
+
+@Composable
+private fun SavedLoginAccountRow(
+    entry: SavedLoginUiModel,
+    isCurrentSite: Boolean,
+    onAutofill: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val ext = TerBetThemeTokens.colors
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (isCurrentSite) ext.profitPillBg else ext.surfaceInput,
+        border = BorderStroke(
+            1.dp,
+            if (isCurrentSite) ext.profitEmerald.copy(alpha = 0.65f) else ext.borderSubtle
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onAutofill)
+            .testTag("saved_login_pick_${entry.id}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = entry.username,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = if (isCurrentSite) ext.profitEmerald else ext.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${entry.label} • ${entry.domain} • Tap to fill",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ext.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.testTag("saved_login_delete_${entry.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.DeleteOutline,
+                    contentDescription = "Delete saved login ${entry.username}",
+                    tint = ext.textSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
 }
 
 private enum class BotHudMode {

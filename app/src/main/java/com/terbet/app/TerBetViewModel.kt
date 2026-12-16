@@ -63,6 +63,7 @@ import com.terbet.core.security.BiometricAvailability
 import com.terbet.core.security.EntitlementCheckResult
 import com.terbet.core.security.LockState
 import com.terbet.core.security.PinVerifyResult
+import com.terbet.core.security.SavedLoginVault
 import com.terbet.feature.agent.AgentFeedItem
 import com.terbet.feature.agent.ProposalDecisionStatus
 import com.terbet.feature.targets.export.LedgerExporter
@@ -115,6 +116,24 @@ data class SpatialInspectionHint(
     val yNorm: Int
 )
 
+data class SavedLoginUiModel(
+    val id: String,
+    val providerId: String,
+    val domain: String,
+    val label: String,
+    val username: String,
+    val updatedAt: Long
+)
+
+data class PendingSaveLoginPrompt(
+    val tabId: String,
+    val providerId: String,
+    val domain: String,
+    val label: String,
+    val username: String,
+    val password: String
+)
+
 data class TerBetUiState(
     val preferences: AppPreferences = AppPreferences(),
     val lockState: LockState = LockState.UNLOCKED,
@@ -165,7 +184,10 @@ data class TerBetUiState(
     val calibratedFingerprints: List<DomLobbyFingerprintEntity> = emptyList(),
     val calibrationTestFeedback: CalibrationTestFeedback? = null,
     val lastInspectedSpatialHint: SpatialInspectionHint? = null,
-    val isConfiguringGameUi: Boolean = false
+    val isConfiguringGameUi: Boolean = false,
+    val savedLogins: List<SavedLoginUiModel> = emptyList(),
+    val pendingSaveLogin: PendingSaveLoginPrompt? = null,
+    val showSavedLoginsPicker: Boolean = false
 )
 
 class TerBetViewModel(application: Application) : AndroidViewModel(application) {
@@ -187,6 +209,10 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private val _calibrationTestFeedback = MutableStateFlow<CalibrationTestFeedback?>(null)
     private val _lastInspectedSpatialHint = MutableStateFlow<SpatialInspectionHint?>(null)
     private val _isConfiguringGameUi = MutableStateFlow(false)
+    private val _pendingSaveLogin = MutableStateFlow<PendingSaveLoginPrompt?>(null)
+    private val _showSavedLoginsPicker = MutableStateFlow(false)
+    private var lastLoginPickerDismissKey: String = ""
+    private var lastLoginPickerDismissAtMs: Long = 0L
     private val _navigationRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val navigationRequests: SharedFlow<String> = _navigationRequests.asSharedFlow()
 
@@ -269,13 +295,43 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         AgentVisionBundle(feed, sending, banner, temps, uploadingCsv)
     }
 
+    private val savedLoginFlow = combine(
+        container.savedLoginVault.observeAll(),
+        _pendingSaveLogin,
+        _showSavedLoginsPicker
+    ) { entities, pendingSave, showPicker ->
+        SavedLoginBundle(
+            savedLogins = entities.map {
+                SavedLoginUiModel(
+                    id = it.id,
+                    providerId = it.providerId,
+                    domain = it.domain,
+                    label = it.label,
+                    username = it.username,
+                    updatedAt = it.updatedAt
+                )
+            },
+            pendingSave = pendingSave,
+            showPicker = showPicker
+        )
+    }
+
     private val calibrationFlow = combine(
         db.domFingerprintDao().observeAllFingerprints(),
         _calibrationTestFeedback,
         _lastInspectedSpatialHint,
-        _isConfiguringGameUi
-    ) { fingerprints, testFeedback, inspectedHint, configuringGameUi ->
-        CalibrationBundle(fingerprints, testFeedback, inspectedHint, configuringGameUi)
+        _isConfiguringGameUi,
+        savedLoginFlow
+    ) { fingerprints, testFeedback, inspectedHint, configuringGameUi, savedLoginBundle ->
+        CalibrationBundle(
+            fingerprints = fingerprints,
+            testFeedback = testFeedback,
+            inspectedHint = inspectedHint,
+            isConfiguringGameUi = configuringGameUi,
+            savedLogins = savedLoginBundle.savedLogins,
+            pendingSaveLogin = savedLoginBundle.pendingSave,
+            showSavedLoginsPicker = savedLoginBundle.showPicker
+        )
     }
 
     private val phase6dCombinedFlow = combine(
@@ -345,7 +401,10 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             calibratedFingerprints = phase6d.calibration.fingerprints,
             calibrationTestFeedback = phase6d.calibration.testFeedback,
             lastInspectedSpatialHint = phase6d.calibration.inspectedHint,
-            isConfiguringGameUi = phase6d.calibration.isConfiguringGameUi
+            isConfiguringGameUi = phase6d.calibration.isConfiguringGameUi,
+            savedLogins = phase6d.calibration.savedLogins,
+            pendingSaveLogin = phase6d.calibration.pendingSaveLogin,
+            showSavedLoginsPicker = phase6d.calibration.showSavedLoginsPicker
         )
     }.stateIn(
         scope = viewModelScope,
@@ -405,18 +464,58 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // Capture DOM inspection hints for v2 Spatial Calibrator whenever the user taps a spot
+        // Capture DOM inspection hints + sportsbook login focus/submission events
         viewModelScope.launch(Dispatchers.IO) {
             container.geckoBridgeManager.incomingEvents.collect { ev ->
-                if (ev is GameEvent.CalibrationCaptured) {
-                    val normalizedKey = HybridLobbyNavigator.normalizeGameId(ev.targetKey)
-                    _lastInspectedSpatialHint.value = SpatialInspectionHint(
-                        targetKey = normalizedKey,
-                        cssSelector = ev.cssSelector,
-                        textMatch = ev.textMatch,
-                        xNorm = ev.xNorm,
-                        yNorm = ev.yNorm
-                    )
+                when (ev) {
+                    is GameEvent.CalibrationCaptured -> {
+                        val normalizedKey = HybridLobbyNavigator.normalizeGameId(ev.targetKey)
+                        _lastInspectedSpatialHint.value = SpatialInspectionHint(
+                            targetKey = normalizedKey,
+                            cssSelector = ev.cssSelector,
+                            textMatch = ev.textMatch,
+                            xNorm = ev.xNorm,
+                            yNorm = ev.yNorm
+                        )
+                    }
+                    is GameEvent.LoginFormFocused -> {
+                        val domain = SavedLoginVault.normalizeDomain(ev.domain.ifBlank { ev.pageUrl })
+                        if (domain.isNotBlank()) {
+                            val hasMatch = uiState.value.savedLogins.any {
+                                SavedLoginVault.domainsMatch(it.domain, domain)
+                            }
+                            val dismissKey = "${ev.tabId}|$domain"
+                            val recentlyDismissed = dismissKey == lastLoginPickerDismissKey &&
+                                (System.currentTimeMillis() - lastLoginPickerDismissAtMs) < 20_000L
+                            if (hasMatch && !recentlyDismissed) {
+                                _showSavedLoginsPicker.value = true
+                            }
+                        }
+                    }
+                    is GameEvent.LoginFormSubmitted -> {
+                        val domain = SavedLoginVault.normalizeDomain(ev.domain.ifBlank { ev.pageUrl })
+                        val cleanUser = ev.username.trim()
+                        if (domain.isNotBlank() && cleanUser.isNotBlank() && ev.password.isNotEmpty()) {
+                            val alreadySaved = container.savedLoginVault.isExactCredentialAlreadySaved(
+                                urlOrDomain = domain,
+                                username = cleanUser,
+                                rawPassword = ev.password
+                            )
+                            if (!alreadySaved) {
+                                val tab = uiState.value.tabs.firstOrNull { it.tabId == ev.tabId }
+                                val site = uiState.value.sportsbooks.firstOrNull { it.providerId == tab?.providerId }
+                                _pendingSaveLogin.value = PendingSaveLoginPrompt(
+                                    tabId = ev.tabId,
+                                    providerId = tab?.providerId ?: "CUSTOM",
+                                    domain = domain,
+                                    label = site?.displayName ?: domain,
+                                    username = cleanUser,
+                                    password = ev.password
+                                )
+                            }
+                        }
+                    }
+                    else -> Unit
                 }
             }
         }
@@ -522,11 +621,11 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setBiometricEnabled(enabled: Boolean) = viewModelScope.launch {
         if (enabled && !uiState.value.preferences.pinEnabled) {
-            _syncFeedback.value = "Set a 4 or 6-digit PIN first to enable Fingerprint Unlock"
+            _syncFeedback.value = "Set a 4 or 6-digit PIN first to enable Face ID & Fingerprint Unlock"
             return@launch
         }
         if (enabled) {
-            container.cryptoManager.regenerateBiometricKey()
+            runCatching { container.cryptoManager.regenerateBiometricKey() }
         }
         container.preferencesRepository.setBiometricEnabled(enabled)
     }
@@ -874,7 +973,110 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     fun reloadActiveTab() {
         val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
             ?: uiState.value.tabs.firstOrNull() ?: return
-        container.tabManager.reload(activeTab.tabId)
+        val fallbackUrl = uiState.value.sportsbooks
+            .firstOrNull { it.providerId == activeTab.providerId }?.baseUrl
+            ?: activeTab.currentUrl
+        container.tabManager.reload(activeTab.tabId, fallbackUrl = fallbackUrl)
+    }
+
+    fun recoverActiveTabToLobby() {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull() ?: return
+        val lobbyUrl = uiState.value.sportsbooks
+            .firstOrNull { it.providerId == activeTab.providerId }?.baseUrl
+            ?.takeIf { it.isNotBlank() }
+            ?: "https://www.football.com/ng/games"
+        navigateActiveTab(lobbyUrl)
+    }
+
+    // --- Saved Sportsbook Logins & Autofill ---
+    fun confirmSavePendingLogin() = viewModelScope.launch(Dispatchers.IO) {
+        val pending = _pendingSaveLogin.value ?: return@launch
+        container.savedLoginVault.saveOrUpdate(
+            providerId = pending.providerId,
+            urlOrDomain = pending.domain,
+            label = pending.label,
+            username = pending.username,
+            rawPassword = pending.password
+        )
+        _pendingSaveLogin.value = null
+        _syncFeedback.value = "Saved login for ${pending.label}"
+    }
+
+    fun dismissSavePendingLogin() {
+        _pendingSaveLogin.value = null
+    }
+
+    fun openSavedLoginsPicker() {
+        _showSavedLoginsPicker.value = true
+    }
+
+    fun dismissSavedLoginsPicker() {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull()
+        val activeUrl = activeTab?.let { uiState.value.tabNavigation[it.tabId]?.currentUrl }
+            ?.ifBlank { activeTab.currentUrl }
+            .orEmpty()
+        val domain = SavedLoginVault.normalizeDomain(activeUrl)
+        if (activeTab != null && domain.isNotBlank()) {
+            lastLoginPickerDismissKey = "${activeTab.tabId}|$domain"
+            lastLoginPickerDismissAtMs = System.currentTimeMillis()
+        }
+        _showSavedLoginsPicker.value = false
+    }
+
+    fun autofillSavedLogin(loginId: String) = viewModelScope.launch(Dispatchers.IO) {
+        val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
+            ?: uiState.value.tabs.firstOrNull()
+        if (activeTab == null) {
+            _syncFeedback.value = "Open a sportsbook tab before autofilling"
+            return@launch
+        }
+        val decrypted = container.savedLoginVault.decryptById(loginId)
+        if (decrypted == null) {
+            _syncFeedback.value = "Unable to decrypt saved login"
+            return@launch
+        }
+        val dispatched = container.tabManager.executeAutomation(
+            GameCommand(
+                tabId = activeTab.tabId,
+                command = "AUTOFILL_LOGIN",
+                username = decrypted.username,
+                password = decrypted.password
+            )
+        )
+        _showSavedLoginsPicker.value = false
+        _syncFeedback.value = if (dispatched) {
+            "Filled login for ${decrypted.username}"
+        } else {
+            "Open the site's Login form first, then tap Autofill"
+        }
+    }
+
+    fun saveManualLogin(
+        providerId: String,
+        domain: String,
+        label: String,
+        username: String,
+        password: String
+    ) = viewModelScope.launch(Dispatchers.IO) {
+        val saved = container.savedLoginVault.saveOrUpdate(
+            providerId = providerId,
+            urlOrDomain = domain,
+            label = label,
+            username = username,
+            rawPassword = password
+        )
+        _syncFeedback.value = if (saved != null) {
+            "Saved login for ${saved.label}"
+        } else {
+            "Enter domain, username/phone, and password"
+        }
+    }
+
+    fun deleteSavedLogin(loginId: String) = viewModelScope.launch(Dispatchers.IO) {
+        container.savedLoginVault.deleteById(loginId)
+        _syncFeedback.value = "Removed saved login"
     }
 
     fun goBackActiveTab() {
@@ -1664,6 +1866,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         pauseAllBots()
         container.realtimeManager.disconnect()
         container.tokenVault.clearSession()
+        _pendingSaveLogin.value = null
+        _showSavedLoginsPicker.value = false
         _agentFeed.value = emptyList()
         _agentQuota.value = null
         _syncFeedback.value = "Signed out of TerBet Cloud"
@@ -2608,11 +2812,20 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val uploadingCloudCsv: Boolean
     )
 
+    private data class SavedLoginBundle(
+        val savedLogins: List<SavedLoginUiModel>,
+        val pendingSave: PendingSaveLoginPrompt?,
+        val showPicker: Boolean
+    )
+
     private data class CalibrationBundle(
         val fingerprints: List<DomLobbyFingerprintEntity>,
         val testFeedback: CalibrationTestFeedback?,
         val inspectedHint: SpatialInspectionHint?,
-        val isConfiguringGameUi: Boolean
+        val isConfiguringGameUi: Boolean,
+        val savedLogins: List<SavedLoginUiModel>,
+        val pendingSaveLogin: PendingSaveLoginPrompt?,
+        val showSavedLoginsPicker: Boolean
     )
 
     private data class Phase6dBundle(

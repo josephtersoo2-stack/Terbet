@@ -206,4 +206,47 @@ class TokenRefreshAuthenticatorTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun repeated401AfterRefresh_stopsRetryingWithoutWipingSession() {
+        val vault = seededVault()
+        val refreshCount = AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/terbet-api/v1/protected/") { exchange ->
+            val bytes = """{"detail":"still_unauthorized_here"}""".toByteArray()
+            exchange.sendResponseHeaders(401, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        try {
+            val authenticator = TokenRefreshAuthenticator(
+                tokenVault = vault,
+                refreshGateway = AuthRefreshGateway {
+                    refreshCount.incrementAndGet()
+                    TokenRefreshOutcome.Refreshed(
+                        accessToken = "fresh-access-token",
+                        refreshToken = "fresh-refresh-token",
+                        offlineEntitlementToken = null
+                    )
+                }
+            )
+            val client = OkHttpClient.Builder().authenticator(authenticator).build()
+            val req = Request.Builder()
+                .url("http://127.0.0.1:${server.address.port}/terbet-api/v1/protected/")
+                .header("Authorization", "Bearer old-access-token")
+                .get()
+                .build()
+
+            val code = client.newCall(req).execute().use { it.code }
+            assertEquals(401, code)
+            assertEquals(1, refreshCount.get())
+            assertTrue(vault.authState.value is AuthState.Authenticated)
+            assertEquals("fresh-access-token", vault.getAccessToken())
+            assertEquals("fresh-refresh-token", vault.getRefreshToken())
+        } finally {
+            server.stop(0)
+        }
+    }
 }
+

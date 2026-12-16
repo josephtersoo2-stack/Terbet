@@ -373,3 +373,27 @@ interface DomLobbyFingerprintDao {
     suspend fun deleteAll()
 }
 
+@Dao
+interface SavedLoginDao {
+    @Query("SELECT * FROM saved_logins ORDER BY updated_at DESC")
+    fun observeAll(): Flow<List<SavedLoginEntity>>
+
+    @Query("SELECT * FROM saved_logins WHERE domain = :domain ORDER BY updated_at DESC")
+    fun observeForDomain(domain: String): Flow<List<SavedLoginEntity>>
+
+    @Query("SELECT * FROM saved_logins WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): SavedLoginEntity?
+
+    @Query("SELECT * FROM saved_logins WHERE domain = :domain AND username = :username LIMIT 1")
+    suspend fun findByDomainAndUsername(domain: String, username: String): SavedLoginEntity?
+
+    @Query("SELECT * FROM saved_logins WHERE domain = :domain ORDER BY updated_at DESC")
+    suspend fun listForDomain(domain: String): List<SavedLoginEntity>
+
+    @Upsert
+    suspend fun upsert(entry: SavedLoginEntity)
+
+    @Query("DELETE FROM saved_logins WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+

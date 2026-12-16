@@ -14,7 +14,7 @@
 
     <string name="lock_title">App Locked</string>
     <string name="lock_subtitle">Authenticate to access trading console</string>
-    <string name="lock_unlock_fingerprint">Unlock with Fingerprint</string>
+    <string name="lock_unlock_fingerprint">Unlock with Face ID or Fingerprint</string>
     <string name="lock_footer">Hardware Keystore • FLAG_SECURE Active</string>
 
     <string name="strategy_studio_title">Strategy Studio</string>
@@ -33,7 +33,7 @@
     <string name="cd_terbet_logo">TerBet emblem</string>
     <string name="cd_toggle_theme">Switch theme</string>
     <string name="cd_open_settings">Open system settings</string>
-    <string name="cd_fingerprint">Unlock with fingerprint</string>
+    <string name="cd_fingerprint">Unlock with Face ID or fingerprint</string>
     <string name="cd_backspace">Delete last digit</string>
     <string name="cd_device_limit">Device binding limit reached</string>
     <string name="cd_agent_send">Send message to AI Agent</string>

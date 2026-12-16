@@ -363,7 +363,20 @@ class CloudRepository(
                             err?.detail ?: "Subscription is expired or suspended."
                         )
                     }
-                    response.code == 401 -> TokenRefreshOutcome.Unauthorized
+                    response.code == 401 -> {
+                        val lower = raw.lowercase()
+                        val explicitlyRejected = lower.contains("token_not_valid") ||
+                            lower.contains("not valid") ||
+                            lower.contains("invalid") ||
+                            lower.contains("expired") ||
+                            lower.contains("revoked") ||
+                            lower.contains("blacklisted")
+                        if (explicitlyRejected) {
+                            TokenRefreshOutcome.Unauthorized
+                        } else {
+                            TokenRefreshOutcome.TransientFailure
+                        }
+                    }
                     else -> TokenRefreshOutcome.TransientFailure
                 }
             }

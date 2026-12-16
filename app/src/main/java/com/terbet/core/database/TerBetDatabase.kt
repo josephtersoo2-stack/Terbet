@@ -24,9 +24,10 @@ import java.util.concurrent.TimeUnit
         BetLedgerEntity::class,
         SportsbookSiteEntity::class,
         OtaSelectorCacheEntity::class,
-        DomLobbyFingerprintEntity::class
+        DomLobbyFingerprintEntity::class,
+        SavedLoginEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 @TypeConverters(TerBetTypeConverters::class)
@@ -38,6 +39,7 @@ abstract class TerBetDatabase : RoomDatabase() {
     abstract fun sportsbookDao(): SportsbookDao
     abstract fun otaSelectorDao(): OtaSelectorDao
     abstract fun domFingerprintDao(): DomLobbyFingerprintDao
+    abstract fun savedLoginDao(): SavedLoginDao
 
     suspend fun recordSettledBetAtomically(
         ledgerEntry: BetLedgerEntity,
@@ -134,6 +136,32 @@ abstract class TerBetDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `saved_logins` (
+                        `id` TEXT NOT NULL,
+                        `provider_id` TEXT NOT NULL,
+                        `domain` TEXT NOT NULL,
+                        `label` TEXT NOT NULL,
+                        `username` TEXT NOT NULL,
+                        `password_ct` TEXT NOT NULL,
+                        `password_iv` TEXT NOT NULL,
+                        `updated_at` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `idx_saved_logins_domain` ON `saved_logins` (`domain`)"
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `idx_saved_logins_domain_user` ON `saved_logins` (`domain`, `username`)"
+                )
+            }
+        }
+
         fun createEncrypted(
             context: Context,
             passphraseBytes: ByteArray
@@ -149,7 +177,7 @@ abstract class TerBetDatabase : RoomDatabase() {
                 DATABASE_NAME
             )
                 .openHelperFactory(factory)
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()
         }

@@ -636,11 +636,11 @@ fun AutopilotSettingsScreen(
                 HorizontalDivider(color = ext.borderSubtle.copy(alpha = 0.6f), modifier = Modifier.padding(vertical = 8.dp))
 
                 SettingToggleRow(
-                    title = "Hardware Fingerprint Unlock",
+                    title = "Face ID & Fingerprint Unlock",
                     subtitle = when (state.biometricAvailability) {
-                        BiometricAvailability.Available -> "Keystore-bound BiometricPrompt ready"
-                        BiometricAvailability.NotEnrolled -> "Enroll a fingerprint in Android Settings first"
-                        BiometricAvailability.Unavailable -> "Strong biometric hardware not detected on device"
+                        BiometricAvailability.Available -> "Face ID & fingerprint ready for quick unlock"
+                        BiometricAvailability.NotEnrolled -> "Enroll Face ID or fingerprint in Android Settings first"
+                        BiometricAvailability.Unavailable -> "Biometric unlock hardware not detected on device"
                     },
                     checked = prefs.biometricEnabled,
                     onCheckedChange = onSetBiometricEnabled,

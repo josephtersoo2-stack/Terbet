@@ -94,6 +94,7 @@ class TabManager(
         val session = GeckoSession(settings)
         attachSessionDelegates(tabId, session)
         session.open(runtime)
+        session.setActive(true)
         sessions[tabId] = session
 
         runtimeProvider.installedExtension.value?.let { ext ->
@@ -114,19 +115,57 @@ class TabManager(
         return session
     }
 
+    fun reactivateSession(tabId: String) {
+        sessions[tabId]?.let { session ->
+            runCatching {
+                session.setActive(true)
+                session.setFocused(true)
+            }
+            runtimeProvider.installedExtension.value?.let { ext ->
+                attachExtensionDelegateIfNeeded(tabId, session, ext)
+            }
+        }
+    }
+
     fun loadUrl(tabId: String, rawInput: String): String? {
         val safeUrl = sanitizeHttpUrl(rawInput) ?: return null
         val session = sessions[tabId] ?: getOrCreateSession(tabId, safeUrl)
+        runCatching {
+            session.setActive(true)
+            session.setFocused(true)
+        }
         session.loadUri(safeUrl)
         _navigationStates.update { current ->
             val prev = current[tabId] ?: TabNavigationSnapshot(tabId)
-            current + (tabId to prev.copy(currentUrl = safeUrl, isLoading = true))
+            current + (tabId to prev.copy(currentUrl = safeUrl, isLoading = true, loadingProgress = 15))
         }
         return safeUrl
     }
 
-    fun reload(tabId: String) {
-        sessions[tabId]?.reload()
+    fun reload(tabId: String, fallbackUrl: String? = null) {
+        val existing = sessions[tabId]
+        val currentUrl = _navigationStates.value[tabId]?.currentUrl.orEmpty()
+        val safeFallback = fallbackUrl?.let { sanitizeHttpUrl(it) }
+        if (existing == null) {
+            if (safeFallback != null) {
+                getOrCreateSession(tabId, safeFallback)
+            }
+            return
+        }
+        runCatching {
+            existing.setActive(true)
+            existing.setFocused(true)
+        }
+        val cleanCurrent = currentUrl.trim().lowercase()
+        if ((cleanCurrent.isBlank() || cleanCurrent == "about:blank") && safeFallback != null) {
+            loadUrl(tabId, safeFallback)
+        } else {
+            existing.reload()
+            _navigationStates.update { current ->
+                val prev = current[tabId] ?: TabNavigationSnapshot(tabId, currentUrl = currentUrl)
+                current + (tabId to prev.copy(isLoading = true, loadingProgress = 15))
+            }
+        }
     }
 
     fun goBack(tabId: String) {

@@ -183,6 +183,28 @@ sealed class GameEvent {
         val reason: String = "Round started before entry completed",
         val timestamp: Long = System.currentTimeMillis()
     ) : GameEvent()
+
+    @Serializable
+    @SerialName("LOGIN_FORM_FOCUSED")
+    data class LoginFormFocused(
+        override val tabId: String = "session",
+        val domain: String = "",
+        val pageUrl: String = "",
+        val fieldKind: String = "username",
+        val currentUsername: String = "",
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
+
+    @Serializable
+    @SerialName("LOGIN_FORM_SUBMITTED")
+    data class LoginFormSubmitted(
+        override val tabId: String = "session",
+        val domain: String = "",
+        val pageUrl: String = "",
+        val username: String = "",
+        val password: String = "",
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
 }
 
 @Serializable
@@ -210,7 +232,9 @@ data class GameCommand(
     val entryDelayMs: Int? = null,
     val preClickPauseMs: Int? = null,
     val verifyAutoCashout: Boolean? = null,
-    val ensureAutoBetOff: Boolean? = null
+    val ensureAutoBetOff: Boolean? = null,
+    val username: String? = null,
+    val password: String? = null
 )
 
 object BrowserBridgeCodec {
@@ -241,6 +265,8 @@ object BrowserBridgeCodec {
             is GameEvent.PageReadyStatus -> decoded.copy(tabId = overrideTabId)
             is GameEvent.GameUiConfigured -> decoded.copy(tabId = overrideTabId)
             is GameEvent.BetAbortedLate -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.LoginFormFocused -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.LoginFormSubmitted -> decoded.copy(tabId = overrideTabId)
         }
     }
 

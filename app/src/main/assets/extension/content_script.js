@@ -2632,6 +2632,27 @@
         }
         break;
       }
+
+      case "AUTOFILL_LOGIN": {
+        const fields = findVisibleLoginFields(document.activeElement);
+        let filledCount = 0;
+        if (fields.usernameInput && cmd.username !== undefined && cmd.username !== null) {
+          applyLoginInputValue(fields.usernameInput, String(cmd.username));
+          filledCount++;
+        }
+        if (fields.passwordInput && cmd.password !== undefined && cmd.password !== null) {
+          applyLoginInputValue(fields.passwordInput, String(cmd.password));
+          filledCount++;
+        }
+        sendNative({
+          type: "FINGERPRINT_TAP_RESULT",
+          tabId: "session",
+          found: filledCount > 0,
+          selector: "AUTOFILL_LOGIN",
+          timestamp: Date.now()
+        });
+        break;
+      }
     }
   }
 
@@ -2787,6 +2808,180 @@
     }
   }
 
+  // --- Sportsbook Login Form Watcher & Credential Autofill (Zero Secret Logging) ---
+  let lastLoginFocusEmitAt = 0;
+  let lastLoginSubmitKey = "";
+  let lastLoginSubmitAt = 0;
+  let cachedTypedLogin = { username: "", password: "", domain: "", ts: 0 };
+
+  function isLoginIdentifierInput(el) {
+    if (!el || el.tagName !== "INPUT" || el.disabled || el.readOnly) return false;
+    if (!isElementVisible(el)) return false;
+    const type = String(el.type || "text").toLowerCase();
+    if (!["text", "tel", "email", "number", ""].includes(type)) return false;
+    const meta = [
+      el.name || "",
+      el.id || "",
+      el.placeholder || "",
+      el.getAttribute("aria-label") || "",
+      el.getAttribute("autocomplete") || ""
+    ].join(" ").toLowerCase();
+    if (/(search|filter|stake|bet\s*amount|cashout|odds|promo|coupon|otp|code)/.test(meta)) {
+      return false;
+    }
+    return true;
+  }
+
+  function findVisibleLoginFields(preferredEl) {
+    const pwInputs = Array.from(document.querySelectorAll('input[type="password"]'))
+      .filter((el) => !el.disabled && isElementVisible(el));
+    if (pwInputs.length === 0) {
+      return { usernameInput: null, passwordInput: null };
+    }
+    const preferredPw = preferredEl && preferredEl.tagName === "INPUT" &&
+      String(preferredEl.type || "").toLowerCase() === "password" &&
+      pwInputs.includes(preferredEl)
+      ? preferredEl
+      : null;
+    const preferredScope = preferredEl && preferredEl.closest
+      ? preferredEl.closest('form, [class*="login"], [class*="auth"], [class*="signin"], [class*="modal"], [class*="dialog"], [role="dialog"]')
+      : null;
+    const passwordInput = preferredPw ||
+      (preferredScope && pwInputs.find((pw) => preferredScope.contains(pw))) ||
+      pwInputs[0];
+
+    const scope = (passwordInput.closest && passwordInput.closest('form, [class*="login"], [class*="auth"], [class*="signin"], [class*="modal"], [class*="dialog"], [role="dialog"]')) ||
+      document.body;
+    const allInputs = Array.from((scope || document).querySelectorAll("input"))
+      .filter((el) => isElementVisible(el));
+    const pwIdx = allInputs.indexOf(passwordInput);
+    const precedingCandidates = (pwIdx > 0 ? allInputs.slice(0, pwIdx) : allInputs)
+      .filter((el) => el !== passwordInput && isLoginIdentifierInput(el));
+
+    const scored = precedingCandidates.map((el, idx) => {
+      const meta = [
+        el.name || "",
+        el.id || "",
+        el.placeholder || "",
+        el.getAttribute("aria-label") || "",
+        el.getAttribute("autocomplete") || ""
+      ].join(" ").toLowerCase();
+      let score = idx; // closer to password field scores higher
+      if (/(user|phone|mobile|tel|email|account|login|identifier)/.test(meta)) {
+        score += 100;
+      }
+      if (["tel", "email", "text"].includes(String(el.type || "").toLowerCase())) {
+        score += 10;
+      }
+      return { el, score };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    return {
+      usernameInput: scored.length > 0 ? scored[0].el : null,
+      passwordInput
+    };
+  }
+
+  function applyLoginInputValue(inputEl, valueStr) {
+    if (!inputEl) return;
+    try { inputEl.focus(); } catch (_) {}
+    setNativeInputVal(inputEl, valueStr);
+    try {
+      inputEl.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
+      inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+      inputEl.dispatchEvent(new Event("blur", { bubbles: true }));
+    } catch (_) {}
+  }
+
+  function emitLoginSubmittedIfReady(preferredEl) {
+    const now = Date.now();
+    const fields = findVisibleLoginFields(preferredEl);
+    let username = fields.usernameInput ? String(fields.usernameInput.value || "").trim() : "";
+    let password = fields.passwordInput ? String(fields.passwordInput.value || "") : "";
+    if ((!username || !password) && now - cachedTypedLogin.ts <= 12000 &&
+      cachedTypedLogin.domain === (window.location.hostname || "")) {
+      username = username || cachedTypedLogin.username;
+      password = password || cachedTypedLogin.password;
+    }
+    if (!username || !password || password.length < 2) return;
+    const dedupKey = `${window.location.hostname || ""}|${username}`;
+    if (dedupKey === lastLoginSubmitKey && now - lastLoginSubmitAt < 2500) return;
+    lastLoginSubmitKey = dedupKey;
+    lastLoginSubmitAt = now;
+    sendNative({
+      type: "LOGIN_FORM_SUBMITTED",
+      tabId: "session",
+      domain: window.location.hostname || "",
+      pageUrl: window.location.href || "",
+      username: username,
+      password: password,
+      timestamp: now
+    });
+  }
+
+  function installLoginFormWatchers() {
+    document.addEventListener("focusin", (ev) => {
+      const target = ev.target;
+      if (!target || target.tagName !== "INPUT") return;
+      const fields = findVisibleLoginFields(target);
+      if (!fields.passwordInput) return;
+      if (target !== fields.passwordInput && target !== fields.usernameInput) return;
+      const now = Date.now();
+      if (now - lastLoginFocusEmitAt < 1200) return;
+      lastLoginFocusEmitAt = now;
+      sendNative({
+        type: "LOGIN_FORM_FOCUSED",
+        tabId: "session",
+        domain: window.location.hostname || "",
+        pageUrl: window.location.href || "",
+        fieldKind: target === fields.passwordInput ? "password" : "username",
+        currentUsername: fields.usernameInput ? String(fields.usernameInput.value || "").trim() : "",
+        timestamp: now
+      });
+    }, true);
+
+    const captureTypedLogin = (ev) => {
+      const target = ev.target;
+      if (!target || target.tagName !== "INPUT") return;
+      const fields = findVisibleLoginFields(target);
+      if (!fields.passwordInput) return;
+      const u = fields.usernameInput ? String(fields.usernameInput.value || "").trim() : "";
+      const p = String(fields.passwordInput.value || "");
+      if (u && p) {
+        cachedTypedLogin = {
+          username: u,
+          password: p,
+          domain: window.location.hostname || "",
+          ts: Date.now()
+        };
+      }
+    };
+    document.addEventListener("input", captureTypedLogin, true);
+    document.addEventListener("change", captureTypedLogin, true);
+
+    document.addEventListener("submit", (ev) => {
+      emitLoginSubmittedIfReady(ev.target);
+    }, true);
+
+    document.addEventListener("click", (ev) => {
+      const clickable = ev.target && ev.target.closest
+        ? ev.target.closest('button, input[type="submit"], a[role="button"], [role="button"]')
+        : null;
+      if (!clickable) return;
+      const label = (clickable.innerText || clickable.value || clickable.getAttribute("aria-label") || "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLowerCase();
+      const isSubmitBtn = clickable.type === "submit" ||
+        /^(log\s*in|login|sign\s*in|submit|enter|continue)$/i.test(label);
+      if (!isSubmitBtn) return;
+      const fields = findVisibleLoginFields(clickable);
+      if (fields.passwordInput) {
+        emitLoginSubmittedIfReady(clickable);
+      }
+    }, true);
+  }
+
   function startDomObserver() {
     const target = document.documentElement || document.body;
     if (!target) {
@@ -2823,5 +3018,6 @@
   }
 
   connectNativeBridge();
+  installLoginFormWatchers();
   startDomObserver();
 })();

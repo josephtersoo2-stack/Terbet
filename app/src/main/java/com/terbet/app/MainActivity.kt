@@ -12,6 +12,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -22,6 +25,7 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.TrackChanges
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -33,6 +37,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
@@ -352,8 +357,13 @@ private fun TerBetRootHost(
         return
     }
 
-    // 3. Authenticated flow: show auth-aware Member Homepage when enabled by backend & active
-    if (homepageAllowed && viewingMemberHomepage && state.lockState != LockState.LOCKED && !state.oledDimActive) {
+    val showMemberHomepage = homepageAllowed &&
+        viewingMemberHomepage &&
+        state.lockState != LockState.LOCKED &&
+        !state.oledDimActive
+
+    // 3. Authenticated flow: only early-return Member Homepage if no live browser tabs exist yet
+    if (showMemberHomepage && state.tabs.isEmpty()) {
         BackHandler {
             viewingMemberHomepage = false
         }
@@ -412,6 +422,12 @@ private fun TerBetRootHost(
     }
 
     val isAgentChatRoute = currentRouteName.contains("RouteAgentChat")
+    val isBrowserSelected = selectedTabId == "browser" && !isAgentChatRoute
+    val isBrowserVisible = isBrowserSelected &&
+        !showMemberHomepage &&
+        state.lockState != LockState.LOCKED &&
+        !state.oledDimActive
+    val keepBrowserMounted = state.tabs.isNotEmpty() || isBrowserSelected
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
@@ -426,95 +442,133 @@ private fun TerBetRootHost(
                 }
             }
         ) { innerPadding ->
-            NavHost(
-                navController = navController,
-                startDestination = RouteDashboard,
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .statusBarsPadding()
                     .padding(bottom = innerPadding.calculateBottomPadding())
             ) {
-                composable<RouteDashboard> {
-                    DashboardScreen(
-                        state = state,
-                        onToggleTheme = viewModel::cycleThemeQuick,
-                        onOpenSettings = { navigateToTab("autopilot") },
-                        onOpenAgentConsole = { navController.navigate(RouteAgentChat) },
-                        onOpenAntiKillWizard = {
-                            openAntiKillWizardOnSettings = true
-                            navigateToTab("autopilot")
-                        },
-                        onOpenTargets = { navigateToTab("targets") },
-                        onResumeSession = { tabId ->
-                            viewModel.resumeInterruptedSession(tabId)
-                            navigateToTab("browser")
-                        },
-                        onOpenSportsbook = { site ->
-                            viewModel.openSportsbookTab(site)
-                            navigateToTab("browser")
-                        },
-                        onAddCustomSite = viewModel::addCustomSportsbook,
-                        onOpenBrowserTab = { tabId ->
-                            viewModel.selectTab(tabId)
-                            navigateToTab("browser")
-                        },
-                        onDownloadAndInstallUpdate = {
-                            viewModel.downloadAndInstallApkUpdate(onLaunchApkInstaller)
-                        },
-                        onOpenHomepage = if (homepageAllowed) {
-                            { viewingMemberHomepage = true }
-                        } else {
-                            null
-                        }
-                    )
+                if (keepBrowserMounted) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(if (isBrowserSelected) 2f else 0f)
+                    ) {
+                        BrowserScreen(
+                            state = state,
+                            tabManager = viewModel.container.tabManager,
+                            frameCapturer = viewModel.container.geckoFrameCapturer,
+                            onSelectTab = viewModel::selectTab,
+                            onSelectActiveTabGame = viewModel::selectGameForActiveTab,
+                            onCloseTab = viewModel::closeTab,
+                            onAddGameTab = viewModel::addGameTabForActiveProvider,
+                            onOpenSportsbook = viewModel::openSportsbookTab,
+                            onLaunchTarget = { targetId ->
+                                viewModel.launchTargetSession(targetId)
+                            },
+                            onOpenTargets = { navigateToTab("targets") },
+                            onAssignTarget = viewModel::assignTargetToActiveTab,
+                            onNavigateUrl = viewModel::navigateActiveTab,
+                            onGoBack = viewModel::goBackActiveTab,
+                            onGoForward = viewModel::goForwardActiveTab,
+                            onReload = viewModel::reloadActiveTab,
+                            onSetExecutionMode = viewModel::setTabExecutionMode,
+                            onAssignStrategy = viewModel::assignStrategyToActiveTab,
+                            onToggleBot = viewModel::toggleActiveTabBot,
+                            onConfigureGameUi = viewModel::configureActiveTabGameUi,
+                            onResumeDesync = viewModel::resumeInterruptedSession,
+                            onResetPaperWallet = viewModel::resetActivePaperWallet,
+                            onActivateOledDim = { viewModel.setOledDimOverlayActive(true) },
+                            onEmergencyStop = viewModel::triggerEmergencyStop,
+                            onLaunchVisionNavigator = { viewModel.launchHybridVisionForActiveTab() },
+                            onDismissVisionBanner = viewModel::dismissVisionBanner,
+                            onDeleteCalibration = viewModel::deleteCalibratedTarget,
+                            onClearAllCalibrations = viewModel::clearAllCalibrationsForProvider,
+                            onClearCalibrationFeedback = viewModel::clearCalibrationTestFeedback,
+                            onInspectSpatialPoint = viewModel::inspectSpatialPoint,
+                            onSaveSpatialCalibration = viewModel::saveSpatialCalibration,
+                            onTestSpatialTap = viewModel::testSpatialTap,
+                            onTestSearchFlow = viewModel::testCalibratedSearchFlow,
+                            onLaunchCrashGame = { gameId -> viewModel.launchHybridVisionForActiveTab(gameId) },
+                            onToggleCrashGame = viewModel::toggleCrashGameSelection,
+                            onSetSelectedCrashGames = viewModel::setSelectedCrashGames,
+                            onSaveProviderNavOrder = viewModel::setProviderNavOrder,
+                            onResetProviderNavOrder = viewModel::resetProviderNavOrder,
+                            onResumeMission = viewModel::resumeAutonomousMission,
+                            onCancelMission = viewModel::cancelAutonomousMission,
+                            onDismissMissionBanner = viewModel::dismissMissionBanner,
+                            isBrowserVisible = isBrowserVisible,
+                            onRecoverLobby = viewModel::recoverActiveTabToLobby,
+                            onOpenSavedLogins = viewModel::openSavedLoginsPicker,
+                            onDismissSavedLogins = viewModel::dismissSavedLoginsPicker,
+                            onAutofillSavedLogin = viewModel::autofillSavedLogin,
+                            onSaveManualLogin = viewModel::saveManualLogin,
+                            onDeleteSavedLogin = viewModel::deleteSavedLogin,
+                            onConfirmSavePendingLogin = viewModel::confirmSavePendingLogin,
+                            onDismissSavePendingLogin = viewModel::dismissSavePendingLogin
+                        )
+                    }
                 }
 
-                composable<RouteBrowser> {
-                    BrowserScreen(
-                        state = state,
-                        tabManager = viewModel.container.tabManager,
-                        frameCapturer = viewModel.container.geckoFrameCapturer,
-                        onSelectTab = viewModel::selectTab,
-                        onSelectActiveTabGame = viewModel::selectGameForActiveTab,
-                        onCloseTab = viewModel::closeTab,
-                        onAddGameTab = viewModel::addGameTabForActiveProvider,
-                        onOpenSportsbook = viewModel::openSportsbookTab,
-                        onLaunchTarget = { targetId ->
-                            viewModel.launchTargetSession(targetId)
-                        },
-                        onOpenTargets = { navigateToTab("targets") },
-                        onAssignTarget = viewModel::assignTargetToActiveTab,
-                        onNavigateUrl = viewModel::navigateActiveTab,
-                        onGoBack = viewModel::goBackActiveTab,
-                        onGoForward = viewModel::goForwardActiveTab,
-                        onReload = viewModel::reloadActiveTab,
-                        onSetExecutionMode = viewModel::setTabExecutionMode,
-                        onAssignStrategy = viewModel::assignStrategyToActiveTab,
-                        onToggleBot = viewModel::toggleActiveTabBot,
-                        onConfigureGameUi = viewModel::configureActiveTabGameUi,
-                        onResumeDesync = viewModel::resumeInterruptedSession,
-                        onResetPaperWallet = viewModel::resetActivePaperWallet,
-                        onActivateOledDim = { viewModel.setOledDimOverlayActive(true) },
-                        onEmergencyStop = viewModel::triggerEmergencyStop,
-                        onLaunchVisionNavigator = { viewModel.launchHybridVisionForActiveTab() },
-                        onDismissVisionBanner = viewModel::dismissVisionBanner,
-                        onDeleteCalibration = viewModel::deleteCalibratedTarget,
-                        onClearAllCalibrations = viewModel::clearAllCalibrationsForProvider,
-                        onClearCalibrationFeedback = viewModel::clearCalibrationTestFeedback,
-                        onInspectSpatialPoint = viewModel::inspectSpatialPoint,
-                        onSaveSpatialCalibration = viewModel::saveSpatialCalibration,
-                        onTestSpatialTap = viewModel::testSpatialTap,
-                        onTestSearchFlow = viewModel::testCalibratedSearchFlow,
-                        onLaunchCrashGame = { gameId -> viewModel.launchHybridVisionForActiveTab(gameId) },
-                        onToggleCrashGame = viewModel::toggleCrashGameSelection,
-                        onSetSelectedCrashGames = viewModel::setSelectedCrashGames,
-                        onSaveProviderNavOrder = viewModel::setProviderNavOrder,
-                        onResetProviderNavOrder = viewModel::resetProviderNavOrder,
-                        onResumeMission = viewModel::resumeAutonomousMission,
-                        onCancelMission = viewModel::cancelAutonomousMission,
-                        onDismissMissionBanner = viewModel::dismissMissionBanner
-                    )
-                }
+                NavHost(
+                    navController = navController,
+                    startDestination = RouteDashboard,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(if (isBrowserSelected) 0f else 1f)
+                        .then(
+                            if (!isBrowserSelected) {
+                                Modifier
+                                    .background(MaterialTheme.colorScheme.background)
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = {}
+                                    )
+                            } else {
+                                Modifier
+                            }
+                        )
+                ) {
+                    composable<RouteDashboard> {
+                        DashboardScreen(
+                            state = state,
+                            onToggleTheme = viewModel::cycleThemeQuick,
+                            onOpenSettings = { navigateToTab("autopilot") },
+                            onOpenAgentConsole = { navController.navigate(RouteAgentChat) },
+                            onOpenAntiKillWizard = {
+                                openAntiKillWizardOnSettings = true
+                                navigateToTab("autopilot")
+                            },
+                            onOpenTargets = { navigateToTab("targets") },
+                            onResumeSession = { tabId ->
+                                viewModel.resumeInterruptedSession(tabId)
+                                navigateToTab("browser")
+                            },
+                            onOpenSportsbook = { site ->
+                                viewModel.openSportsbookTab(site)
+                                navigateToTab("browser")
+                            },
+                            onAddCustomSite = viewModel::addCustomSportsbook,
+                            onOpenBrowserTab = { tabId ->
+                                viewModel.selectTab(tabId)
+                                navigateToTab("browser")
+                            },
+                            onDownloadAndInstallUpdate = {
+                                viewModel.downloadAndInstallApkUpdate(onLaunchApkInstaller)
+                            },
+                            onOpenHomepage = if (homepageAllowed) {
+                                { viewingMemberHomepage = true }
+                            } else {
+                                null
+                            }
+                        )
+                    }
+
+                    composable<RouteBrowser> {
+                        // BrowserScreen is persistently mounted in the parent Box above so games keep running
+                        Box(modifier = Modifier.fillMaxSize())
+                    }
 
                 composable<RouteStrategies> {
                     StrategyStudioScreen(
@@ -603,48 +657,98 @@ private fun TerBetRootHost(
                     )
                 }
 
-                composable<RouteAgentChat> {
-                    AgentChatScreen(
-                        state = state,
-                        onBack = { navController.popBackStack() },
-                        onSetAutonomyMode = viewModel::setAutonomyMode,
-                        onSendPrompt = viewModel::sendAgentMessage,
-                        onApproveTargetPlan = viewModel::approveTargetPlanProposal,
-                        onRejectTargetPlan = viewModel::rejectTargetPlanProposal,
-                        onApproveCoPilotAction = viewModel::approveCoPilotAction,
-                        onDismissCoPilotAction = viewModel::dismissCoPilotAction,
-                        onApproveMission = viewModel::approveAutonomousMission,
-                        onRejectMission = viewModel::rejectAutonomousMission,
-                        onResumeMission = viewModel::resumeAutonomousMission,
-                        onCancelMission = viewModel::cancelAutonomousMission,
-                        onWatchInBrowser = { navigateToTab("browser") }
-                    )
+                    composable<RouteAgentChat> {
+                        AgentChatScreen(
+                            state = state,
+                            onBack = { navController.popBackStack() },
+                            onSetAutonomyMode = viewModel::setAutonomyMode,
+                            onSendPrompt = viewModel::sendAgentMessage,
+                            onApproveTargetPlan = viewModel::approveTargetPlanProposal,
+                            onRejectTargetPlan = viewModel::rejectTargetPlanProposal,
+                            onApproveCoPilotAction = viewModel::approveCoPilotAction,
+                            onDismissCoPilotAction = viewModel::dismissCoPilotAction,
+                            onApproveMission = viewModel::approveAutonomousMission,
+                            onRejectMission = viewModel::rejectAutonomousMission,
+                            onResumeMission = viewModel::resumeAutonomousMission,
+                            onCancelMission = viewModel::cancelAutonomousMission,
+                            onWatchInBrowser = { navigateToTab("browser") }
+                        )
+                    }
                 }
+            }
+        }
+
+        // Overlay Member Homepage cleanly without unmounting live GeckoView tabs
+        if (showMemberHomepage) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(3f)
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                BackHandler {
+                    viewingMemberHomepage = false
+                }
+                HomepageScreen(
+                    state = state,
+                    onToggleTheme = viewModel::cycleThemeQuick,
+                    onOpenSignIn = {},
+                    onOpenRegister = {},
+                    onEnterWorkspace = {
+                        pendingMemberDestination = "home"
+                        viewingMemberHomepage = false
+                    },
+                    onOpenBrowser = {
+                        pendingMemberDestination = "browser"
+                        viewingMemberHomepage = false
+                    },
+                    onOpenStrategies = {
+                        pendingMemberDestination = "strategies"
+                        viewingMemberHomepage = false
+                    },
+                    onOpenTargets = {
+                        pendingMemberDestination = "targets"
+                        viewingMemberHomepage = false
+                    },
+                    onOpenAgentConsole = {
+                        pendingMemberDestination = "agent_chat"
+                        viewingMemberHomepage = false
+                    },
+                    onSignOut = {
+                        showGuestAuthForm = false
+                        pendingMemberDestination = null
+                        viewModel.signOut()
+                    }
+                )
             }
         }
 
         // Pure #000000 OLED Blackout Dim Shield overlay (sits over tabs, below Lock Screen)
         if (state.oledDimActive && state.lockState != LockState.LOCKED) {
             val daily = state.targets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }
-            OledShieldOverlay(
-                activeBotCount = state.runtimeStates.count { it.isRunning == 1 },
-                todayProfit = daily?.currentAmount ?: MoneyMath.ZERO,
-                todayTarget = daily?.targetAmount ?: MoneyMath.ngn(10000),
-                onExitDimMode = { viewModel.setOledDimOverlayActive(false) },
-                onEmergencyStop = viewModel::triggerEmergencyStop
-            )
+            Box(modifier = Modifier.fillMaxSize().zIndex(4f)) {
+                OledShieldOverlay(
+                    activeBotCount = state.runtimeStates.count { it.isRunning == 1 },
+                    todayProfit = daily?.currentAmount ?: MoneyMath.ZERO,
+                    todayTarget = daily?.targetAmount ?: MoneyMath.ngn(10000),
+                    onExitDimMode = { viewModel.setOledDimOverlayActive(false) },
+                    onEmergencyStop = viewModel::triggerEmergencyStop
+                )
+            }
         }
 
         // Non-blocking App Locked security overlay (BotEngineService stays active!)
         if (state.lockState == LockState.LOCKED) {
-            AppLockScreen(
-                activeBotCount = state.runtimeStates.count { it.isRunning == 1 },
-                pinLength = state.preferences.pinLength,
-                biometricEnabled = state.preferences.biometricEnabled,
-                onVerifyPin = viewModel::verifyPin,
-                onGetRemainingLockoutMs = viewModel::getRemainingLockoutMs,
-                onTriggerBiometric = onTriggerBiometric
-            )
+            Box(modifier = Modifier.fillMaxSize().zIndex(5f)) {
+                AppLockScreen(
+                    activeBotCount = state.runtimeStates.count { it.isRunning == 1 },
+                    pinLength = state.preferences.pinLength,
+                    biometricEnabled = state.preferences.biometricEnabled,
+                    onVerifyPin = viewModel::verifyPin,
+                    onGetRemainingLockoutMs = viewModel::getRemainingLockoutMs,
+                    onTriggerBiometric = onTriggerBiometric
+                )
+            }
         }
     }
 }

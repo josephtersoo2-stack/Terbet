@@ -36,7 +36,10 @@ import com.terbet.core.security.DataStorePinStorage
 import com.terbet.core.security.DatabasePassphraseProvider
 import com.terbet.core.security.EntitlementGuard
 import com.terbet.core.security.KeystoreCryptoManager
+import com.terbet.core.security.KeystoreTokenCipher
 import com.terbet.core.security.PinSecurityManager
+import com.terbet.core.security.RoomSavedLoginStore
+import com.terbet.core.security.SavedLoginVault
 import com.terbet.core.security.TokenVault
 import com.terbet.strategy.autopilot.AgentDecisionScheduler
 import com.terbet.strategy.autopilot.HardRiskValidator
@@ -112,6 +115,13 @@ class TerBetAppContainer(private val application: Application) {
 
     val otaSelectorRepository: OtaSelectorRepository by lazy {
         OtaSelectorRepository(database.otaSelectorDao())
+    }
+
+    val savedLoginVault: SavedLoginVault by lazy {
+        SavedLoginVault(
+            store = RoomSavedLoginStore(database.savedLoginDao()),
+            cipher = KeystoreTokenCipher(cryptoManager)
+        )
     }
 
     val cloudRepository: CloudRepository by lazy {
