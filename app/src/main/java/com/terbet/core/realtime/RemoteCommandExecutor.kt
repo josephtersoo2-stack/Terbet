@@ -21,6 +21,8 @@ data class RemoteCommandNotice(
 
 interface RemoteCommandHooks {
     suspend fun pauseAllTabs(reason: String)
+    suspend fun pauseSingleTab(tabId: String, reason: String)
+    suspend fun resetTabStep(tabId: String, reason: String)
     suspend fun emergencyStopAll(reason: String)
     suspend fun pushOtaSelectorsToAllTabs(): Int
     fun disconnectRealtime()
@@ -58,15 +60,41 @@ class RemoteCommandExecutor(
         Log.i(TAG, "Received remote command=$resolvedCommand")
 
         when (resolvedCommand) {
-            "REMOTE_PAUSE" -> {
+            "REMOTE_PAUSE", "FORCE_FLEET_PAUSE" -> {
                 val now = System.currentTimeMillis()
                 database.workspaceDao().pauseAllBots(now)
-                hooks?.pauseAllTabs("Paused remotely by Admin")
+                hooks?.pauseAllTabs("Fleet paused remotely by Admin")
                 BotEngineService.sendPauseAll(appContext)
                 _notices.tryEmit(
                     RemoteCommandNotice(
                         command = resolvedCommand,
-                        message = "Paused remotely by Admin ($reason)"
+                        message = "Paused fleet remotely by Admin ($reason)"
+                    )
+                )
+            }
+
+            "PAUSE_SINGLE_TAB" -> {
+                val targetTabId = parsed?.optString("tab_id")?.takeIf { it.isNotBlank() }
+                    ?: return
+                val now = System.currentTimeMillis()
+                database.workspaceDao().disarmTabBot(targetTabId, now)
+                hooks?.pauseSingleTab(targetTabId, "Paused remotely by Admin ($reason)")
+                _notices.tryEmit(
+                    RemoteCommandNotice(
+                        command = resolvedCommand,
+                        message = "Paused tab $targetTabId remotely ($reason)"
+                    )
+                )
+            }
+
+            "RESET_TAB_STEP" -> {
+                val targetTabId = parsed?.optString("tab_id")?.takeIf { it.isNotBlank() }
+                    ?: return
+                hooks?.resetTabStep(targetTabId, "Reset to Step 1 remotely by Admin ($reason)")
+                _notices.tryEmit(
+                    RemoteCommandNotice(
+                        command = resolvedCommand,
+                        message = "Reset tab $targetTabId to Step 1 remotely ($reason)"
                     )
                 )
             }

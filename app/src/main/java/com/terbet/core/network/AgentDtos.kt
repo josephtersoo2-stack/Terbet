@@ -117,6 +117,21 @@ data class RealtimeTokenRequestDto(
 )
 
 @Serializable
+data class TabSummaryDto(
+    @SerialName("tab_id") val tabId: String,
+    @SerialName("provider_id") val providerId: String,
+    @SerialName("game_id") val gameId: String = "",
+    @SerialName("tab_state") val tabState: String = "IDLE",
+    @SerialName("martingale_step") val martingaleStep: Int = 1,
+    @SerialName("max_steps") val maxSteps: Int = 6,
+    @SerialName("current_stake") val currentStake: String = "0.00",
+    @SerialName("slice_pnl") val slicePnl: String = "0.00",
+    @SerialName("slice_target") val sliceTarget: String = "1700.00",
+    @SerialName("cooloff_progress") val cooloffProgress: String = "",
+    @SerialName("live_balance") val liveBalance: String = "0.00"
+)
+
+@Serializable
 data class RealtimeHeartbeatRequestDto(
     @SerialName("device_uuid") val deviceUuid: String,
     val status: String = "RUNNING",
@@ -129,6 +144,10 @@ data class RealtimeHeartbeatRequestDto(
     @SerialName("live_balance") val liveBalance: String = "0.00",
     @SerialName("session_profit") val sessionProfit: String = "0.00",
     @SerialName("open_tabs_count") val openTabsCount: Int = 0,
+    @SerialName("arbitration_mode") val arbitrationMode: String = "PARALLEL_PER_WALLET",
+    @SerialName("fleet_pnl") val fleetPnl: String = "0.00",
+    @SerialName("fleet_stop_loss_remaining") val fleetStopLossRemaining: String = "37000.00",
+    @SerialName("tab_summaries") val tabSummaries: List<TabSummaryDto> = emptyList(),
     @SerialName("active_tab_title") val activeTabTitle: String = "",
     @SerialName("is_running") val isRunning: Boolean = false,
     @SerialName("last_event_text") val lastEventText: String = ""
@@ -145,6 +164,10 @@ data class RealtimeEventRequestDto(
     @SerialName("execution_mode") val executionMode: String? = null,
     @SerialName("live_balance") val liveBalance: String? = null,
     @SerialName("session_profit") val sessionProfit: String? = null,
+    @SerialName("arbitration_mode") val arbitrationMode: String? = null,
+    @SerialName("fleet_pnl") val fleetPnl: String? = null,
+    @SerialName("fleet_stop_loss_remaining") val fleetStopLossRemaining: String? = null,
+    @SerialName("tab_summaries") val tabSummaries: List<TabSummaryDto>? = null,
     val message: String = "",
     val metadata: Map<String, String> = emptyMap()
 )
@@ -349,6 +372,8 @@ data class ClientProviderContextDto(
 data class AutonomousStepDto(
     val command: String = "HOLD",
     val reason: String = "",
+    @SerialName("requires_copilot_confirmation") val requiresCopilotConfirmation: Boolean = false,
+    @SerialName("ceiling_violations") val ceilingViolations: List<String> = emptyList(),
     @SerialName("target_amount_ngn") val targetAmountNgn: Double? = null,
     val days: Int? = null,
     @SerialName("stop_loss_ngn") val stopLossNgn: Double? = null,
@@ -364,15 +389,29 @@ data class AutonomousStepDto(
     @SerialName("strategy_id") val strategyId: String? = null,
     @SerialName("base_stake_ngn") val baseStakeNgn: Double? = null,
     @SerialName("target_odds") val targetOdds: Double? = null,
+    @SerialName("auto_cashout_odds") val autoCashoutOdds: Double? = null,
     @SerialName("wait_below_odds") val waitBelowOdds: Double? = null,
+    @SerialName("trigger_threshold_odds") val triggerThresholdOdds: Double? = null,
     @SerialName("consecutive_rounds") val consecutiveRounds: Int? = null,
+    @SerialName("trigger_consecutive_rounds") val triggerConsecutiveRounds: Int? = null,
     @SerialName("wait_below_rounds") val waitBelowRounds: Int? = null,
     @SerialName("loss_cooldown_rounds") val lossCooldownRounds: Int? = null,
     @SerialName("cooldown_rounds") val cooldownRounds: Int? = null,
     @SerialName("max_steps") val maxSteps: Int? = null,
     @SerialName("loss_multiplier") val lossMultiplier: Double? = null,
     @SerialName("take_profit_ngn") val takeProfitNgn: Double? = null,
-    @SerialName("assign_to_active_tab") val assignToActiveTab: Boolean? = true
+    @SerialName("cold_pause_enabled") val coldPauseEnabled: Boolean? = null,
+    @SerialName("cold_pause_after_step") val coldPauseAfterStep: Int? = null,
+    @SerialName("assign_to_active_tab") val assignToActiveTab: Boolean? = true,
+    @SerialName("arbitration_mode") val arbitrationMode: String? = null,
+    @SerialName("fleet_daily_target_ngn") val fleetDailyTargetNgn: Double? = null,
+    @SerialName("fleet_daily_stop_loss_ngn") val fleetDailyStopLossNgn: Double? = null,
+    @SerialName("max_concurrent_active_tabs") val maxConcurrentActiveTabs: Int? = null,
+    @SerialName("max_concurrent_deep_ladders") val maxConcurrentDeepLadders: Int? = null,
+    @SerialName("daily_profit_slice_target_ngn") val dailyProfitSliceTargetNgn: Double? = null,
+    @SerialName("account_daily_stop_loss_ngn") val accountDailyStopLossNgn: Double? = null,
+    @SerialName("unlock_slice") val unlockSlice: Boolean? = null,
+    @SerialName("lifecycle_action") val lifecycleAction: String? = null
 )
 
 @Serializable
@@ -384,7 +423,8 @@ data class AgentChatRequestDto(
     @SerialName("client_tabs") val clientTabs: List<ClientTabContextDto> = emptyList(),
     @SerialName("client_targets") val clientTargets: List<ClientTargetContextDto> = emptyList(),
     @SerialName("available_providers") val availableProviders: List<ClientProviderContextDto> = emptyList(),
-    @SerialName("wallet_balances") val walletBalances: Map<String, Double> = emptyMap()
+    @SerialName("wallet_balances") val walletBalances: Map<String, Double> = emptyMap(),
+    @SerialName("client_orchestrator_config") val clientOrchestratorConfig: OrchestratorConfigDto? = null
 )
 
 @Serializable
@@ -393,6 +433,8 @@ data class AgentChatResponseDto(
     @SerialName("steering_note") val steeringNote: String? = null,
     @SerialName("suggested_action") val suggestedAction: MidGameActionDto? = null,
     @SerialName("execution_plan") val executionPlan: List<AutonomousStepDto> = emptyList(),
+    @SerialName("requires_copilot_confirmation") val requiresCopilotConfirmation: Boolean = false,
+    @SerialName("ceiling_violations") val ceilingViolations: List<String> = emptyList(),
     @SerialName("was_adjusted_by_risk_policy") val wasAdjustedByRiskPolicy: Boolean = false,
     @SerialName("risk_adjustment_reason") val riskAdjustmentReason: String = "",
     @SerialName("decision_log_id") val decisionLogId: String = "",

@@ -5,9 +5,12 @@ import {
   ArrowLeft,
   Download,
   FileText,
+  Layers,
   OctagonAlert,
   PauseCircle,
   RefreshCw,
+  RotateCcw,
+  ShieldAlert,
   ShieldOff,
   Sliders,
   Smartphone,
@@ -20,9 +23,20 @@ import {
   fetchUserDetail,
   sendDeviceCommand,
 } from '../api/endpoints';
-import type { BotStatus, RemoteCommandType } from '../api/types';
+import type { BotStatus, RemoteCommandType, TabState } from '../api/types';
 import { RemoteCommandModal } from '../components/RemoteCommandModal';
 import { StatusBadge } from '../components/StatusBadge';
+
+const TAB_STATE_STYLES: Record<TabState, string> = {
+  IDLE: 'border-slate-700 bg-slate-800/80 text-slate-300',
+  SCOUTING: 'border-sky-500/35 bg-sky-500/10 text-sky-300',
+  ACTIVE_CYCLE: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300',
+  PARKED_COOLOFF: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
+  READY_TO_RESUME: 'border-cyan-500/40 bg-cyan-500/15 text-cyan-300',
+  SLICE_LOCKED: 'border-purple-500/40 bg-purple-500/15 text-purple-300',
+  STOP_LOSS_HALTED: 'border-red-500/40 bg-red-600/20 text-red-300',
+  DOM_ERROR: 'border-red-500/40 bg-red-950/60 text-red-300',
+};
 
 function formatMoney(raw: string | number): string {
   const num = typeof raw === 'number' ? raw : Number.parseFloat(raw || '0');
@@ -40,6 +54,8 @@ export function UserDetailPage() {
   const [pendingCmd, setPendingCmd] = useState<{
     deviceUuid: string;
     command: RemoteCommandType;
+    payloadExtra?: Record<string, unknown>;
+    targetLabel?: string;
   } | null>(null);
 
   const detailQuery = useQuery({
@@ -53,11 +69,17 @@ export function UserDetailPage() {
       deviceUuid,
       command,
       reason,
+      payloadExtra,
     }: {
       deviceUuid: string;
       command: RemoteCommandType;
       reason: string;
-    }) => sendDeviceCommand(deviceUuid, command, reason ? { reason } : {}),
+      payloadExtra?: Record<string, unknown>;
+    }) =>
+      sendDeviceCommand(deviceUuid, command, {
+        ...(payloadExtra || {}),
+        ...(reason ? { reason } : {}),
+      }),
     onSuccess: (res) => {
       setPendingCmd(null);
       setFeedback(`Dispatched ${res.command} to ${res.device_uuid}.`);
@@ -153,6 +175,19 @@ export function UserDetailPage() {
               onClick={() =>
                 setPendingCmd({
                   deviceUuid: activeDevice.device_uuid,
+                  command: 'FORCE_FLEET_PAUSE',
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl border border-orange-500/40 bg-orange-500/15 px-3 py-2 text-xs font-semibold text-orange-300 hover:bg-orange-500/25"
+            >
+              <ShieldAlert className="h-4 w-4" />
+              Force Fleet Pause
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setPendingCmd({
+                  deviceUuid: activeDevice.device_uuid,
                   command: 'REMOTE_EMERGENCY_STOP',
                 })
               }
@@ -195,39 +230,161 @@ export function UserDetailPage() {
             {data.live_sessions.length === 0 ? (
               <p className="text-sm text-slate-400">No live session heartbeat recorded yet.</p>
             ) : (
-              data.live_sessions.map((s) => (
-                <div
-                  key={s.device_uuid}
-                  className="rounded-xl border border-slate-800 bg-obsidian/70 p-3.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-xs text-slate-300">
-                      {s.device_model || 'Android'} ({s.device_uuid})
-                    </span>
-                    <StatusBadge status={(s.effective_status || s.status) as BotStatus} />
+              data.live_sessions.map((s) => {
+                const fleetStopCap =
+                  Number.parseFloat(data.orchestrator_config?.fleet_daily_stop_loss || '37000') ||
+                  37000;
+                const stopRemaining =
+                  Number.parseFloat(s.fleet_stop_loss_remaining || String(fleetStopCap)) || 0;
+                const stopPct = Math.max(
+                  0,
+                  Math.min(100, Math.round((stopRemaining / Math.max(1, fleetStopCap)) * 100))
+                );
+                const fleetPnlNum =
+                  Number.parseFloat(s.fleet_pnl ?? s.session_profit ?? '0') || 0;
+
+                return (
+                  <div
+                    key={s.device_uuid}
+                    className="rounded-xl border border-slate-800 bg-obsidian/70 p-3.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono text-xs text-slate-300">
+                        {s.device_model || 'Android'} ({s.device_uuid})
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {s.arbitration_mode && (
+                          <span className="rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
+                            {s.arbitration_mode.replace(/_/g, ' ')}
+                          </span>
+                        )}
+                        <StatusBadge status={(s.effective_status || s.status) as BotStatus} />
+                      </div>
+                    </div>
+                    <div className="mt-2 grid grid-cols-3 gap-2 text-xs">
+                      <div>
+                        <span className="text-slate-500">Primary Tab</span>
+                        <div className="font-medium text-slate-200">
+                          {s.provider_id || '—'} / {s.game_id || '—'}
+                        </div>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Balance</span>
+                        <div className="font-mono font-semibold text-white">
+                          {formatMoney(s.live_balance)}
+                        </div>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Fleet P&amp;L</span>
+                        <div
+                          className={`font-mono font-semibold ${
+                            fleetPnlNum >= 0 ? 'text-emerald-400' : 'text-red-400'
+                          }`}
+                        >
+                          {formatMoney(fleetPnlNum)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-2.5">
+                      <div className="flex items-center justify-between text-[11px] text-slate-400">
+                        <span>Fleet Stop-Loss Headroom</span>
+                        <span className="font-mono text-slate-300">
+                          {formatMoney(stopRemaining)} / {formatMoney(fleetStopCap)} ({stopPct}%)
+                        </span>
+                      </div>
+                      <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                        <div
+                          className={`h-full rounded-full ${
+                            stopPct > 35 ? 'bg-emerald-500' : stopPct > 15 ? 'bg-amber-500' : 'bg-red-500'
+                          }`}
+                          style={{ width: `${stopPct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    {s.tab_summaries && s.tab_summaries.length > 0 && (
+                      <div className="mt-3 space-y-2 border-t border-slate-800/80 pt-2.5">
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                          Live Multi-Tab Telemetry ({s.tab_summaries.length})
+                        </div>
+                        {s.tab_summaries.map((tab) => (
+                          <div
+                            key={tab.tab_id}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-surface/80 px-2.5 py-2 text-xs"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-semibold text-white">
+                                  {tab.provider_id}
+                                </span>
+                                <span
+                                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                                    TAB_STATE_STYLES[tab.tab_state] || TAB_STATE_STYLES.IDLE
+                                  }`}
+                                >
+                                  {tab.tab_state}
+                                </span>
+                                <span className="font-mono text-[11px] text-slate-300">
+                                  Step {tab.martingale_step}/{tab.max_steps}
+                                </span>
+                                {tab.cooloff_progress && (
+                                  <span className="font-mono text-[11px] text-amber-300">
+                                    ({tab.cooloff_progress})
+                                  </span>
+                                )}
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-400">
+                                Bal {formatMoney(tab.live_balance)} • Slice{' '}
+                                {formatMoney(tab.slice_pnl)}/{formatMoney(tab.slice_target)} • Stake{' '}
+                                {formatMoney(tab.current_stake)}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPendingCmd({
+                                    deviceUuid: s.device_uuid,
+                                    command: 'PAUSE_SINGLE_TAB',
+                                    payloadExtra: {
+                                      tab_id: tab.tab_id,
+                                      provider_id: tab.provider_id,
+                                    },
+                                    targetLabel: `${tab.provider_id} (${tab.tab_id})`,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-300 hover:bg-amber-500/20"
+                              >
+                                <PauseCircle className="h-3 w-3" />
+                                Pause Tab
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPendingCmd({
+                                    deviceUuid: s.device_uuid,
+                                    command: 'RESET_TAB_STEP',
+                                    payloadExtra: {
+                                      tab_id: tab.tab_id,
+                                      provider_id: tab.provider_id,
+                                    },
+                                    targetLabel: `${tab.provider_id} (${tab.tab_id})`,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-md border border-sky-500/35 bg-sky-500/10 px-2 py-1 text-[11px] font-semibold text-sky-300 hover:bg-sky-500/20"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                Reset Step
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                  <div className="mt-2 grid grid-cols-3 gap-2 text-xs">
-                    <div>
-                      <span className="text-slate-500">Game</span>
-                      <div className="font-medium text-slate-200">
-                        {s.provider_id || '—'} / {s.game_id || '—'}
-                      </div>
-                    </div>
-                    <div>
-                      <span className="text-slate-500">Balance</span>
-                      <div className="font-mono font-semibold text-white">
-                        {formatMoney(s.live_balance)}
-                      </div>
-                    </div>
-                    <div>
-                      <span className="text-slate-500">Session P&amp;L</span>
-                      <div className="font-mono font-semibold text-emerald-400">
-                        {formatMoney(s.session_profit)}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </section>
@@ -255,6 +412,7 @@ export function UserDetailPage() {
                   >
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-semibold text-white">
+                        {t.title ? `${t.title} • ` : ''}
                         {t.timeframe} • {t.status}
                       </span>
                       <span className="font-mono text-emerald-300 tabular-nums">
@@ -272,10 +430,19 @@ export function UserDetailPage() {
                         {splits.map((sp) => (
                           <span
                             key={sp.id}
-                            className="rounded-md border border-slate-700 bg-surface px-2 py-0.5 font-mono text-[11px] text-slate-300"
+                            className={`rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+                              sp.is_slice_locked
+                                ? 'border-purple-500/40 bg-purple-500/10 text-purple-200'
+                                : 'border-slate-700 bg-surface text-slate-300'
+                            }`}
                           >
                             {sp.provider_id} • {sp.game_id} ({formatMoney(sp.current_amount)}/
                             {formatMoney(sp.allocated_amount)})
+                            {sp.reference_wallet ? ` • Ref ${formatMoney(sp.reference_wallet)}` : ''}
+                            {sp.account_daily_stop_loss
+                              ? ` • SL ${formatMoney(sp.account_daily_stop_loss)}`
+                              : ''}
+                            {sp.is_slice_locked ? ' • LOCKED' : ''}
                           </span>
                         ))}
                       </div>
@@ -287,6 +454,61 @@ export function UserDetailPage() {
           </div>
         </section>
       </div>
+
+      {/* Orchestrator & Hard Risk Ceilings */}
+      {data.orchestrator_config && (
+        <section className="rounded-2xl border border-slate-800 bg-surface p-5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Layers className="h-4 w-4 text-emerald-400" />
+              Orchestrator &amp; Hard Risk Ceilings
+            </div>
+            <span className="rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-300">
+              {data.orchestrator_config.arbitration_mode}
+            </span>
+          </div>
+          <div className="mt-4 grid grid-cols-2 gap-3 text-xs sm:grid-cols-4 lg:grid-cols-6">
+            <div className="rounded-xl border border-slate-800 bg-obsidian/70 p-3">
+              <span className="text-slate-500">Max Active Tabs</span>
+              <div className="mt-0.5 font-mono font-semibold text-white">
+                {data.orchestrator_config.max_concurrent_active_tabs}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-obsidian/70 p-3">
+              <span className="text-slate-500">Deep-Ladder Guard</span>
+              <div className="mt-0.5 font-mono font-semibold text-white">
+                {data.orchestrator_config.deep_ladder_safety_enabled
+                  ? `Max ${data.orchestrator_config.max_concurrent_deep_ladders} @ Step ${data.orchestrator_config.deep_ladder_step_threshold}+`
+                  : 'Disabled'}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-obsidian/70 p-3">
+              <span className="text-slate-500">Max Base Stake</span>
+              <div className="mt-0.5 font-mono font-semibold text-emerald-300">
+                {formatMoney(data.orchestrator_config.max_base_stake)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-obsidian/70 p-3">
+              <span className="text-slate-500">Max Steps Ceiling</span>
+              <div className="mt-0.5 font-mono font-semibold text-white">
+                {data.orchestrator_config.max_steps_ceiling} steps
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-obsidian/70 p-3">
+              <span className="text-slate-500">Max Account SL</span>
+              <div className="mt-0.5 font-mono font-semibold text-amber-300">
+                {formatMoney(data.orchestrator_config.max_account_daily_stop_loss)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-obsidian/70 p-3">
+              <span className="text-slate-500">Max Fleet SL</span>
+              <div className="mt-0.5 font-mono font-semibold text-red-300">
+                {formatMoney(data.orchestrator_config.max_fleet_daily_stop_loss)}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Strategies & Private Files */}
       <div className="grid gap-4 lg:grid-cols-2">
@@ -460,6 +682,7 @@ export function UserDetailPage() {
           username={data.user.username}
           deviceUuid={pendingCmd.deviceUuid}
           command={pendingCmd.command}
+          targetLabel={pendingCmd.targetLabel}
           isSubmitting={commandMutation.isPending}
           onCancel={() => setPendingCmd(null)}
           onConfirm={(reason) =>
@@ -467,6 +690,7 @@ export function UserDetailPage() {
               deviceUuid: pendingCmd.deviceUuid,
               command: pendingCmd.command,
               reason,
+              payloadExtra: pendingCmd.payloadExtra,
             })
           }
         />

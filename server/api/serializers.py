@@ -1,3 +1,4 @@
+from decimal import Decimal
 import re
 
 from django.contrib.auth.password_validation import validate_password
@@ -14,6 +15,7 @@ from api.models import (
     RemoteCommandLog,
     SystemException,
     UserDevice,
+    UserOrchestratorConfig,
     UserPrivateFile,
     UserSubscription,
 )
@@ -166,6 +168,14 @@ class CloudSportsbookSyncSerializer(serializers.ModelSerializer):
 
 class CloudStrategySyncSerializer(serializers.ModelSerializer):
     id = serializers.CharField(max_length=64)
+    progression_mode = serializers.ChoiceField(
+        choices=[c[0] for c in CloudStrategy.PROGRESSION_MODE_CHOICES],
+        required=False,
+        default="UNIFORM_MULTIPLIER",
+    )
+    bet_panel_index = serializers.IntegerField(min_value=1, max_value=3, required=False, default=1)
+    cold_pause_enabled = serializers.BooleanField(required=False, default=True)
+    cold_pause_after_step = serializers.IntegerField(min_value=1, max_value=10, required=False, default=3)
 
     class Meta:
         model = CloudStrategy
@@ -173,6 +183,10 @@ class CloudStrategySyncSerializer(serializers.ModelSerializer):
             "id",
             "name",
             "strategy_type",
+            "progression_mode",
+            "bet_panel_index",
+            "cold_pause_enabled",
+            "cold_pause_after_step",
             "config_json",
             "is_deleted",
             "updated_at",
@@ -186,15 +200,25 @@ class CloudStrategySyncSerializer(serializers.ModelSerializer):
 
 class CloudTargetSyncSerializer(serializers.ModelSerializer):
     id = serializers.CharField(max_length=64)
+    title = serializers.CharField(max_length=128, required=False, allow_blank=True, default="")
+    slice_lock_enabled = serializers.BooleanField(required=False, default=True)
+    rebalance_on_account_stop = serializers.BooleanField(required=False, default=False)
+    session_pacing_enabled = serializers.BooleanField(required=False, default=False)
+    inter_session_cooldown_minutes = serializers.IntegerField(min_value=1, max_value=720, required=False, default=45)
 
     class Meta:
         model = CloudTarget
         fields = [
             "id",
+            "title",
             "timeframe",
             "target_amount",
             "current_amount",
             "global_stop_loss",
+            "slice_lock_enabled",
+            "rebalance_on_account_stop",
+            "session_pacing_enabled",
+            "inter_session_cooldown_minutes",
             "start_time",
             "end_time",
             "status",
@@ -205,6 +229,19 @@ class CloudTargetSyncSerializer(serializers.ModelSerializer):
 class CloudTargetSplitSyncSerializer(serializers.ModelSerializer):
     id = serializers.CharField(max_length=64)
     target_id = serializers.CharField(max_length=64)
+    reference_wallet = serializers.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        required=False,
+        default=Decimal("50000.00"),
+    )
+    account_daily_stop_loss = serializers.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        required=False,
+        default=Decimal("18500.00"),
+    )
+    is_slice_locked = serializers.BooleanField(required=False, default=False)
 
     class Meta:
         model = CloudTargetSplit
@@ -215,11 +252,127 @@ class CloudTargetSplitSyncSerializer(serializers.ModelSerializer):
             "game_id",
             "allocated_amount",
             "current_amount",
+            "reference_wallet",
+            "account_daily_stop_loss",
             "strategy_id",
             "status",
             "auto_lock_on_hit",
+            "is_slice_locked",
             "updated_at",
         ]
+
+
+class UserOrchestratorConfigSerializer(serializers.ModelSerializer):
+    arbitration_mode = serializers.ChoiceField(
+        choices=[c[0] for c in UserOrchestratorConfig.ARBITRATION_MODE_CHOICES],
+        required=False,
+        default="PARALLEL_PER_WALLET",
+    )
+    max_concurrent_active_tabs = serializers.IntegerField(min_value=1, max_value=6, required=False, default=3)
+    deep_ladder_safety_enabled = serializers.BooleanField(required=False, default=True)
+    max_concurrent_deep_ladders = serializers.IntegerField(min_value=1, max_value=6, required=False, default=2)
+    deep_ladder_step_threshold = serializers.IntegerField(min_value=2, max_value=10, required=False, default=4)
+    dispatch_jitter_min_ms = serializers.IntegerField(min_value=0, max_value=500, required=False, default=50)
+    dispatch_jitter_max_ms = serializers.IntegerField(min_value=50, max_value=1500, required=False, default=150)
+    signal_expiry_rounds = serializers.IntegerField(min_value=1, max_value=3, required=False, default=1)
+    fleet_daily_profit_target = serializers.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        min_value=Decimal("50.00"),
+        required=False,
+        default=Decimal("5000.00"),
+    )
+    fleet_daily_stop_loss = serializers.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        min_value=Decimal("50.00"),
+        required=False,
+        default=Decimal("37000.00"),
+    )
+    slice_lock_enabled = serializers.BooleanField(required=False, default=True)
+    rebalance_on_account_stop = serializers.BooleanField(required=False, default=False)
+    session_pacing_enabled = serializers.BooleanField(required=False, default=False)
+    session_pacing_splits_json = serializers.ListField(
+        child=serializers.DictField(),
+        required=False,
+        default=list,
+        max_length=12,
+    )
+    inter_session_cooldown_minutes = serializers.IntegerField(min_value=1, max_value=720, required=False, default=45)
+    max_steps_ceiling = serializers.IntegerField(min_value=1, max_value=10, required=False, default=6)
+    max_base_stake = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        min_value=Decimal("10.00"),
+        required=False,
+        default=Decimal("200.00"),
+    )
+    max_account_daily_stop_loss = serializers.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        min_value=Decimal("50.00"),
+        required=False,
+        default=Decimal("18500.00"),
+    )
+    max_fleet_daily_stop_loss = serializers.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        min_value=Decimal("50.00"),
+        required=False,
+        default=Decimal("37000.00"),
+    )
+    max_single_bet_cap = serializers.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        min_value=Decimal("10.00"),
+        required=False,
+        allow_null=True,
+        default=Decimal("15000.00"),
+    )
+    updated_at_ms = serializers.IntegerField(min_value=0, required=False, default=0)
+
+    class Meta:
+        model = UserOrchestratorConfig
+        fields = [
+            "arbitration_mode",
+            "max_concurrent_active_tabs",
+            "deep_ladder_safety_enabled",
+            "max_concurrent_deep_ladders",
+            "deep_ladder_step_threshold",
+            "dispatch_jitter_min_ms",
+            "dispatch_jitter_max_ms",
+            "signal_expiry_rounds",
+            "fleet_daily_profit_target",
+            "fleet_daily_stop_loss",
+            "slice_lock_enabled",
+            "rebalance_on_account_stop",
+            "session_pacing_enabled",
+            "session_pacing_splits_json",
+            "inter_session_cooldown_minutes",
+            "max_steps_ceiling",
+            "max_base_stake",
+            "max_account_daily_stop_loss",
+            "max_fleet_daily_stop_loss",
+            "max_single_bet_cap",
+            "updated_at_ms",
+            "updated_at",
+        ]
+        read_only_fields = ["updated_at"]
+
+    def validate(self, attrs):
+        min_j = attrs.get(
+            "dispatch_jitter_min_ms",
+            getattr(self.instance, "dispatch_jitter_min_ms", 50),
+        )
+        max_j = attrs.get(
+            "dispatch_jitter_max_ms",
+            getattr(self.instance, "dispatch_jitter_max_ms", 150),
+        )
+        if max_j < min_j:
+            raise serializers.ValidationError(
+                {"dispatch_jitter_max_ms": "dispatch_jitter_max_ms must be >= dispatch_jitter_min_ms."}
+            )
+        return attrs
 
 
 class CloudBetLedgerSyncSerializer(serializers.ModelSerializer):
@@ -260,6 +413,7 @@ class SyncBatchRequestSerializer(serializers.Serializer):
         default=list,
         max_length=MAX_LEDGER_BATCH_SIZE,
     )
+    orchestrator_config = UserOrchestratorConfigSerializer(required=False, allow_null=True)
 
 
 class SyncBatchResponseSerializer(serializers.Serializer):
@@ -277,6 +431,7 @@ class SyncRestoreResponseSerializer(serializers.Serializer):
     targets = CloudTargetSyncSerializer(many=True)
     target_splits = CloudTargetSplitSyncSerializer(many=True)
     bet_ledger = CloudBetLedgerSyncSerializer(many=True)
+    orchestrator_config = UserOrchestratorConfigSerializer(required=False)
 
 
 class OtaSelectorResponseSerializer(serializers.Serializer):
@@ -364,14 +519,67 @@ class UserPrivateFileUploadSerializer(serializers.Serializer):
 REALTIME_EVENT_TYPES = [
     "SESSION_STARTED",
     "TRIGGER_MET",
+    "TRIGGER_EXPIRED",
     "BET_PLACED",
     "BET_SETTLED",
+    "COLD_WAVE_PARKED",
+    "COLD_WAVE_RESUMED",
+    "SLICE_LOCKED",
+    "TAB_PAUSED",
+    "TAB_STEP_RESET",
     "TARGET_HIT",
     "STOP_LOSS_HIT",
     "DESYNC_PAUSED",
     "DOM_BREAK",
     "EMERGENCY_STOP",
 ]
+
+TAB_STATE_CHOICES = [
+    "IDLE",
+    "SCOUTING",
+    "ACTIVE_CYCLE",
+    "PARKED_COOLOFF",
+    "READY_TO_RESUME",
+    "SLICE_LOCKED",
+    "STOP_LOSS_HALTED",
+    "DOM_ERROR",
+]
+
+
+class TabSummarySerializer(serializers.Serializer):
+    """Compact per-tab telemetry summary (no full round history arrays)."""
+
+    tab_id = serializers.CharField(max_length=64)
+    provider_id = serializers.CharField(max_length=64)
+    game_id = serializers.CharField(max_length=64, required=False, allow_blank=True, default="")
+    tab_state = serializers.ChoiceField(choices=TAB_STATE_CHOICES, default="IDLE")
+    martingale_step = serializers.IntegerField(min_value=0, max_value=20, required=False, default=1)
+    max_steps = serializers.IntegerField(min_value=1, max_value=20, required=False, default=6)
+    current_stake = serializers.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        required=False,
+        default=Decimal("0.00"),
+    )
+    slice_pnl = serializers.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        required=False,
+        default=Decimal("0.00"),
+    )
+    slice_target = serializers.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        required=False,
+        default=Decimal("1700.00"),
+    )
+    cooloff_progress = serializers.CharField(max_length=32, required=False, allow_blank=True, default="")
+    live_balance = serializers.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        required=False,
+        default=Decimal("0.00"),
+    )
 
 
 class AdminLoginRequestSerializer(serializers.Serializer):
@@ -422,6 +630,29 @@ class RealtimeHeartbeatRequestSerializer(serializers.Serializer):
     live_balance = serializers.DecimalField(max_digits=14, decimal_places=2, required=False, default=0)
     session_profit = serializers.DecimalField(max_digits=14, decimal_places=2, required=False, default=0)
     open_tabs_count = serializers.IntegerField(min_value=0, max_value=50, required=False, default=0)
+    arbitration_mode = serializers.ChoiceField(
+        choices=[c[0] for c in UserOrchestratorConfig.ARBITRATION_MODE_CHOICES],
+        required=False,
+        default="PARALLEL_PER_WALLET",
+    )
+    fleet_pnl = serializers.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        required=False,
+        default=Decimal("0.00"),
+    )
+    fleet_stop_loss_remaining = serializers.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        required=False,
+        default=Decimal("37000.00"),
+    )
+    tab_summaries = TabSummarySerializer(
+        many=True,
+        required=False,
+        default=list,
+        max_length=12,
+    )
     active_tab_title = serializers.CharField(max_length=128, required=False, allow_blank=True, default="")
     is_running = serializers.BooleanField(required=False)
     last_event_text = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
@@ -443,6 +674,17 @@ class RealtimeEventRequestSerializer(serializers.Serializer):
     )
     live_balance = serializers.DecimalField(max_digits=14, decimal_places=2, required=False)
     session_profit = serializers.DecimalField(max_digits=14, decimal_places=2, required=False)
+    arbitration_mode = serializers.ChoiceField(
+        choices=[c[0] for c in UserOrchestratorConfig.ARBITRATION_MODE_CHOICES],
+        required=False,
+    )
+    fleet_pnl = serializers.DecimalField(max_digits=14, decimal_places=2, required=False)
+    fleet_stop_loss_remaining = serializers.DecimalField(max_digits=14, decimal_places=2, required=False)
+    tab_summaries = TabSummarySerializer(
+        many=True,
+        required=False,
+        max_length=12,
+    )
     message = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
     metadata = serializers.DictField(required=False, default=dict)
 
@@ -457,6 +699,7 @@ class BotLiveSessionSerializer(serializers.ModelSerializer):
     app_version_code = serializers.IntegerField(source="device.app_version_code", read_only=True)
     subscription_status = serializers.SerializerMethodField()
     plan_name = serializers.SerializerMethodField()
+    tab_summaries = serializers.JSONField(source="tab_summaries_json", read_only=True)
 
     class Meta:
         model = BotLiveSession
@@ -481,6 +724,10 @@ class BotLiveSessionSerializer(serializers.ModelSerializer):
             "live_balance",
             "session_profit",
             "open_tabs_count",
+            "arbitration_mode",
+            "fleet_pnl",
+            "fleet_stop_loss_remaining",
+            "tab_summaries",
             "last_event_text",
             "last_heartbeat_at",
         ]

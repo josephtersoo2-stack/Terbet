@@ -132,6 +132,13 @@ class CloudSportsbook(models.Model):
 
 
 class CloudStrategy(models.Model):
+    PROGRESSION_MODE_CHOICES = [
+        ("UNIFORM_MULTIPLIER", "Uniform Multiplier"),
+        ("BREAK_EVEN_EXACT", "Break-Even Exact"),
+        ("ASYMMETRIC_SPLIT", "Asymmetric Split"),
+        ("CUSTOM_STEP_TABLE", "Custom Step Table"),
+    ]
+
     id = models.CharField(max_length=64, primary_key=True)
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -140,6 +147,14 @@ class CloudStrategy(models.Model):
     )
     name = models.CharField(max_length=128)
     strategy_type = models.CharField(max_length=32)
+    progression_mode = models.CharField(
+        max_length=32,
+        choices=PROGRESSION_MODE_CHOICES,
+        default="UNIFORM_MULTIPLIER",
+    )
+    bet_panel_index = models.PositiveSmallIntegerField(default=1)
+    cold_pause_enabled = models.BooleanField(default=True)
+    cold_pause_after_step = models.PositiveSmallIntegerField(default=3)
     config_json = models.JSONField()
     is_deleted = models.BooleanField(default=False)
     updated_at = models.BigIntegerField(db_index=True)
@@ -158,6 +173,7 @@ class CloudTarget(models.Model):
         on_delete=models.CASCADE,
         related_name="targets",
     )
+    title = models.CharField(max_length=128, blank=True, default="")
     timeframe = models.CharField(max_length=16, db_index=True)
     target_amount = models.DecimalField(max_digits=14, decimal_places=2)
     current_amount = models.DecimalField(
@@ -166,6 +182,10 @@ class CloudTarget(models.Model):
         default=Decimal("0.00"),
     )
     global_stop_loss = models.DecimalField(max_digits=14, decimal_places=2)
+    slice_lock_enabled = models.BooleanField(default=True)
+    rebalance_on_account_stop = models.BooleanField(default=False)
+    session_pacing_enabled = models.BooleanField(default=False)
+    inter_session_cooldown_minutes = models.PositiveSmallIntegerField(default=45)
     start_time = models.BigIntegerField()
     end_time = models.BigIntegerField()
     status = models.CharField(max_length=16, default="ACTIVE")
@@ -195,9 +215,20 @@ class CloudTargetSplit(models.Model):
         decimal_places=2,
         default=Decimal("0.00"),
     )
+    reference_wallet = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        default=Decimal("50000.00"),
+    )
+    account_daily_stop_loss = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        default=Decimal("18500.00"),
+    )
     strategy_id = models.CharField(max_length=64)
     status = models.CharField(max_length=16, default="WAITING")
     auto_lock_on_hit = models.BooleanField(default=True)
+    is_slice_locked = models.BooleanField(default=False)
     updated_at = models.BigIntegerField()
 
     def __str__(self) -> str:
@@ -370,6 +401,22 @@ class BotLiveSession(models.Model):
         default=Decimal("0.00"),
     )
     open_tabs_count = models.PositiveSmallIntegerField(default=0)
+    arbitration_mode = models.CharField(
+        max_length=32,
+        blank=True,
+        default="PARALLEL_PER_WALLET",
+    )
+    fleet_pnl = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    fleet_stop_loss_remaining = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        default=Decimal("37000.00"),
+    )
+    tab_summaries_json = models.JSONField(default=list, blank=True)
     last_event_text = models.CharField(max_length=255, blank=True, default="")
     last_heartbeat_at = models.DateTimeField(auto_now=True, db_index=True)
 
@@ -383,6 +430,9 @@ class RemoteCommandLog(models.Model):
     COMMAND_CHOICES = [
         ("REMOTE_PAUSE", "Remote Pause"),
         ("REMOTE_EMERGENCY_STOP", "Remote Emergency Stop"),
+        ("PAUSE_SINGLE_TAB", "Pause Single Tab"),
+        ("RESET_TAB_STEP", "Reset Tab Step"),
+        ("FORCE_FLEET_PAUSE", "Force Fleet Pause"),
         ("PUSH_OTA_SELECTOR", "Push OTA Selector"),
         ("FORCE_LOGOUT", "Force Logout"),
     ]
@@ -619,5 +669,93 @@ class AppClientConfig(models.Model):
     def __str__(self) -> str:
         state = "VISIBLE" if self.show_homepage_on_app else "HIDDEN"
         return f"App Client Config (Homepage: {state})"
+
+
+class UserOrchestratorConfig(models.Model):
+    """Per-subscriber multi-tab orchestrator, portfolio pacing, and hard AI risk ceilings."""
+
+    ARBITRATION_MODE_CHOICES = [
+        ("PARALLEL_PER_WALLET", "Parallel Per Wallet"),
+        ("HYBRID_STEP_HANDOVER", "Hybrid Step Handover"),
+        ("STRICT_SINGLE_MUTEX", "Strict Single Mutex"),
+    ]
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="orchestrator_config",
+    )
+    arbitration_mode = models.CharField(
+        max_length=32,
+        choices=ARBITRATION_MODE_CHOICES,
+        default="PARALLEL_PER_WALLET",
+    )
+    max_concurrent_active_tabs = models.PositiveSmallIntegerField(default=3)
+    deep_ladder_safety_enabled = models.BooleanField(default=True)
+    max_concurrent_deep_ladders = models.PositiveSmallIntegerField(default=2)
+    deep_ladder_step_threshold = models.PositiveSmallIntegerField(default=4)
+    dispatch_jitter_min_ms = models.PositiveIntegerField(default=50)
+    dispatch_jitter_max_ms = models.PositiveIntegerField(default=150)
+    signal_expiry_rounds = models.PositiveSmallIntegerField(default=1)
+
+    fleet_daily_profit_target = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        default=Decimal("5000.00"),
+    )
+    fleet_daily_stop_loss = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        default=Decimal("37000.00"),
+    )
+    slice_lock_enabled = models.BooleanField(default=True)
+    rebalance_on_account_stop = models.BooleanField(default=False)
+    session_pacing_enabled = models.BooleanField(default=False)
+    session_pacing_splits_json = models.JSONField(default=list, blank=True)
+    inter_session_cooldown_minutes = models.PositiveSmallIntegerField(default=45)
+
+    # Hard AI Risk Ceilings (non-bypassable without Co-Pilot approval)
+    max_steps_ceiling = models.PositiveSmallIntegerField(default=6)
+    max_base_stake = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("200.00"),
+    )
+    max_account_daily_stop_loss = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        default=Decimal("18500.00"),
+    )
+    max_fleet_daily_stop_loss = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        default=Decimal("37000.00"),
+    )
+    max_single_bet_cap = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        default=Decimal("15000.00"),
+    )
+
+    updated_at_ms = models.BigIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "User orchestrator config"
+        verbose_name_plural = "User orchestrator configs"
+
+    @classmethod
+    def get_for_user(cls, user) -> "UserOrchestratorConfig":
+        obj, _ = cls.objects.get_or_create(user=user)
+        return obj
+
+    def __str__(self) -> str:
+        return (
+            f"OrchestratorConfig({self.user.username}: {self.arbitration_mode}, "
+            f"Fleet TP ₦{self.fleet_daily_profit_target}, SL ₦{self.fleet_daily_stop_loss})"
+        )
+
 
 

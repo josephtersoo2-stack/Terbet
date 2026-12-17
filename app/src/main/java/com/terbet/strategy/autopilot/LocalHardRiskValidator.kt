@@ -181,7 +181,95 @@ class LocalHardRiskValidator {
             "ADJUST_PARAMS",
             "PAUSE_TAB",
             "RESUME_TAB",
+            "UPDATE_ORCHESTRATOR_CONFIG",
+            "UPDATE_TAB_STRATEGY_OVERRIDE",
+            "UPDATE_ACCOUNT_SLICE",
+            "CONTROL_TAB_LIFECYCLE",
             "HOLD"
         )
     }
+
+    /**
+     * Checks an AI-proposed mutation against user-configured hard ceilings (`UserOrchestratorConfig`).
+     * Never allows autonomous silent override of `maxStepsCeiling`, `maxBaseStake`,
+     * `maxAccountDailyStopLoss`, or `maxFleetDailyStopLoss` — instead returns a structured
+     * [com.terbet.core.model.CeilingOverrideProposal] to trigger the Android Co-Pilot Confirmation Sheet.
+     */
+    fun checkOrchestratorCeilings(
+        config: com.terbet.core.database.OrchestratorConfigEntity,
+        proposedMaxSteps: Int? = null,
+        proposedBaseStake: java.math.BigDecimal? = null,
+        proposedAccountStopLoss: java.math.BigDecimal? = null,
+        proposedFleetStopLoss: java.math.BigDecimal? = null,
+        proposedSingleBetCap: java.math.BigDecimal? = null,
+        proposalSummary: String = "AI Agent proposed raising a configured risk ceiling"
+    ): com.terbet.core.model.CeilingOverrideProposal? {
+        val violations = mutableListOf<com.terbet.core.model.CeilingViolationItem>()
+
+        if (proposedMaxSteps != null && proposedMaxSteps > config.maxStepsCeiling) {
+            violations.add(
+                com.terbet.core.model.CeilingViolationItem(
+                    field = "max_steps",
+                    label = "Max Progression Steps",
+                    currentCeiling = java.math.BigDecimal.valueOf(config.maxStepsCeiling.toLong()),
+                    proposedValue = java.math.BigDecimal.valueOf(proposedMaxSteps.toLong())
+                )
+            )
+        }
+        if (proposedBaseStake != null && proposedBaseStake > config.maxBaseStake) {
+            violations.add(
+                com.terbet.core.model.CeilingViolationItem(
+                    field = "max_base_stake",
+                    label = "Base Stake Ceiling",
+                    currentCeiling = config.maxBaseStake,
+                    proposedValue = proposedBaseStake
+                )
+            )
+        }
+        if (proposedAccountStopLoss != null && proposedAccountStopLoss > config.maxAccountDailyStopLoss) {
+            violations.add(
+                com.terbet.core.model.CeilingViolationItem(
+                    field = "account_daily_stop_loss",
+                    label = "Account Daily Stop-Loss",
+                    currentCeiling = config.maxAccountDailyStopLoss,
+                    proposedValue = proposedAccountStopLoss
+                )
+            )
+        }
+        if (proposedFleetStopLoss != null && proposedFleetStopLoss > config.maxFleetDailyStopLoss) {
+            violations.add(
+                com.terbet.core.model.CeilingViolationItem(
+                    field = "fleet_daily_stop_loss",
+                    label = "Fleet Daily Stop-Loss",
+                    currentCeiling = config.maxFleetDailyStopLoss,
+                    proposedValue = proposedFleetStopLoss
+                )
+            )
+        }
+        val capCeiling = config.maxSingleBetCap
+        if (proposedSingleBetCap != null && capCeiling != null && proposedSingleBetCap > capCeiling) {
+            violations.add(
+                com.terbet.core.model.CeilingViolationItem(
+                    field = "max_single_bet_cap",
+                    label = "Single Bet Cap",
+                    currentCeiling = capCeiling,
+                    proposedValue = proposedSingleBetCap
+                )
+            )
+        }
+
+        if (violations.isEmpty()) return null
+        return com.terbet.core.model.CeilingOverrideProposal(
+            proposalId = "cop_${System.currentTimeMillis()}",
+            title = "Co-Pilot Risk Ceiling Approval",
+            summary = proposalSummary,
+            violations = violations,
+            proposedMaxSteps = proposedMaxSteps?.takeIf { it > config.maxStepsCeiling },
+            proposedMaxBaseStake = proposedBaseStake?.takeIf { it > config.maxBaseStake },
+            proposedAccountStopLoss = proposedAccountStopLoss?.takeIf { it > config.maxAccountDailyStopLoss },
+            proposedFleetStopLoss = proposedFleetStopLoss?.takeIf { it > config.maxFleetDailyStopLoss },
+            proposedSingleBetCap = proposedSingleBetCap?.takeIf { capCeiling != null && it > capCeiling }
+        )
+    }
 }
+

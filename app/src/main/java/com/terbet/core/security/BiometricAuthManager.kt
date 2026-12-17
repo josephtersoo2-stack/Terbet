@@ -73,6 +73,7 @@ class BiometricAuthManager(
             .setTitle("Unlock TerBet")
             .setSubtitle("Verify Face ID or fingerprint to access trading console")
             .setNegativeButtonText("Use PIN")
+            .setConfirmationRequired(false)
             .setAllowedAuthenticators(allowedAuthenticators)
             .build()
 

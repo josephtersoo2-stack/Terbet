@@ -159,6 +159,10 @@ AutonomousCommandLiteral = Literal[
     "ADJUST_PARAMS",
     "PAUSE_TAB",
     "RESUME_TAB",
+    "UPDATE_ORCHESTRATOR_CONFIG",
+    "UPDATE_TAB_STRATEGY_OVERRIDE",
+    "UPDATE_ACCOUNT_SLICE",
+    "CONTROL_TAB_LIFECYCLE",
     "HOLD",
 ]
 
@@ -172,6 +176,8 @@ class AutonomousStep(BaseModel):
 
     command: AutonomousCommandLiteral
     reason: str = ""
+    requires_copilot_confirmation: bool = False
+    ceiling_violations: list[str] = Field(default_factory=list)
 
     # Target creation fields (CREATE_TARGET)
     target_amount_ngn: Optional[float] = Field(default=None, gt=0)
@@ -189,19 +195,39 @@ class AutonomousStep(BaseModel):
     to_tab_id: Optional[str] = None
     execution_mode: Optional[Literal["PAPER", "REAL"]] = None
 
-    # Strategy selection & parameter tuning fields (CONFIGURE_STRATEGY, ASSIGN_STRATEGY, ADJUST_PARAMS)
+    # Strategy selection & parameter tuning fields (CONFIGURE_STRATEGY, ASSIGN_STRATEGY, ADJUST_PARAMS, UPDATE_TAB_STRATEGY_OVERRIDE)
     strategy_id: Optional[str] = None
     base_stake_ngn: Optional[float] = Field(default=None, ge=10.0, le=50000.0)
     target_odds: Optional[float] = Field(default=None, ge=1.05, le=10.0)
+    auto_cashout_odds: Optional[float] = Field(default=None, ge=1.05, le=10.0)
     wait_below_odds: Optional[float] = Field(default=None, ge=1.05, le=5.0)
+    trigger_threshold_odds: Optional[float] = Field(default=None, ge=1.05, le=5.0)
     consecutive_rounds: Optional[int] = Field(default=None, ge=0, le=10)
+    trigger_consecutive_rounds: Optional[int] = Field(default=None, ge=0, le=10)
     wait_below_rounds: Optional[int] = Field(default=None, ge=0, le=10)
     loss_cooldown_rounds: Optional[int] = Field(default=None, ge=0, le=5)
     cooldown_rounds: Optional[int] = Field(default=None, ge=0, le=20)
     max_steps: Optional[int] = Field(default=None, ge=1, le=10)
     loss_multiplier: Optional[float] = Field(default=None, ge=1.0, le=3.5)
     take_profit_ngn: Optional[float] = Field(default=None, gt=0)
+    cold_pause_enabled: Optional[bool] = None
+    cold_pause_after_step: Optional[int] = Field(default=None, ge=1, le=10)
     assign_to_active_tab: Optional[bool] = True
+
+    # Orchestrator, slice & lifecycle fields (UPDATE_ORCHESTRATOR_CONFIG, UPDATE_ACCOUNT_SLICE, CONTROL_TAB_LIFECYCLE)
+    arbitration_mode: Optional[
+        Literal["PARALLEL_PER_WALLET", "HYBRID_STEP_HANDOVER", "STRICT_SINGLE_MUTEX"]
+    ] = None
+    fleet_daily_target_ngn: Optional[float] = Field(default=None, gt=0)
+    fleet_daily_stop_loss_ngn: Optional[float] = Field(default=None, gt=0)
+    max_concurrent_active_tabs: Optional[int] = Field(default=None, ge=1, le=6)
+    max_concurrent_deep_ladders: Optional[int] = Field(default=None, ge=1, le=6)
+    daily_profit_slice_target_ngn: Optional[float] = Field(default=None, gt=0)
+    account_daily_stop_loss_ngn: Optional[float] = Field(default=None, gt=0)
+    unlock_slice: Optional[bool] = None
+    lifecycle_action: Optional[
+        Literal["PAUSE", "RESUME", "RESET_STEP", "PARK_COOLOFF", "FORCE_LOCK"]
+    ] = None
 
 
 class AgentChatRequest(BaseModel):
@@ -213,6 +239,7 @@ class AgentChatRequest(BaseModel):
     client_targets: list[dict[str, Any]] = Field(default_factory=list)
     available_providers: list[dict[str, Any]] = Field(default_factory=list)
     wallet_balances: dict[str, float] = Field(default_factory=dict)
+    client_orchestrator_config: dict[str, Any] = Field(default_factory=dict)
 
 
 class AgentChatResponse(BaseModel):
@@ -220,3 +247,5 @@ class AgentChatResponse(BaseModel):
     steering_note: Optional[str] = None
     suggested_action: Optional[DiscriminatedMidGameAction] = None
     execution_plan: list[AutonomousStep] = Field(default_factory=list)
+    requires_copilot_confirmation: bool = False
+    ceiling_violations: list[str] = Field(default_factory=list)

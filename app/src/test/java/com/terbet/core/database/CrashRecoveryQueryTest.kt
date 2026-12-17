@@ -35,7 +35,7 @@ class CrashRecoveryQueryTest {
     fun seedsDefaultSportsbooksAndResolvesCrashRecoveryPendingBets() = runTest {
         TerBetDatabaseSeeder.seedIfEmpty(db)
         TerBetDatabaseSeeder.seedWorkspaceTabsForTest(db)
-        assertEquals(3, db.sportsbookDao().count())
+        assertEquals(5, db.sportsbookDao().count())
 
         val now = System.currentTimeMillis()
         // Mark tab running and insert PENDING in-flight bet

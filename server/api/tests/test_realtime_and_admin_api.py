@@ -376,4 +376,120 @@ def test_app_client_config_public_read_and_staff_toggle(
     assert updated_public.json()["homepage_headline"] == "TerBet Quant Desk"
 
 
+@pytest.mark.django_db
+def test_heartbeat_sanitizes_compact_tab_summaries_and_admin_dispatches_tab_commands(
+    api_client,
+    staff_admin,
+    make_subscriber,
+    settings,
+):
+    settings.REALTIME_DRIVER = "noop"
+    subscriber, _ = make_subscriber("fleet_tabs_sub")
+    device = UserDevice.objects.create(
+        user=subscriber,
+        device_uuid="dev-tabs-01",
+        device_model="Pixel 9",
+        android_version="15",
+        app_version_code=20,
+        is_active=True,
+    )
+
+    api_client.force_authenticate(user=subscriber)
+    hb_resp = api_client.post(
+        "/terbet-api/v1/realtime/heartbeat/",
+        {
+            "device_uuid": device.device_uuid,
+            "status": "RUNNING",
+            "provider_id": "BC_GAME",
+            "game_id": "AVIATOR",
+            "strategy_name": "Triggered Martingale",
+            "execution_mode": "REAL",
+            "current_step": 3,
+            "max_steps": 6,
+            "live_balance": "49200.00",
+            "session_profit": "1200.00",
+            "open_tabs_count": 3,
+            "arbitration_mode": "PARALLEL_PER_WALLET",
+            "fleet_pnl": "1850.00",
+            "fleet_stop_loss_remaining": "35150.00",
+            "tab_summaries": [
+                {
+                    "tab_id": "tab-bc",
+                    "provider_id": "BC_GAME",
+                    "game_id": "AVIATOR",
+                    "tab_state": "ACTIVE_CYCLE",
+                    "martingale_step": 3,
+                    "max_steps": 6,
+                    "current_stake": "400.00",
+                    "slice_pnl": "-300.00",
+                    "slice_target": "1700.00",
+                    "cooloff_progress": "",
+                    "live_balance": "49200.00",
+                    "round_history": [1.2, 1.4, 2.5],  # Must be stripped by sanitizer
+                }
+            ],
+        },
+        format="json",
+    )
+    assert hb_resp.status_code == 200
+    hb_body = hb_resp.json()
+    assert hb_body["arbitration_mode"] == "PARALLEL_PER_WALLET"
+    assert hb_body["fleet_pnl"] == "1850.00"
+    assert hb_body["fleet_stop_loss_remaining"] == "35150.00"
+    assert len(hb_body["tab_summaries"]) == 1
+    assert "round_history" not in hb_body["tab_summaries"][0]
+    assert hb_body["tab_summaries"][0]["tab_state"] == "ACTIVE_CYCLE"
+
+    ev_resp = api_client.post(
+        "/terbet-api/v1/realtime/event/",
+        {
+            "device_uuid": device.device_uuid,
+            "event_type": "COLD_WAVE_PARKED",
+            "provider_id": "BC_GAME",
+            "message": "Parked at Step 3 (cooloff 0/5)",
+            "fleet_pnl": "1400.00",
+        },
+        format="json",
+    )
+    assert ev_resp.status_code == 200
+    assert ev_resp.json()["status"] == "RUNNING"
+
+    api_client.force_authenticate(user=staff_admin)
+    detail_resp = api_client.get(f"/terbet-api/v1/admin-api/users/{subscriber.pk}/detail/")
+    assert detail_resp.status_code == 200
+    assert "orchestrator_config" in detail_resp.json()
+    assert detail_resp.json()["orchestrator_config"]["max_base_stake"] == "200.00"
+
+    pause_tab = api_client.post(
+        f"/terbet-api/v1/admin-api/devices/{device.device_uuid}/command/",
+        {
+            "command": "PAUSE_SINGLE_TAB",
+            "payload_json": {"tab_id": "tab-bc", "provider_id": "BC_GAME"},
+        },
+        format="json",
+    )
+    assert pause_tab.status_code == 201
+    assert pause_tab.json()["command"] == "PAUSE_SINGLE_TAB"
+
+    reset_tab = api_client.post(
+        f"/terbet-api/v1/admin-api/devices/{device.device_uuid}/command/",
+        {
+            "command": "RESET_TAB_STEP",
+            "payload_json": {"tab_id": "tab-bc", "provider_id": "BC_GAME"},
+        },
+        format="json",
+    )
+    assert reset_tab.status_code == 201
+
+    fleet_pause = api_client.post(
+        f"/terbet-api/v1/admin-api/devices/{device.device_uuid}/command/",
+        {"command": "FORCE_FLEET_PAUSE", "payload_json": {"reason": "Volatility spike"}},
+        format="json",
+    )
+    assert fleet_pause.status_code == 201
+    session = BotLiveSession.objects.get(device=device)
+    assert session.status == "PAUSED"
+
+
+
 

@@ -22,6 +22,7 @@ from api.models import (
     CloudStrategy,
     CloudTarget,
     CloudTargetSplit,
+    UserOrchestratorConfig,
 )
 from api.permissions import IsActiveSubscriber
 from api.views.realtime import _safe_publish
@@ -633,6 +634,8 @@ class AgentChatView(APIView):
             }
         ]
 
+        orchestrator_cfg = UserOrchestratorConfig.get_for_user(request.user)
+
         try:
             outcome = run_agent_chat(
                 message=payload.message,
@@ -646,6 +649,7 @@ class AgentChatView(APIView):
                 active_targets=active_targets,
                 available_providers=available_providers,
                 wallet_balances=payload.wallet_balances,
+                orchestrator_config=orchestrator_cfg,
                 config=cfg,
             )
         except Exception as exc:
@@ -658,10 +662,18 @@ class AgentChatView(APIView):
             wallet_balances=payload.wallet_balances,
             default_provider_id="FOOTBALL_COM",
             config=cfg,
+            orchestrator_config=orchestrator_cfg,
             user_message=payload.message,
         )
+        requires_copilot_confirmation, ceiling_violations = (
+            HardRiskValidator.collect_plan_ceiling_summary(sanitized_steps)
+        )
         final_chat_response = raw_chat_response.model_copy(
-            update={"execution_plan": sanitized_steps}
+            update={
+                "execution_plan": sanitized_steps,
+                "requires_copilot_confirmation": requires_copilot_confirmation,
+                "ceiling_violations": ceiling_violations,
+            }
         )
         raw_chat_dict = raw_chat_response.model_dump(mode="json")
         chat_dict = final_chat_response.model_dump(mode="json")
@@ -677,11 +689,12 @@ class AgentChatView(APIView):
                 "open_tabs_count": len(payload.client_tabs),
                 "strategy_count": len(available_strategy_ids),
                 "plan_steps_count": len(sanitized_steps),
+                "requires_copilot_confirmation": requires_copilot_confirmation,
             },
             raw_action_json=raw_chat_dict,
             final_action_json=chat_dict,
-            was_blocked_by_risk_policy=was_adjusted,
-            risk_block_reason=adjust_reason[:255],
+            was_blocked_by_risk_policy=was_adjusted or requires_copilot_confirmation,
+            risk_block_reason=(adjust_reason or "; ".join(ceiling_violations))[:255],
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
             estimated_cost_usd=outcome.estimated_cost_usd,

@@ -582,5 +582,132 @@ def test_vision_navigator_always_pins_google_gemini_3_8_even_when_prefer_free_en
     assert kwargs["prefer_free"] is False
 
 
+@pytest.mark.django_db
+def test_agent_chat_tools_populate_orchestrator_steps_and_flag_copilot_ceiling_breach(
+    api_client,
+    make_subscriber,
+):
+    from api.models import UserOrchestratorConfig
+
+    user, _ = make_subscriber("copilot_tool_user")
+    cfg = UserOrchestratorConfig.get_for_user(user)
+    cfg.max_base_stake = "200.00"
+    cfg.max_steps_ceiling = 6
+    cfg.save()
+    api_client.force_authenticate(user=user)
+
+    def _fake_chat_runner(**kwargs):
+        from terbet_agent.agents import AgentRunOutcome
+        from terbet_agent.risk_policy import HardRiskValidator
+        from terbet_agent.schemas import AgentChatResponse, AutonomousStep
+        from decimal import Decimal
+
+        v_stake = HardRiskValidator.evaluate_hard_ceilings(
+            base_stake=300.0,
+            max_steps=6,
+            orchestrator_config=kwargs["orchestrator_config"],
+        )
+        return AgentRunOutcome(
+            output=AgentChatResponse(
+                reply="Setting Hybrid handover, tab stake override, account slice, and pausing tab_ilot.",
+                steering_note="Apply multi-tab adjustments",
+                execution_plan=[
+                    AutonomousStep(
+                        command="UPDATE_ORCHESTRATOR_CONFIG",
+                        arbitration_mode="HYBRID_STEP_HANDOVER",
+                        fleet_daily_target_ngn=6000.0,
+                        reason="Switch to hybrid handover",
+                    ),
+                    AutonomousStep(
+                        command="UPDATE_TAB_STRATEGY_OVERRIDE",
+                        tab_id="tab_bc",
+                        base_stake_ngn=300.0,
+                        max_steps=6,
+                        requires_copilot_confirmation=bool(v_stake),
+                        ceiling_violations=v_stake,
+                        reason="Raise stake above ceiling",
+                    ),
+                    AutonomousStep(
+                        command="UPDATE_ACCOUNT_SLICE",
+                        provider_id="FOOTBALL_COM",
+                        daily_profit_slice_target_ngn=1800.0,
+                        reason="Adjust daily slice target",
+                    ),
+                    AutonomousStep(
+                        command="CONTROL_TAB_LIFECYCLE",
+                        tab_id="tab_ilot",
+                        lifecycle_action="PAUSE",
+                        reason="Pause iLotBet tab",
+                    ),
+                ],
+            ),
+            model_used="test:mock",
+            prompt_tokens=150,
+            completion_tokens=90,
+            estimated_cost_usd=Decimal("0.000000"),
+            latency_ms=80,
+        )
+
+    with patch("api.views.agent.run_agent_chat", side_effect=_fake_chat_runner):
+        resp = api_client.post(
+            "/terbet-api/v1/agent/chat/",
+            {
+                "message": "Switch to hybrid mode, raise BC.Game stake to 300, set Football slice to 1800, pause iLotBet",
+                "autonomy_mode": "FULL_AUTOPILOT",
+                "wallet_balances": {"BC_GAME": 50000.0, "FOOTBALL_COM": 50000.0},
+            },
+            format="json",
+        )
+
+    assert resp.status_code == 200
+    assert resp.data["requires_copilot_confirmation"] is True
+    assert len(resp.data["ceiling_violations"]) >= 1
+    assert any("200.00" in v for v in resp.data["ceiling_violations"])
+    assert len(resp.data["execution_plan"]) == 4
+    # Stake was clamped to max_base_stake ceiling (200.00) pending Co-Pilot confirmation
+    assert resp.data["execution_plan"][1]["base_stake_ngn"] == 200.0
+    assert resp.data["execution_plan"][3]["lifecycle_action"] == "PAUSE"
+
+
+@pytest.mark.django_db
+def test_run_agent_chat_with_testmodel_invokes_all_four_registered_tools(make_subscriber):
+    from api.models import UserOrchestratorConfig
+    from terbet_agent.agents import run_agent_chat
+
+    user, _ = make_subscriber("tool_exec_user")
+    orch_cfg = UserOrchestratorConfig.get_for_user(user)
+    tool_model = TestModel(
+        call_tools=[
+            "update_orchestrator_config",
+            "update_tab_strategy_override",
+            "update_account_slice",
+            "control_tab_lifecycle",
+        ],
+        custom_output_args={
+            "reply": "Executed all 4 orchestrator tools.",
+            "steering_note": "Fleet reconfigured",
+            "execution_plan": [],
+        },
+    )
+
+    outcome = run_agent_chat(
+        message="Update orchestrator, tab stake, slice target, and pause tab",
+        autonomy_mode="FULL_AUTOPILOT",
+        tab_id="tab_bc",
+        recent_decisions=[],
+        episodic_memories=[],
+        live_sessions=[],
+        orchestrator_config=orch_cfg,
+        model_override=tool_model,
+    )
+
+    cmds = [s.command for s in outcome.output.execution_plan]
+    assert "UPDATE_ORCHESTRATOR_CONFIG" in cmds
+    assert "UPDATE_TAB_STRATEGY_OVERRIDE" in cmds
+    assert "UPDATE_ACCOUNT_SLICE" in cmds
+    assert "CONTROL_TAB_LIFECYCLE" in cmds
+
+
+
 
 

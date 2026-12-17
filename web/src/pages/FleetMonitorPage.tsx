@@ -10,6 +10,7 @@ import {
   Radio,
   RefreshCw,
   Search,
+  ShieldAlert,
   ShieldOff,
   Smartphone,
   TrendingUp,
@@ -17,10 +18,21 @@ import {
 } from 'lucide-react';
 
 import { fetchFleet, sendDeviceCommand } from '../api/endpoints';
-import type { BotLiveSession, BotStatus, RemoteCommandType } from '../api/types';
+import type { BotLiveSession, BotStatus, RemoteCommandType, TabState } from '../api/types';
 import { RemoteCommandModal } from '../components/RemoteCommandModal';
 import { StatusBadge } from '../components/StatusBadge';
 import type { LiveEventNotification } from '../hooks/useAblyFleet';
+
+const TAB_CHIP_STYLES: Record<TabState, string> = {
+  IDLE: 'border-slate-700 bg-slate-800/80 text-slate-300',
+  SCOUTING: 'border-sky-500/30 bg-sky-500/10 text-sky-300',
+  ACTIVE_CYCLE: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300',
+  PARKED_COOLOFF: 'border-amber-500/35 bg-amber-500/15 text-amber-300',
+  READY_TO_RESUME: 'border-cyan-500/35 bg-cyan-500/15 text-cyan-300',
+  SLICE_LOCKED: 'border-purple-500/35 bg-purple-500/15 text-purple-300',
+  STOP_LOSS_HALTED: 'border-red-500/35 bg-red-600/20 text-red-300',
+  DOM_ERROR: 'border-red-500/40 bg-red-950/60 text-red-300',
+};
 
 function formatMoney(raw: string | number): string {
   const num = typeof raw === 'number' ? raw : Number.parseFloat(raw || '0');
@@ -307,7 +319,8 @@ export function FleetMonitorPage({
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           {filteredSessions.map((session) => {
             const effectiveStatus = (session.effective_status || session.status) as BotStatus;
-            const profitNum = Number.parseFloat(session.session_profit || '0') || 0;
+            const profitNum =
+              Number.parseFloat(session.fleet_pnl ?? session.session_profit ?? '0') || 0;
             const isReal = session.execution_mode === 'REAL';
 
             return (
@@ -319,7 +332,7 @@ export function FleetMonitorPage({
                   {/* Card Header */}
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <Link
                           to={`/users/${session.user_id}`}
                           className="truncate text-base font-semibold text-white hover:text-emerald-400"
@@ -335,6 +348,15 @@ export function FleetMonitorPage({
                         >
                           {session.execution_mode}
                         </span>
+                        {session.arbitration_mode && (
+                          <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
+                            {session.arbitration_mode === 'PARALLEL_PER_WALLET'
+                              ? 'PARALLEL'
+                              : session.arbitration_mode === 'HYBRID_STEP_HANDOVER'
+                                ? 'HYBRID'
+                                : 'SINGLE'}
+                          </span>
+                        )}
                       </div>
                       <p className="mt-0.5 truncate font-mono text-[11px] text-slate-400">
                         {session.device_model || 'Android'} • {session.device_uuid.slice(0, 12)}
@@ -361,6 +383,23 @@ export function FleetMonitorPage({
                     </div>
                   </div>
 
+                  {/* Compact Per-Tab State Chips */}
+                  {session.tab_summaries && session.tab_summaries.length > 0 && (
+                    <div className="mt-2.5 flex flex-wrap gap-1.5">
+                      {session.tab_summaries.map((tab) => (
+                        <span
+                          key={tab.tab_id}
+                          className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                            TAB_CHIP_STYLES[tab.tab_state] || TAB_CHIP_STYLES.IDLE
+                          }`}
+                        >
+                          {tab.provider_id} • {tab.tab_state} (S{tab.martingale_step}/{tab.max_steps} •{' '}
+                          {formatSignedProfit(tab.slice_pnl)})
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
                   {/* Balance & Profit */}
                   <div className="mt-3 grid grid-cols-2 gap-2.5">
                     <div className="rounded-xl border border-slate-800/80 bg-obsidian/50 px-3 py-2">
@@ -370,7 +409,12 @@ export function FleetMonitorPage({
                       </div>
                     </div>
                     <div className="rounded-xl border border-slate-800/80 bg-obsidian/50 px-3 py-2">
-                      <div className="text-[11px] text-slate-400">Session P&amp;L</div>
+                      <div className="text-[11px] text-slate-400">
+                        Fleet P&amp;L
+                        {session.fleet_stop_loss_remaining
+                          ? ` • SL ${formatMoney(session.fleet_stop_loss_remaining)}`
+                          : ''}
+                      </div>
                       <div
                         className={`mt-0.5 font-mono text-sm font-semibold tabular-nums ${
                           profitNum > 0
@@ -409,6 +453,17 @@ export function FleetMonitorPage({
                     >
                       <PauseCircle className="h-3.5 w-3.5" />
                       Pause
+                    </button>
+                    <button
+                      type="button"
+                      title="Force Fleet Pause"
+                      onClick={() =>
+                        setPendingCmd({ session, command: 'FORCE_FLEET_PAUSE' })
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-orange-500/35 bg-orange-500/10 px-2 py-1.5 text-xs font-medium text-orange-300 transition hover:bg-orange-500/20"
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5" />
+                      Fleet
                     </button>
                     <button
                       type="button"

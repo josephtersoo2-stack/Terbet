@@ -25,9 +25,10 @@ import java.util.concurrent.TimeUnit
         SportsbookSiteEntity::class,
         OtaSelectorCacheEntity::class,
         DomLobbyFingerprintEntity::class,
-        SavedLoginEntity::class
+        SavedLoginEntity::class,
+        OrchestratorConfigEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 @TypeConverters(TerBetTypeConverters::class)
@@ -40,6 +41,7 @@ abstract class TerBetDatabase : RoomDatabase() {
     abstract fun otaSelectorDao(): OtaSelectorDao
     abstract fun domFingerprintDao(): DomLobbyFingerprintDao
     abstract fun savedLoginDao(): SavedLoginDao
+    abstract fun orchestratorConfigDao(): OrchestratorConfigDao
 
     suspend fun recordSettledBetAtomically(
         ledgerEntry: BetLedgerEntity,
@@ -162,6 +164,79 @@ abstract class TerBetDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE strategies ADD COLUMN progression_mode TEXT NOT NULL DEFAULT 'UNIFORM_MULTIPLIER'")
+                db.execSQL("ALTER TABLE strategies ADD COLUMN bet_panel_index INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE strategies ADD COLUMN cold_pause_enabled INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE strategies ADD COLUMN cold_pause_after_step INTEGER NOT NULL DEFAULT 3")
+                db.execSQL("ALTER TABLE strategies ADD COLUMN max_single_bet_cap REAL NOT NULL DEFAULT 15000.0")
+                db.execSQL("ALTER TABLE strategies ADD COLUMN max_sequence_risk_pct_wallet REAL NOT NULL DEFAULT 40.0")
+                db.execSQL("ALTER TABLE strategies ADD COLUMN on_max_step_loss_action TEXT NOT NULL DEFAULT 'STOP_AND_ALERT'")
+
+                db.execSQL("ALTER TABLE targets ADD COLUMN slice_lock_enabled INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE targets ADD COLUMN rebalance_on_account_stop INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE targets ADD COLUMN session_pacing_enabled INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE targets ADD COLUMN inter_session_cooldown_minutes INTEGER NOT NULL DEFAULT 45")
+
+                db.execSQL("ALTER TABLE target_splits ADD COLUMN reference_wallet REAL NOT NULL DEFAULT 50000.0")
+                db.execSQL("ALTER TABLE target_splits ADD COLUMN account_daily_stop_loss REAL NOT NULL DEFAULT 18500.0")
+                db.execSQL("ALTER TABLE target_splits ADD COLUMN is_slice_locked INTEGER NOT NULL DEFAULT 0")
+
+                db.execSQL("ALTER TABLE bot_runtime_state ADD COLUMN tab_state TEXT NOT NULL DEFAULT 'IDLE'")
+                db.execSQL("ALTER TABLE bot_runtime_state ADD COLUMN cooloff_rounds_remaining INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE bot_runtime_state ADD COLUMN cooloff_until_ms INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE bot_runtime_state ADD COLUMN consecutive_clears INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE bot_runtime_state ADD COLUMN signal_valid_until_round INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE bot_runtime_state ADD COLUMN pending_config_edits_json TEXT DEFAULT NULL")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `orchestrator_config` (
+                        `id` TEXT NOT NULL,
+                        `arbitration_mode` TEXT NOT NULL DEFAULT 'PARALLEL_PER_WALLET',
+                        `max_concurrent_active_tabs` INTEGER NOT NULL DEFAULT 3,
+                        `deep_ladder_safety_enabled` INTEGER NOT NULL DEFAULT 1,
+                        `max_concurrent_deep_ladders` INTEGER NOT NULL DEFAULT 2,
+                        `deep_ladder_step_threshold` INTEGER NOT NULL DEFAULT 4,
+                        `dispatch_jitter_min_ms` INTEGER NOT NULL DEFAULT 50,
+                        `dispatch_jitter_max_ms` INTEGER NOT NULL DEFAULT 150,
+                        `signal_expiry_rounds` INTEGER NOT NULL DEFAULT 1,
+                        `fleet_daily_profit_target` REAL NOT NULL DEFAULT 5000.0,
+                        `fleet_daily_stop_loss` REAL NOT NULL DEFAULT 37000.0,
+                        `slice_lock_enabled` INTEGER NOT NULL DEFAULT 1,
+                        `rebalance_on_account_stop` INTEGER NOT NULL DEFAULT 0,
+                        `session_pacing_enabled` INTEGER NOT NULL DEFAULT 0,
+                        `session_pacing_splits_json` TEXT NOT NULL DEFAULT '[{"sessionIndex":1,"targetProfitNgn":1500},{"sessionIndex":2,"targetProfitNgn":1500},{"sessionIndex":3,"targetProfitNgn":2000}]',
+                        `inter_session_cooldown_minutes` INTEGER NOT NULL DEFAULT 45,
+                        `max_steps_ceiling` INTEGER NOT NULL DEFAULT 6,
+                        `max_base_stake` REAL NOT NULL DEFAULT 200.0,
+                        `max_account_daily_stop_loss` REAL NOT NULL DEFAULT 18500.0,
+                        `max_fleet_daily_stop_loss` REAL NOT NULL DEFAULT 37000.0,
+                        `max_single_bet_cap` REAL DEFAULT 15000.0,
+                        `synced_to_cloud` INTEGER NOT NULL DEFAULT 0,
+                        `updated_at_ms` INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO `orchestrator_config` (`id`) VALUES ('default')
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO `sportsbook_sites` (`provider_id`, `display_name`, `base_url`, `logo_key`, `is_custom`, `sort_order`, `is_enabled`)
+                    VALUES
+                        ('BC_GAME', 'BC.Game', 'https://bc.game/game/crash', 'BC', 0, 0, 1),
+                        ('ILOTBET', 'iLotBet', 'https://www.ilotbet.com/', 'I', 0, 2, 1)
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun createEncrypted(
             context: Context,
             passphraseBytes: ByteArray
@@ -177,7 +252,13 @@ abstract class TerBetDatabase : RoomDatabase() {
                 DATABASE_NAME
             )
                 .openHelperFactory(factory)
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                .addMigrations(
+                    MIGRATION_2_3,
+                    MIGRATION_3_4,
+                    MIGRATION_4_5,
+                    MIGRATION_5_6,
+                    MIGRATION_6_7
+                )
                 .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()
         }
@@ -241,16 +322,34 @@ object TerBetDatabaseSeeder {
         val monthEnd = now + TimeUnit.DAYS.toMillis(20)
 
         db.withTransaction {
-            // 1. Default Nigerian Sportsbooks
+            // 1. Default Sportsbooks (BC.Game, Football.com, iLotBet + SportyBet/Bet9ja)
             db.sportsbookDao().upsertAll(
                 listOf(
+                    SportsbookSiteEntity(
+                        providerId = "BC_GAME",
+                        displayName = "BC.Game",
+                        baseUrl = "https://bc.game/game/crash",
+                        logoKey = "BC",
+                        isCustom = 0,
+                        sortOrder = 0,
+                        isEnabled = 1
+                    ),
                     SportsbookSiteEntity(
                         providerId = "FOOTBALL_COM",
                         displayName = "Football.com",
                         baseUrl = "https://www.football.com/ng/games",
                         logoKey = "F",
                         isCustom = 0,
-                        sortOrder = 0,
+                        sortOrder = 1,
+                        isEnabled = 1
+                    ),
+                    SportsbookSiteEntity(
+                        providerId = "ILOTBET",
+                        displayName = "iLotBet",
+                        baseUrl = "https://www.ilotbet.com/",
+                        logoKey = "I",
+                        isCustom = 0,
+                        sortOrder = 2,
                         isEnabled = 1
                     ),
                     SportsbookSiteEntity(
@@ -259,7 +358,7 @@ object TerBetDatabaseSeeder {
                         baseUrl = "https://www.sportybet.com/ng/games",
                         logoKey = "S",
                         isCustom = 0,
-                        sortOrder = 1,
+                        sortOrder = 3,
                         isEnabled = 1
                     ),
                     SportsbookSiteEntity(
@@ -268,9 +367,37 @@ object TerBetDatabaseSeeder {
                         baseUrl = "https://casino.bet9ja.com/",
                         logoKey = "B",
                         isCustom = 0,
-                        sortOrder = 2,
+                        sortOrder = 4,
                         isEnabled = 1
                     )
+                )
+            )
+
+            // 1b. Seed Multi-Tab Orchestrator & Fleet Risk Config
+            db.orchestratorConfigDao().upsert(
+                OrchestratorConfigEntity(
+                    id = "default",
+                    arbitrationMode = "PARALLEL_PER_WALLET",
+                    maxConcurrentActiveTabs = 3,
+                    deepLadderSafetyEnabled = 1,
+                    maxConcurrentDeepLadders = 2,
+                    deepLadderStepThreshold = 4,
+                    dispatchJitterMinMs = 50,
+                    dispatchJitterMaxMs = 150,
+                    signalExpiryRounds = 1,
+                    fleetDailyProfitTarget = MoneyMath.ngn(5000),
+                    fleetDailyStopLoss = MoneyMath.ngn(37000),
+                    sliceLockEnabled = 1,
+                    rebalanceOnAccountStop = 0,
+                    sessionPacingEnabled = 0,
+                    interSessionCooldownMinutes = 45,
+                    maxStepsCeiling = 6,
+                    maxBaseStake = MoneyMath.ngn(200),
+                    maxAccountDailyStopLoss = MoneyMath.ngn(18500),
+                    maxFleetDailyStopLoss = MoneyMath.ngn(37000),
+                    maxSingleBetCap = MoneyMath.ngn(15000),
+                    syncedToCloud = 0,
+                    updatedAtMs = now
                 )
             )
 
@@ -460,17 +587,70 @@ object TerBetDatabaseSeeder {
             db.targetDao().upsertTarget(
                 TargetEntity(
                     id = "target_daily_current",
-                    title = "Daily Profit Target",
+                    title = "Daily Fleet Profit Target",
                     timeframe = "DAILY",
                     strategyId = "strat_triggered_martingale",
-                    targetAmount = MoneyMath.ngn(10000),
+                    targetAmount = MoneyMath.ngn(5000),
                     currentAmount = MoneyMath.ZERO,
-                    globalStopLoss = MoneyMath.ngn(5000),
+                    globalStopLoss = MoneyMath.ngn(37000),
+                    sliceLockEnabled = 1,
+                    rebalanceOnAccountStop = 0,
+                    sessionPacingEnabled = 0,
+                    interSessionCooldownMinutes = 45,
                     startTime = startOfToday,
                     endTime = endOfToday,
                     status = "ACTIVE",
                     syncedToCloud = 0,
                     updatedAt = now
+                )
+            )
+            db.targetDao().upsertSplits(
+                listOf(
+                    TargetSplitEntity(
+                        id = "split_bc_game_crash",
+                        targetId = "target_daily_current",
+                        providerId = "BC_GAME",
+                        gameId = "CRASH",
+                        allocatedAmount = MoneyMath.ngn(1700),
+                        currentAmount = MoneyMath.ZERO,
+                        referenceWallet = MoneyMath.ngn(50000),
+                        accountDailyStopLoss = MoneyMath.ngn(18500),
+                        strategyId = "strat_triggered_martingale",
+                        status = "WAITING",
+                        autoLockOnHit = 1,
+                        isSliceLocked = 0,
+                        updatedAt = now
+                    ),
+                    TargetSplitEntity(
+                        id = "split_football_super_hero",
+                        targetId = "target_daily_current",
+                        providerId = "FOOTBALL_COM",
+                        gameId = "SUPER_HERO",
+                        allocatedAmount = MoneyMath.ngn(1700),
+                        currentAmount = MoneyMath.ZERO,
+                        referenceWallet = MoneyMath.ngn(50000),
+                        accountDailyStopLoss = MoneyMath.ngn(18500),
+                        strategyId = "strat_triggered_martingale",
+                        status = "WAITING",
+                        autoLockOnHit = 1,
+                        isSliceLocked = 0,
+                        updatedAt = now
+                    ),
+                    TargetSplitEntity(
+                        id = "split_ilotbet_aviator",
+                        targetId = "target_daily_current",
+                        providerId = "ILOTBET",
+                        gameId = "BEST_AVIATOR",
+                        allocatedAmount = MoneyMath.ngn(1700),
+                        currentAmount = MoneyMath.ZERO,
+                        referenceWallet = MoneyMath.ngn(50000),
+                        accountDailyStopLoss = MoneyMath.ngn(18500),
+                        strategyId = "strat_triggered_martingale",
+                        status = "WAITING",
+                        autoLockOnHit = 1,
+                        isSliceLocked = 0,
+                        updatedAt = now
+                    )
                 )
             )
             db.targetDao().upsertTarget(
@@ -479,9 +659,9 @@ object TerBetDatabaseSeeder {
                     title = "Weekly Profit Target",
                     timeframe = "WEEKLY",
                     strategyId = "strat_triggered_martingale",
-                    targetAmount = MoneyMath.ngn(50000),
+                    targetAmount = MoneyMath.ngn(35000),
                     currentAmount = MoneyMath.ZERO,
-                    globalStopLoss = MoneyMath.ngn(15000),
+                    globalStopLoss = MoneyMath.ngn(50000),
                     startTime = startOfWeek,
                     endTime = endOfWeek,
                     status = "ACTIVE",
@@ -495,9 +675,9 @@ object TerBetDatabaseSeeder {
                     title = "Monthly Profit Target",
                     timeframe = "MONTHLY",
                     strategyId = "strat_triggered_martingale",
-                    targetAmount = MoneyMath.ngn(200000),
+                    targetAmount = MoneyMath.ngn(150000),
                     currentAmount = MoneyMath.ZERO,
-                    globalStopLoss = MoneyMath.ngn(40000),
+                    globalStopLoss = MoneyMath.ngn(100000),
                     startTime = startOfMonth,
                     endTime = endOfMonth,
                     status = "ACTIVE",
@@ -506,13 +686,13 @@ object TerBetDatabaseSeeder {
                 )
             )
 
-            // 4. Initial OTA Selector Cache (Baseline v2.4)
+            // 4. Initial OTA Selector Cache (Baseline v2.5)
             // Note: Browser tabs & live bot sessions are strictly created from real user targets/launches, never hardcoded.
-            val baselinePayload = """{"version":"v2.4","providers":{"FOOTBALL_COM":{"balance":[".wallet-balance",".m-balance"],"multiplier":[".crash-multiplier",".payout-value"],"panel1Stake":["#panel1-stake","input.stake"]},"SPORTYBET":{"balance":[".m-balance",".wallet-balance"],"multiplier":[".payout-value",".crash-multiplier"],"panel1Stake":["input.stake","#panel1-stake"]},"BET9JA":{"balance":[".user-bal",".wallet-balance"],"multiplier":[".multiplier-readout",".crash-multiplier"],"panel1Stake":[".bet-input input","#panel1-stake"]}}}"""
+            val baselinePayload = """{"version":"v2.5","providers":{"BC_GAME":{"balance":[".wallet-balance",".balance-value"],"multiplier":[".crash-multiplier",".multiplier-value"],"panel1Stake":["input.bet-amount","#panel1-stake"]},"FOOTBALL_COM":{"balance":[".wallet-balance",".m-balance"],"multiplier":[".crash-multiplier",".payout-value"],"panel1Stake":["#panel1-stake","input.stake"]},"ILOTBET":{"balance":[".wallet-balance",".user-balance"],"multiplier":[".crash-multiplier",".payout-value"],"panel1Stake":["#panel1-stake","input.stake"]},"SPORTYBET":{"balance":[".m-balance",".wallet-balance"],"multiplier":[".payout-value",".crash-multiplier"],"panel1Stake":["input.stake","#panel1-stake"]},"BET9JA":{"balance":[".user-bal",".wallet-balance"],"multiplier":[".multiplier-readout",".crash-multiplier"],"panel1Stake":[".bet-input input","#panel1-stake"]}}}"""
             val baselineHash = com.terbet.core.security.Sha256Util.hex(baselinePayload)
             db.otaSelectorDao().activateSelectorCache(
                 OtaSelectorCacheEntity(
-                    configVersion = "v2.4",
+                    configVersion = "v2.5",
                     sha256Hash = baselineHash,
                     payloadJson = baselinePayload,
                     fetchedAt = now,

@@ -505,7 +505,13 @@ private fun TerBetRootHost(
                             onSaveManualLogin = viewModel::saveManualLogin,
                             onDeleteSavedLogin = viewModel::deleteSavedLogin,
                             onConfirmSavePendingLogin = viewModel::confirmSavePendingLogin,
-                            onDismissSavePendingLogin = viewModel::dismissSavePendingLogin
+                            onDismissSavePendingLogin = viewModel::dismissSavePendingLogin,
+                            onSaveOrchestratorConfig = viewModel::updateOrchestratorConfig,
+                            onControlTabLifecycle = viewModel::controlTabLifecycle,
+                            onAssignTabStrategy = viewModel::assignStrategyToTab,
+                            onApplyLiveTabStrategyEdit = viewModel::applyLiveTabStrategyEdit,
+                            onApproveCeilingOverride = viewModel::approveCeilingOverride,
+                            onDismissCeilingOverride = viewModel::dismissCeilingOverride
                         )
                     }
                 }

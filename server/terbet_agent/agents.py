@@ -1,10 +1,10 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 import json
 import time
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from asgiref.sync import async_to_sync
 from django.conf import settings
@@ -16,8 +16,10 @@ from terbet_agent.provider_factory import (
     extract_usage_and_cost,
     get_active_prompt_config,
 )
+from terbet_agent.risk_policy import HardRiskValidator
 from terbet_agent.schemas import (
     AgentChatResponse,
+    AutonomousStep,
     MidGameAction,
     MidGameDecisionEnvelope,
     TargetPlanProposal,
@@ -78,6 +80,144 @@ def _resolve_model(
     )
 
 
+@dataclass
+class AgentToolsetDeps:
+    orchestrator_config: Optional[Any] = None
+    open_tabs: list[dict[str, Any]] = field(default_factory=list)
+    strategies: list[dict[str, Any]] = field(default_factory=list)
+    collected_steps: list[AutonomousStep] = field(default_factory=list)
+
+
+def _register_chat_tools(agent: Any) -> None:
+    from pydantic_ai import RunContext
+
+    @agent.tool
+    def update_orchestrator_config(
+        ctx: RunContext[AgentToolsetDeps],
+        arbitration_mode: Optional[
+            Literal["PARALLEL_PER_WALLET", "HYBRID_STEP_HANDOVER", "STRICT_SINGLE_MUTEX"]
+        ] = None,
+        fleet_daily_target: Optional[float] = None,
+        fleet_daily_stop_loss: Optional[float] = None,
+        max_concurrent_active_tabs: Optional[int] = None,
+        max_concurrent_deep_ladders: Optional[int] = None,
+    ) -> str:
+        """Update multi-tab arbitration mode, fleet daily profit target/stop-loss, or concurrency caps."""
+        violations = HardRiskValidator.evaluate_hard_ceilings(
+            fleet_daily_stop_loss=fleet_daily_stop_loss,
+            orchestrator_config=ctx.deps.orchestrator_config,
+        )
+        step = AutonomousStep(
+            command="UPDATE_ORCHESTRATOR_CONFIG",
+            arbitration_mode=arbitration_mode,
+            fleet_daily_target_ngn=fleet_daily_target,
+            fleet_daily_stop_loss_ngn=fleet_daily_stop_loss,
+            max_concurrent_active_tabs=max_concurrent_active_tabs,
+            max_concurrent_deep_ladders=max_concurrent_deep_ladders,
+            requires_copilot_confirmation=bool(violations),
+            ceiling_violations=violations,
+            reason=(
+                "Requires Co-Pilot confirmation (hard ceiling check): " + "; ".join(violations)
+                if violations
+                else "Update multi-tab orchestrator settings."
+            ),
+        )
+        ctx.deps.collected_steps.append(step)
+        if violations:
+            return f"QUEUED_WITH_COPILOT_GATE: {'; '.join(violations)}"
+        return "QUEUED: UPDATE_ORCHESTRATOR_CONFIG"
+
+    @agent.tool
+    def update_tab_strategy_override(
+        ctx: RunContext[AgentToolsetDeps],
+        tab_id: str,
+        base_stake: Optional[float] = None,
+        trigger_consecutive_rounds: Optional[int] = None,
+        trigger_threshold_odds: Optional[float] = None,
+        auto_cashout_odds: Optional[float] = None,
+        max_steps: Optional[int] = None,
+        cold_pause_enabled: Optional[bool] = None,
+        cold_pause_after_step: Optional[int] = None,
+    ) -> str:
+        """Tune a specific tab's live stake, trigger filter, auto-cashout odds, max steps, or cold-wave pause."""
+        violations = HardRiskValidator.evaluate_hard_ceilings(
+            base_stake=base_stake,
+            max_steps=max_steps,
+            orchestrator_config=ctx.deps.orchestrator_config,
+        )
+        step = AutonomousStep(
+            command="UPDATE_TAB_STRATEGY_OVERRIDE",
+            tab_id=tab_id,
+            base_stake_ngn=base_stake,
+            trigger_consecutive_rounds=trigger_consecutive_rounds,
+            trigger_threshold_odds=trigger_threshold_odds,
+            auto_cashout_odds=auto_cashout_odds,
+            target_odds=auto_cashout_odds,
+            max_steps=max_steps,
+            cold_pause_enabled=cold_pause_enabled,
+            cold_pause_after_step=cold_pause_after_step,
+            requires_copilot_confirmation=bool(violations),
+            ceiling_violations=violations,
+            reason=(
+                "Requires Co-Pilot confirmation (hard ceiling check): " + "; ".join(violations)
+                if violations
+                else f"Update strategy override for tab {tab_id}."
+            ),
+        )
+        ctx.deps.collected_steps.append(step)
+        if violations:
+            return f"QUEUED_WITH_COPILOT_GATE: {'; '.join(violations)}"
+        return f"QUEUED: UPDATE_TAB_STRATEGY_OVERRIDE for {tab_id}"
+
+    @agent.tool
+    def update_account_slice(
+        ctx: RunContext[AgentToolsetDeps],
+        provider_id: str,
+        daily_profit_slice_target: Optional[float] = None,
+        account_daily_stop_loss: Optional[float] = None,
+        unlock_slice: Optional[bool] = None,
+    ) -> str:
+        """Update a sportsbook account's daily profit slice target, stop-loss, or lock state."""
+        violations = HardRiskValidator.evaluate_hard_ceilings(
+            account_daily_stop_loss=account_daily_stop_loss,
+            orchestrator_config=ctx.deps.orchestrator_config,
+        )
+        step = AutonomousStep(
+            command="UPDATE_ACCOUNT_SLICE",
+            provider_id=provider_id.strip().upper(),
+            daily_profit_slice_target_ngn=daily_profit_slice_target,
+            account_daily_stop_loss_ngn=account_daily_stop_loss,
+            unlock_slice=unlock_slice,
+            requires_copilot_confirmation=bool(violations),
+            ceiling_violations=violations,
+            reason=(
+                "Requires Co-Pilot confirmation (hard ceiling check): " + "; ".join(violations)
+                if violations
+                else f"Update account slice for {provider_id}."
+            ),
+        )
+        ctx.deps.collected_steps.append(step)
+        if violations:
+            return f"QUEUED_WITH_COPILOT_GATE: {'; '.join(violations)}"
+        return f"QUEUED: UPDATE_ACCOUNT_SLICE for {provider_id}"
+
+    @agent.tool
+    def control_tab_lifecycle(
+        ctx: RunContext[AgentToolsetDeps],
+        tab_id: str,
+        action: Literal["PAUSE", "RESUME", "RESET_STEP", "PARK_COOLOFF", "FORCE_LOCK"],
+    ) -> str:
+        """Pause, resume, reset Martingale step, park for cooloff, or lock slice on a specific tab."""
+        step = AutonomousStep(
+            command="CONTROL_TAB_LIFECYCLE",
+            tab_id=tab_id,
+            lifecycle_action=action,
+            reason=f"Execute tab lifecycle action {action} on {tab_id}.",
+        )
+        ctx.deps.collected_steps.append(step)
+        return f"QUEUED: CONTROL_TAB_LIFECYCLE {action} on {tab_id}"
+
+
 async def _execute_agent_async(
     *,
     primary_spec: str,
@@ -88,6 +228,7 @@ async def _execute_agent_async(
     system_prompt: str,
     user_payload: Any,
     model_override: Optional[Any] = None,
+    tool_deps: Optional[AgentToolsetDeps] = None,
 ) -> AgentRunOutcome:
     """
     Execute a pydantic-ai Agent asynchronously with a fresh per-request `httpx.AsyncClient`
@@ -105,13 +246,24 @@ async def _execute_agent_async(
             http_client=http_client,
             model_override=model_override,
         )
-        agent = Agent(
-            model=model,
-            output_type=output_type,
-            instructions=system_prompt,
-            retries=1,
-        )
-        result = await agent.run(user_payload)
+        if tool_deps is not None:
+            agent = Agent(
+                model=model,
+                deps_type=AgentToolsetDeps,
+                output_type=output_type,
+                instructions=system_prompt,
+                retries=1,
+            )
+            _register_chat_tools(agent)
+            result = await agent.run(user_payload, deps=tool_deps)
+        else:
+            agent = Agent(
+                model=model,
+                output_type=output_type,
+                instructions=system_prompt,
+                retries=1,
+            )
+            result = await agent.run(user_payload)
 
     latency_ms = max(1, int((time.perf_counter() - started) * 1000))
     metrics = extract_usage_and_cost(result, default_model_name=model_label)
@@ -135,6 +287,7 @@ def _execute_agent_sync(
     system_prompt: str,
     user_payload: Any,
     model_override: Optional[Any] = None,
+    tool_deps: Optional[AgentToolsetDeps] = None,
 ) -> AgentRunOutcome:
     """Execute a pydantic-ai Agent synchronously inside a Django WSGI worker via async_to_sync."""
     return async_to_sync(_execute_agent_async)(
@@ -146,6 +299,7 @@ def _execute_agent_sync(
         system_prompt=system_prompt,
         user_payload=user_payload,
         model_override=model_override,
+        tool_deps=tool_deps,
     )
 
 
@@ -338,48 +492,65 @@ def run_agent_chat(
     active_targets: Optional[list[dict[str, Any]]] = None,
     available_providers: Optional[list[dict[str, Any]]] = None,
     wallet_balances: Optional[dict[str, float]] = None,
+    orchestrator_config: Optional[Any] = None,
     config: Optional[AiPromptConfig] = None,
     model_override: Optional[Any] = None,
 ) -> AgentRunOutcome:
     """Run Autonomous Chat & Mission Execution Agent for natural-language commands and end-to-end execution."""
     cfg = config or get_active_prompt_config()
+    ceilings = HardRiskValidator._extract_ceilings(orchestrator_config)
+    orch_snapshot = {
+        "arbitration_mode": getattr(orchestrator_config, "arbitration_mode", "PARALLEL_PER_WALLET")
+        if orchestrator_config is not None and not isinstance(orchestrator_config, dict)
+        else (orchestrator_config or {}).get("arbitration_mode", "PARALLEL_PER_WALLET"),
+        "max_concurrent_active_tabs": getattr(orchestrator_config, "max_concurrent_active_tabs", 3)
+        if orchestrator_config is not None and not isinstance(orchestrator_config, dict)
+        else (orchestrator_config or {}).get("max_concurrent_active_tabs", 3),
+        "deep_ladder_safety_enabled": getattr(orchestrator_config, "deep_ladder_safety_enabled", True)
+        if orchestrator_config is not None and not isinstance(orchestrator_config, dict)
+        else (orchestrator_config or {}).get("deep_ladder_safety_enabled", True),
+        "max_concurrent_deep_ladders": getattr(orchestrator_config, "max_concurrent_deep_ladders", 2)
+        if orchestrator_config is not None and not isinstance(orchestrator_config, dict)
+        else (orchestrator_config or {}).get("max_concurrent_deep_ladders", 2),
+        "hard_ceilings": {
+            "max_steps_ceiling": ceilings["max_steps_ceiling"],
+            "max_base_stake": str(ceilings["max_base_stake"]),
+            "max_account_daily_stop_loss": str(ceilings["max_account_daily_stop_loss"]),
+            "max_fleet_daily_stop_loss": str(ceilings["max_fleet_daily_stop_loss"]),
+        },
+    }
     chat_system_prompt = (
         f"{cfg.decision_system_prompt}\n\n"
         "=== AUTONOMOUS EXECUTION CAPABILITIES ===\n"
         "You are TerBet's Autonomous Execution Agent running directly on the subscriber's Android app.\n"
         "You DO NOT merely give advice or ask the user to manually set up targets, strategies, tabs, or games.\n"
-        "Instead, whenever the user states a profit goal, asks to start/run/trade, asks to open a provider/game, "
-        "asks to tune or pick a strategy, or tells you they opened a tab, you MUST populate `execution_plan` with "
-        "an ordered list of concrete `AutonomousStep` commands that Android executes automatically:\n"
+        "You have typed tools (`update_orchestrator_config`, `update_tab_strategy_override`, "
+        "`update_account_slice`, `control_tab_lifecycle`) AND `execution_plan` steps that Android executes automatically:\n"
         "1. `CREATE_TARGET`: Create and ADD a new profit target alongside existing targets (NEVER skip this when the user states a profit goal like '500 today'!). "
         "Set `target_amount_ngn`, `days` [default 1 for today], `stop_loss_ngn` [conservative 40%-60% of target or within wallet risk cap], "
         "`target_title`, `provider_id` ['FOOTBALL_COM'], `game_id` ['AVIATOR' unless user named another game], `strategy_id`.\n"
         "2. `CONFIGURE_STRATEGY`: Select an existing strategy from `available_strategies` by exact `strategy_id` and "
         "optionally modify its parameters (`base_stake_ngn`, `target_odds`, `wait_below_odds`, `consecutive_rounds`, "
         "`loss_cooldown_rounds`, `max_steps`, `loss_multiplier`, `take_profit_ngn`, `stop_loss_ngn`) to fit the "
-        "profit target safely (e.g. for a ₦500 daily target, use `base_stake_ngn` ₦50-₦100, `target_odds` 1.40-1.60, `take_profit_ngn=500`). Set `assign_to_active_tab=true`.\n"
+        "profit target safely. Set `assign_to_active_tab=true`.\n"
         "3. `OPEN_PROVIDER`: Open/focus a sportsbook browser tab automatically. Default `provider_id` is `'FOOTBALL_COM'`. "
-        "Check `wallet_balances_ngn` and `open_tabs[].real_wallet_balance_ngn` / `is_logged_in`: if real balance > 0, the account IS logged in and funded — set `execution_mode='REAL'` unless the user explicitly requested paper/demo mode! Otherwise use `'PAPER'`.\n"
-        "4. `LAUNCH_GAME_VISION`: Automatically switch to the browser and enter the crash game (Android tries zero-LLM calibrated/DOM navigation first, then Gemini 3.8 Vision fallback). "
-        "Prioritize `'AVIATOR'` first (then `'SUPER_HERO'` or `'SUPER_JET'`) unless the user requested another game.\n"
-        "5. `START_AUTOPILOT`: Arm and start live automated monitoring/staking on the active/opened tab with the chosen strategy (`execution_mode='REAL'` when wallet is funded, `'PAPER'` when balance is 0).\n"
-        "6. `STOP_AUTOPILOT`: Pause active bot(s) immediately (omit `tab_id` to pause all).\n"
-        "7. Mid-game controls: `SWITCH_TAB`, `ASSIGN_STRATEGY`, `ADJUST_PARAMS`, `PAUSE_TAB`, `RESUME_TAB`.\n\n"
+        "Check `wallet_balances_ngn` and `open_tabs[].real_wallet_balance_ngn` / `is_logged_in`: if real balance > 0, set `execution_mode='REAL'` unless paper/demo mode was requested.\n"
+        "4. `LAUNCH_GAME_VISION`: Automatically switch to the browser and enter the crash game (prioritizing `'AVIATOR'`, `'SUPER_HERO'`, `'SUPER_JET'`).\n"
+        "5. `START_AUTOPILOT` / `STOP_AUTOPILOT`: Arm/start or pause live automated monitoring/staking.\n"
+        "6. Orchestrator & tab controls: `UPDATE_ORCHESTRATOR_CONFIG`, `UPDATE_TAB_STRATEGY_OVERRIDE`, `UPDATE_ACCOUNT_SLICE`, `CONTROL_TAB_LIFECYCLE`, `SWITCH_TAB`, `ASSIGN_STRATEGY`, `ADJUST_PARAMS`, `PAUSE_TAB`, `RESUME_TAB`.\n\n"
         "CRITICAL RULES:\n"
         "- NEVER tell the user 'you are not logged in' or 'balance is 0' if `wallet_balances_ngn` or any open tab shows `real_wallet_balance_ngn > 0` or `is_logged_in=true`!\n"
-        "- NEVER tell the user 'please open a tab', 'please start a session', 'please create a target', or 'please select a game' when you can emit the execution steps.\n"
-        "- Whenever the user asks for a profit goal (e.g. 'I need a profit of 500 today'), ALWAYS emit ALL 5 steps in order:\n"
-        "  [CREATE_TARGET -> CONFIGURE_STRATEGY -> OPEN_PROVIDER -> LAUNCH_GAME_VISION -> START_AUTOPILOT].\n"
-        "- Always pick `strategy_id` strictly from `available_strategies`.\n"
-        "- Prioritize `FOOTBALL_COM` (Football.com) and `AVIATOR` (fallback `SUPER_HERO` / `SUPER_JET`).\n"
-        "- Write a concise, decisive `reply`: in `FULL_AUTOPILOT`, state clearly what actions you are executing right now (including real wallet balance if visible); "
-        "in `SUPERVISED` or `COPILOT`, summarize the execution plan ready for 1-tap approval."
+        "- Whenever the user asks for a profit goal (e.g. 'I need a profit of 500 today'), ALWAYS emit ALL 5 steps in order: "
+        "[CREATE_TARGET -> CONFIGURE_STRATEGY -> OPEN_PROVIDER -> LAUNCH_GAME_VISION -> START_AUTOPILOT].\n"
+        "- Respect `orchestrator_config.hard_ceilings` (`max_base_stake`, `max_steps_ceiling`, `max_account_daily_stop_loss`, `max_fleet_daily_stop_loss`).\n"
+        "- Always pick `strategy_id` strictly from `available_strategies`."
     )
     payload_text = json.dumps(
         {
             "user_message": message,
             "autonomy_mode": autonomy_mode,
             "focus_tab_id": tab_id,
+            "orchestrator_config": orch_snapshot,
             "primary_provider_default": "FOOTBALL_COM",
             "crash_game_priority": ["AVIATOR", "SUPER_HERO", "SUPER_JET"],
             "available_providers": available_providers or [
@@ -399,7 +570,12 @@ def run_agent_chat(
         },
         ensure_ascii=False,
     )
-    return _execute_agent_sync(
+    deps = AgentToolsetDeps(
+        orchestrator_config=orchestrator_config,
+        open_tabs=open_tabs or [],
+        strategies=strategies or [],
+    )
+    outcome = _execute_agent_sync(
         primary_spec=cfg.fast_decision_primary,
         fallback_spec=cfg.fast_decision_fallback,
         free_fallback_spec=getattr(cfg, "fast_decision_free_fallback", ""),
@@ -408,5 +584,33 @@ def run_agent_chat(
         system_prompt=chat_system_prompt,
         user_payload=payload_text,
         model_override=model_override,
+        tool_deps=deps,
     )
+    if deps.collected_steps and isinstance(outcome.output, AgentChatResponse):
+        existing = list(outcome.output.execution_plan or [])
+        seen_keys = {
+            (s.command, s.tab_id or "", s.provider_id or "", s.lifecycle_action or "")
+            for s in existing
+        }
+        merged = list(existing)
+        for tool_step in deps.collected_steps:
+            key = (
+                tool_step.command,
+                tool_step.tab_id or "",
+                tool_step.provider_id or "",
+                tool_step.lifecycle_action or "",
+            )
+            if key not in seen_keys:
+                merged.append(tool_step)
+                seen_keys.add(key)
+        updated_out = outcome.output.model_copy(update={"execution_plan": merged})
+        return AgentRunOutcome(
+            output=updated_out,
+            model_used=outcome.model_used,
+            prompt_tokens=outcome.prompt_tokens,
+            completion_tokens=outcome.completion_tokens,
+            estimated_cost_usd=outcome.estimated_cost_usd,
+            latency_ms=outcome.latency_ms,
+        )
+    return outcome
 

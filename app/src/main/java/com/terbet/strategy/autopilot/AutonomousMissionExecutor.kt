@@ -101,7 +101,8 @@ class AutonomousMissionExecutor(
     private val onEnqueueCloudSync: () -> Unit,
     private val onFeedback: (String) -> Unit,
     private val preferredCrashGamesProvider: suspend () -> List<String> = { ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES },
-    private val navOrderOverridesProvider: suspend () -> Map<String, List<LobbyNavStrategy>> = { emptyMap() }
+    private val navOrderOverridesProvider: suspend () -> Map<String, List<LobbyNavStrategy>> = { emptyMap() },
+    private val onCeilingProposal: (com.terbet.core.model.CeilingOverrideProposal) -> Unit = {}
 ) {
     private val _missionState = MutableStateFlow<AutonomousMissionState?>(null)
     val missionState: StateFlow<AutonomousMissionState?> = _missionState.asStateFlow()
@@ -297,6 +298,10 @@ class AutonomousMissionExecutor(
             "START_AUTOPILOT" -> handleStartAutopilot(step, stepIndex)
             "MONITOR_SESSION" -> handleMonitorLiveSession(stepIndex)
             "STOP_AUTOPILOT" -> handleStopAutopilot(step)
+            "UPDATE_ORCHESTRATOR_CONFIG" -> handleUpdateOrchestratorConfig(step)
+            "UPDATE_TAB_STRATEGY_OVERRIDE" -> handleUpdateTabStrategyOverride(step)
+            "UPDATE_ACCOUNT_SLICE" -> handleUpdateAccountSlice(step)
+            "CONTROL_TAB_LIFECYCLE" -> handleControlTabLifecycle(step)
             "SWITCH_TAB", "ASSIGN_STRATEGY", "ADJUST_PARAMS", "PAUSE_TAB", "RESUME_TAB", "HOLD" ->
                 handleMidGameStep(step)
             else -> StepExecutionOutcome.Failed("Unsupported command: ${step.command}")
@@ -359,22 +364,36 @@ class AutonomousMissionExecutor(
             ?: return StepExecutionOutcome.Failed("No strategy available to configure")
 
         val now = System.currentTimeMillis()
+        val orchConfig = engine.getOrInitOrchestratorConfig()
+        val ceilingProposal = localHardRiskValidator.checkOrchestratorCeilings(
+            config = orchConfig,
+            proposedMaxSteps = step.maxSteps,
+            proposedBaseStake = step.baseStakeNgn?.let { MoneyMath.ngn(it) },
+            proposalSummary = step.reason.ifBlank { "AI proposed configuring ${strategy.name} above your ceiling." }
+        )
+        if (ceilingProposal != null || step.requiresCopilotConfirmation) {
+            ceilingProposal?.let { onCeilingProposal(it) }
+            return StepExecutionOutcome.PausedNeedsUser(
+                "Co-Pilot Approval needed: ${ceilingProposal?.summary ?: step.ceilingViolations.joinToString(", ")}"
+            )
+        }
+
         val maxSafeBaseStake = lastContext.targetStopLoss
             ?.multiply(BigDecimal("0.50"))
             ?.max(MoneyMath.ngn(10))
-            ?.min(MoneyMath.ngn(50000))
-            ?: MoneyMath.ngn(50000)
+            ?.min(orchConfig.maxBaseStake.max(MoneyMath.ngn(50)))
+            ?: orchConfig.maxBaseStake.max(MoneyMath.ngn(50))
 
         val nextBaseStake = step.baseStakeNgn?.let {
             MoneyMath.ngn(it).max(MoneyMath.ngn(10)).min(maxSafeBaseStake)
         } ?: strategy.baseStake
-        val nextTargetOdds = step.targetOdds?.let {
+        val nextTargetOdds = (step.targetOdds ?: step.autoCashoutOdds)?.let {
             MoneyMath.ngn(it.coerceIn(LocalHardRiskValidator.MIN_TARGET_ODDS, LocalHardRiskValidator.MAX_TARGET_ODDS))
         } ?: strategy.targetOdds
-        val nextWaitBelowOdds = step.waitBelowOdds?.let {
+        val nextWaitBelowOdds = (step.waitBelowOdds ?: step.triggerThresholdOdds)?.let {
             MoneyMath.ngn(it.coerceIn(1.05, 5.0))
         } ?: strategy.waitBelowOdds
-        val nextConsecutive = (step.consecutiveRounds ?: step.waitBelowRounds)?.coerceIn(
+        val nextConsecutive = (step.consecutiveRounds ?: step.triggerConsecutiveRounds ?: step.waitBelowRounds)?.coerceIn(
             LocalHardRiskValidator.MIN_WAIT_ROUNDS,
             LocalHardRiskValidator.MAX_WAIT_ROUNDS
         ) ?: strategy.consecutiveRounds
@@ -382,7 +401,7 @@ class AutonomousMissionExecutor(
             LocalHardRiskValidator.MIN_COOLDOWN_ROUNDS,
             LocalHardRiskValidator.MAX_COOLDOWN_ROUNDS
         ) ?: strategy.lossCooldownRounds
-        val nextMaxSteps = step.maxSteps?.coerceIn(1, 10) ?: strategy.maxSteps
+        val nextMaxSteps = step.maxSteps?.coerceIn(1, orchConfig.maxStepsCeiling) ?: strategy.maxSteps
         val nextLossMultiplier = step.lossMultiplier?.let {
             MoneyMath.ngn(it.coerceIn(1.0, 3.5))
         } ?: strategy.lossMultiplier
@@ -972,6 +991,104 @@ class AutonomousMissionExecutor(
         }
     }
 
+    private suspend fun handleUpdateOrchestratorConfig(step: AutonomousStepDto): StepExecutionOutcome {
+        val current = engine.getOrInitOrchestratorConfig()
+        val proposedFleetSl = step.fleetDailyStopLossNgn?.let { MoneyMath.ngn(it) }
+        val proposal = localHardRiskValidator.checkOrchestratorCeilings(
+            config = current,
+            proposedFleetStopLoss = proposedFleetSl,
+            proposalSummary = step.reason.ifBlank { "AI proposed raising Fleet Daily Stop-Loss above ceiling" }
+        )
+        if (proposal != null || step.requiresCopilotConfirmation) {
+            proposal?.let { onCeilingProposal(it) }
+            return StepExecutionOutcome.PausedNeedsUser(
+                proposal?.summary ?: "Co-Pilot approval needed for orchestrator change"
+            )
+        }
+        val nextMode = step.arbitrationMode?.let { raw ->
+            runCatching { com.terbet.core.model.ArbitrationMode.valueOf(raw.trim().uppercase()) }.getOrNull()?.name
+        } ?: current.arbitrationMode
+        val updated = current.copy(
+            arbitrationMode = nextMode,
+            fleetDailyProfitTarget = step.fleetDailyTargetNgn?.let { MoneyMath.ngn(it).max(MoneyMath.ngn(100)) }
+                ?: current.fleetDailyProfitTarget,
+            fleetDailyStopLoss = proposedFleetSl?.min(current.maxFleetDailyStopLoss)?.max(MoneyMath.ngn(100))
+                ?: current.fleetDailyStopLoss,
+            maxConcurrentActiveTabs = step.maxConcurrentActiveTabs?.coerceIn(1, 6) ?: current.maxConcurrentActiveTabs,
+            maxConcurrentDeepLadders = step.maxConcurrentDeepLadders?.coerceIn(1, 6) ?: current.maxConcurrentDeepLadders
+        )
+        engine.updateOrchestratorConfig(updated)
+        onEnqueueCloudSync()
+        return StepExecutionOutcome.Success(
+            "Updated Fleet Orchestrator (${updated.arbitrationMode} • Target ${MoneyMath.formatNaira(updated.fleetDailyProfitTarget)})"
+        )
+    }
+
+    private suspend fun handleUpdateTabStrategyOverride(step: AutonomousStepDto): StepExecutionOutcome {
+        val targetTabId = step.tabId ?: lastContext.tabId
+            ?: return StepExecutionOutcome.Failed("Missing tab_id for strategy override")
+        val current = engine.getOrInitOrchestratorConfig()
+        val proposal = localHardRiskValidator.checkOrchestratorCeilings(
+            config = current,
+            proposedMaxSteps = step.maxSteps,
+            proposedBaseStake = step.baseStakeNgn?.let { MoneyMath.ngn(it) },
+            proposalSummary = step.reason.ifBlank { "AI proposed exceeding configured strategy ceiling on tab" }
+        )
+        if (proposal != null || step.requiresCopilotConfirmation) {
+            proposal?.let { onCeilingProposal(it) }
+            return StepExecutionOutcome.PausedNeedsUser(
+                proposal?.summary ?: "Co-Pilot approval needed for tab strategy override"
+            )
+        }
+        val outcome = engine.applyLiveTabStrategyEdit(
+            tabId = targetTabId,
+            baseStake = step.baseStakeNgn?.let { MoneyMath.ngn(it) },
+            targetOdds = (step.targetOdds ?: step.autoCashoutOdds)?.let { MoneyMath.ngn(it) },
+            maxSteps = step.maxSteps?.coerceAtMost(current.maxStepsCeiling),
+            coldPauseEnabled = step.coldPauseEnabled,
+            sliceTarget = step.dailyProfitSliceTargetNgn?.let { MoneyMath.ngn(it) }
+        )
+        onEnqueueCloudSync()
+        val msg = when (outcome) {
+            is com.terbet.strategy.engine.LiveEditOutcome.AppliedImmediately -> outcome.summary
+            is com.terbet.strategy.engine.LiveEditOutcome.QueuedForNextCycle -> outcome.summary
+            is com.terbet.strategy.engine.LiveEditOutcome.DeferredUntilRoundSettles -> outcome.summary
+        }
+        return StepExecutionOutcome.Success(msg)
+    }
+
+    private suspend fun handleUpdateAccountSlice(step: AutonomousStepDto): StepExecutionOutcome {
+        val targetTabId = step.tabId ?: lastContext.tabId
+            ?: return StepExecutionOutcome.Failed("Missing tab_id for slice update")
+        val current = engine.getOrInitOrchestratorConfig()
+        val proposedSl = step.accountDailyStopLossNgn?.let { MoneyMath.ngn(it) }
+        val proposal = localHardRiskValidator.checkOrchestratorCeilings(
+            config = current,
+            proposedAccountStopLoss = proposedSl,
+            proposalSummary = step.reason.ifBlank { "AI proposed raising Account Daily Stop-Loss above ceiling" }
+        )
+        if (proposal != null) {
+            onCeilingProposal(proposal)
+            return StepExecutionOutcome.PausedNeedsUser(proposal.summary)
+        }
+        val msg = engine.updateAccountSlice(
+            tabId = targetTabId,
+            sliceTarget = step.dailyProfitSliceTargetNgn?.let { MoneyMath.ngn(it) },
+            accountDailyStopLoss = proposedSl,
+            unlockSlice = step.unlockSlice == true
+        )
+        onEnqueueCloudSync()
+        return StepExecutionOutcome.Success(msg)
+    }
+
+    private suspend fun handleControlTabLifecycle(step: AutonomousStepDto): StepExecutionOutcome {
+        val targetTabId = step.tabId ?: lastContext.tabId
+            ?: return StepExecutionOutcome.Failed("Missing tab_id for tab lifecycle control")
+        val action = step.lifecycleAction ?: "PAUSE"
+        val msg = engine.controlTabLifecycle(targetTabId, action)
+        return StepExecutionOutcome.Success(msg)
+    }
+
     private suspend fun resolveStrategy(requestedId: String?): StrategyEntity? {
         val all = database.strategyDao().observeAllStrategies().first()
         if (all.isEmpty()) return null
@@ -1149,6 +1266,10 @@ class AutonomousMissionExecutor(
                 "START_AUTOPILOT" -> "Prepare game UI & arm Autopilot"
                 "MONITOR_SESSION" -> "Monitor live session to Target / Stop-Loss"
                 "STOP_AUTOPILOT" -> "Pause Autopilot"
+                "UPDATE_ORCHESTRATOR_CONFIG" -> "Update Fleet Orchestrator (${step.arbitrationMode ?: "Settings"})"
+                "UPDATE_TAB_STRATEGY_OVERRIDE" -> "Tune Tab Strategy Override"
+                "UPDATE_ACCOUNT_SLICE" -> "Update Account Slice & Stop-Loss"
+                "CONTROL_TAB_LIFECYCLE" -> "Tab Action: ${step.lifecycleAction ?: "Control"}"
                 "SWITCH_TAB" -> "Switch active game tab"
                 "ASSIGN_STRATEGY" -> "Assign strategy ${step.strategyId.orEmpty()}"
                 "ADJUST_PARAMS" -> "Tune live strategy parameters"

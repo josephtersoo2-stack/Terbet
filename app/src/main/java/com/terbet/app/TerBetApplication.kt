@@ -46,6 +46,7 @@ import com.terbet.strategy.autopilot.HardRiskValidator
 import com.terbet.strategy.autopilot.LlmOrchestrator
 import com.terbet.strategy.autopilot.LocalHardRiskValidator
 import com.terbet.strategy.autopilot.RuleBasedOrchestrator
+import com.terbet.strategy.engine.MultiTabOrchestrator
 import com.terbet.strategy.engine.ProgressionCalculator
 import com.terbet.strategy.engine.StrategyEngineManager
 import com.terbet.strategy.engine.TriggerEvaluator
@@ -128,6 +129,13 @@ class TerBetAppContainer(private val application: Application) {
         CloudRepository(database, preferencesRepository, tokenVault)
     }
 
+    val multiTabOrchestrator: MultiTabOrchestrator by lazy {
+        MultiTabOrchestrator(
+            database = database,
+            progressionCalculator = progressionCalculator
+        )
+    }
+
     val remoteCommandExecutor: RemoteCommandExecutor by lazy {
         RemoteCommandExecutor(
             appContext = application,
@@ -139,6 +147,14 @@ class TerBetAppContainer(private val application: Application) {
             attachHooks(object : RemoteCommandHooks {
                 override suspend fun pauseAllTabs(reason: String) {
                     strategyEngineManager.onAllBotsPaused(tabManager.getOpenTabIds().toList())
+                }
+
+                override suspend fun pauseSingleTab(tabId: String, reason: String) {
+                    strategyEngineManager.pauseSingleTabRemote(tabId, reason)
+                }
+
+                override suspend fun resetTabStep(tabId: String, reason: String) {
+                    strategyEngineManager.resetTabStepRemote(tabId, reason)
                 }
 
                 override suspend fun emergencyStopAll(reason: String) {
@@ -201,6 +217,9 @@ class TerBetAppContainer(private val application: Application) {
                         tabManager.loadUrl(tabId, url)
                     }
                 }
+            },
+            foregroundVisionLock = { tabId, block ->
+                multiTabOrchestrator.withForegroundVisionLock(tabId, block)
             }
         )
     }
@@ -248,7 +267,8 @@ class TerBetAppContainer(private val application: Application) {
             gameTemperatureScorer = gameTemperatureScorer,
             agentDecisionScheduler = agentDecisionScheduler,
             localHardRiskValidator = localHardRiskValidator,
-            calibratedGameUiFallback = calibratedGameUiFallback
+            calibratedGameUiFallback = calibratedGameUiFallback,
+            multiTabOrchestrator = multiTabOrchestrator
         )
     }
 }
@@ -281,6 +301,9 @@ class TerBetApplication : Application() {
                 container.targetPortfolioManager.ensureTimeframeRollover()
                 // Boot live Strategy Engine collector & TabHeartbeatWatchdog so GeckoView events are processed immediately
                 container.strategyEngineManager
+                container.tabManager.setOnSessionCrashRecovered { tabId, reloadUrl ->
+                    container.strategyEngineManager.onGeckoCrashRecovery(tabId, reloadUrl)
+                }
                 // Connect Ably real-time channel & refresh user/quota if already signed in
                 if (container.tokenVault.authState.value is AuthState.Authenticated) {
                     container.realtimeManager.connectIfAuthenticated()

@@ -6,6 +6,7 @@ import com.example.BuildConfig
 import com.terbet.adapter.OtaSelectorVerifier
 import com.terbet.adapter.OtaVerificationResult
 import com.terbet.core.database.OtaSelectorCacheEntity
+import com.terbet.core.database.OrchestratorConfigEntity
 import com.terbet.core.database.SportsbookSiteEntity
 import com.terbet.core.database.StrategyEntity
 import com.terbet.core.database.TargetEntity
@@ -436,9 +437,14 @@ class CloudRepository(
             } else {
                 emptyList()
             }
+            val unsyncedConfig = if (chunkIndex == 0) {
+                database.orchestratorConfigDao().getConfig()?.takeIf { it.syncedToCloud == 0 }
+            } else {
+                null
+            }
             val unsyncedLedger = database.ledgerDao().getUnsyncedBatch(LEDGER_CHUNK_SIZE)
 
-            if (unsyncedStrategies.isEmpty() && unsyncedTargets.isEmpty() && unsyncedLedger.isEmpty()) {
+            if (unsyncedStrategies.isEmpty() && unsyncedTargets.isEmpty() && unsyncedLedger.isEmpty() && unsyncedConfig == null) {
                 break
             }
 
@@ -451,9 +457,12 @@ class CloudRepository(
                         gameId = sp.gameId,
                         allocatedAmount = sp.allocatedAmount.toPlainString(),
                         currentAmount = sp.currentAmount.toPlainString(),
+                        referenceWallet = sp.referenceWallet.toPlainString(),
+                        accountDailyStopLoss = sp.accountDailyStopLoss.toPlainString(),
                         strategyId = sp.strategyId,
                         status = sp.status,
                         autoLockOnHit = sp.autoLockOnHit == 1,
+                        isSliceLocked = sp.isSliceLocked == 1,
                         updatedAt = sp.updatedAt
                     )
                 }
@@ -465,6 +474,10 @@ class CloudRepository(
                         id = s.id,
                         name = s.name,
                         strategyType = s.type,
+                        progressionMode = s.progressionMode,
+                        betPanelIndex = s.betPanelIndex,
+                        coldPauseEnabled = s.coldPauseEnabled == 1,
+                        coldPauseAfterStep = s.coldPauseAfterStep,
                         configJson = encodeStrategyConfigObject(s),
                         isDeleted = false,
                         updatedAt = s.updatedAt
@@ -473,10 +486,15 @@ class CloudRepository(
                 targets = unsyncedTargets.map { rel ->
                     SyncTargetDto(
                         id = rel.target.id,
+                        title = rel.target.title,
                         timeframe = rel.target.timeframe,
                         targetAmount = rel.target.targetAmount.toPlainString(),
                         currentAmount = rel.target.currentAmount.toPlainString(),
                         globalStopLoss = rel.target.globalStopLoss.toPlainString(),
+                        sliceLockEnabled = rel.target.sliceLockEnabled == 1,
+                        rebalanceOnAccountStop = rel.target.rebalanceOnAccountStop == 1,
+                        sessionPacingEnabled = rel.target.sessionPacingEnabled == 1,
+                        interSessionCooldownMinutes = rel.target.interSessionCooldownMinutes,
                         startTime = rel.target.startTime,
                         endTime = rel.target.endTime,
                         status = rel.target.status,
@@ -503,7 +521,8 @@ class CloudRepository(
                         balanceAfter = l.balanceAfter.toPlainString(),
                         martingaleStep = l.martingaleStep
                     )
-                }
+                },
+                orchestratorConfig = unsyncedConfig?.let { encodeOrchestratorConfigDto(it) }
             )
 
             val batchResult = postAuthenticated(
@@ -524,6 +543,7 @@ class CloudRepository(
                 if (syncedStrats.isNotEmpty()) database.strategyDao().markSynced(syncedStrats)
                 if (syncedTargets.isNotEmpty()) database.targetDao().markTargetsSynced(syncedTargets)
                 if (syncedLedgers.isNotEmpty()) database.ledgerDao().markSynced(syncedLedgers)
+                if (unsyncedConfig != null) database.orchestratorConfigDao().markSynced()
             }
 
             syncedStrategiesCount += syncedStrats.size
@@ -610,6 +630,13 @@ class CloudRepository(
                         stopLoss = MoneyMath.safeParseNgn(cfg.str("stopLoss", "3000"), MoneyMath.ngn(3000)),
                         customLadderJson = cfg.optStr("customLadderJson"),
                         extraConfigJson = cfg.optStr("extraConfigJson"),
+                        progressionMode = dto.progressionMode,
+                        betPanelIndex = dto.betPanelIndex.coerceIn(1, 3),
+                        coldPauseEnabled = if (dto.coldPauseEnabled) 1 else 0,
+                        coldPauseAfterStep = dto.coldPauseAfterStep.coerceIn(1, 10),
+                        maxSingleBetCap = MoneyMath.safeParseNgn(cfg.str("maxSingleBetCap", "15000.00"), MoneyMath.ngn(15000)),
+                        maxSequenceRiskPctWallet = MoneyMath.safeParseNgn(cfg.str("maxSequenceRiskPctWallet", "40.00"), MoneyMath.ngn(40)),
+                        onMaxStepLossAction = cfg.str("onMaxStepLossAction", "STOP_AND_ALERT"),
                         isTemplate = cfg.int("isTemplate", local?.isTemplate ?: 0),
                         syncedToCloud = 1,
                         updatedAt = dto.updatedAt
@@ -625,12 +652,16 @@ class CloudRepository(
                 if (local == null || dto.updatedAt > local.updatedAt) {
                     val targetEntity = TargetEntity(
                         id = dto.id,
-                        title = local?.title ?: "${dto.timeframe.lowercase().replaceFirstChar { it.uppercase() }} Target",
+                        title = dto.title.ifBlank { local?.title ?: "${dto.timeframe.lowercase().replaceFirstChar { it.uppercase() }} Target" },
                         timeframe = dto.timeframe,
                         strategyId = local?.strategyId ?: fallbackStrategyId,
-                        targetAmount = MoneyMath.safeParseNgn(dto.targetAmount, MoneyMath.ngn(10000)),
+                        targetAmount = MoneyMath.safeParseNgn(dto.targetAmount, MoneyMath.ngn(5000)),
                         currentAmount = MoneyMath.safeParseNgn(dto.currentAmount, MoneyMath.ZERO),
                         globalStopLoss = MoneyMath.safeParseNgn(dto.globalStopLoss, prefs.globalDailyStopLossNgn),
+                        sliceLockEnabled = if (dto.sliceLockEnabled) 1 else 0,
+                        rebalanceOnAccountStop = if (dto.rebalanceOnAccountStop) 1 else 0,
+                        sessionPacingEnabled = if (dto.sessionPacingEnabled) 1 else 0,
+                        interSessionCooldownMinutes = dto.interSessionCooldownMinutes,
                         startTime = dto.startTime,
                         endTime = dto.endTime,
                         status = dto.status,
@@ -649,17 +680,27 @@ class CloudRepository(
                             targetId = dto.id,
                             providerId = sp.providerId,
                             gameId = sp.gameId,
-                            allocatedAmount = MoneyMath.safeParseNgn(sp.allocatedAmount, MoneyMath.ngn(2500)),
+                            allocatedAmount = MoneyMath.safeParseNgn(sp.allocatedAmount, MoneyMath.ngn(1700)),
                             currentAmount = MoneyMath.safeParseNgn(sp.currentAmount, MoneyMath.ZERO),
+                            referenceWallet = MoneyMath.safeParseNgn(sp.referenceWallet, MoneyMath.ngn(50000)),
+                            accountDailyStopLoss = MoneyMath.safeParseNgn(sp.accountDailyStopLoss, MoneyMath.ngn(18500)),
                             strategyId = verifiedStrat,
                             status = sp.status,
                             autoLockOnHit = if (sp.autoLockOnHit) 1 else 0,
+                            isSliceLocked = if (sp.isSliceLocked) 1 else 0,
                             updatedAt = sp.updatedAt
                         )
                     }
 
                     database.targetDao().insertTargetWithSplits(targetEntity, splitEntities)
                     restoredTargets += 1
+                }
+            }
+
+            parsed.orchestratorConfig?.let { remoteCfg ->
+                val localCfg = database.orchestratorConfigDao().getConfig()
+                if (localCfg == null || remoteCfg.updatedAtMs >= localCfg.updatedAtMs) {
+                    database.orchestratorConfigDao().upsert(decodeOrchestratorConfigDto(remoteCfg))
                 }
             }
         }
@@ -962,7 +1003,92 @@ class CloudRepository(
         put("stopLoss", JsonPrimitive(s.stopLoss.toPlainString()))
         if (!s.customLadderJson.isNullOrBlank()) put("customLadderJson", JsonPrimitive(s.customLadderJson))
         if (!s.extraConfigJson.isNullOrBlank()) put("extraConfigJson", JsonPrimitive(s.extraConfigJson))
+        put("progressionMode", JsonPrimitive(s.progressionMode))
+        put("betPanelIndex", JsonPrimitive(s.betPanelIndex))
+        put("coldPauseEnabled", JsonPrimitive(s.coldPauseEnabled))
+        put("coldPauseAfterStep", JsonPrimitive(s.coldPauseAfterStep))
+        put("maxSingleBetCap", JsonPrimitive(s.maxSingleBetCap.toPlainString()))
+        put("maxSequenceRiskPctWallet", JsonPrimitive(s.maxSequenceRiskPctWallet.toPlainString()))
+        put("onMaxStepLossAction", JsonPrimitive(s.onMaxStepLossAction))
         put("isTemplate", JsonPrimitive(s.isTemplate))
+    }
+
+    fun encodeOrchestratorConfigDto(cfg: OrchestratorConfigEntity): OrchestratorConfigDto {
+        val splitsList = runCatching {
+            val elem = json.parseToJsonElement(cfg.sessionPacingSplitsJson)
+            if (elem is JsonArray) elem.mapNotNull { it as? JsonObject } else emptyList()
+        }.getOrDefault(emptyList())
+
+        return OrchestratorConfigDto(
+            arbitrationMode = cfg.arbitrationMode,
+            maxConcurrentActiveTabs = cfg.maxConcurrentActiveTabs,
+            deepLadderSafetyEnabled = cfg.deepLadderSafetyEnabled == 1,
+            maxConcurrentDeepLadders = cfg.maxConcurrentDeepLadders,
+            deepLadderStepThreshold = cfg.deepLadderStepThreshold,
+            dispatchJitterMinMs = cfg.dispatchJitterMinMs,
+            dispatchJitterMaxMs = cfg.dispatchJitterMaxMs,
+            signalExpiryRounds = cfg.signalExpiryRounds,
+            fleetDailyProfitTarget = cfg.fleetDailyProfitTarget.toPlainString(),
+            fleetDailyStopLoss = cfg.fleetDailyStopLoss.toPlainString(),
+            sliceLockEnabled = cfg.sliceLockEnabled == 1,
+            rebalanceOnAccountStop = cfg.rebalanceOnAccountStop == 1,
+            sessionPacingEnabled = cfg.sessionPacingEnabled == 1,
+            sessionPacingSplitsJson = splitsList,
+            interSessionCooldownMinutes = cfg.interSessionCooldownMinutes,
+            maxStepsCeiling = cfg.maxStepsCeiling,
+            maxBaseStake = cfg.maxBaseStake.toPlainString(),
+            maxAccountDailyStopLoss = cfg.maxAccountDailyStopLoss.toPlainString(),
+            maxFleetDailyStopLoss = cfg.maxFleetDailyStopLoss.toPlainString(),
+            maxSingleBetCap = cfg.maxSingleBetCap?.toPlainString(),
+            updatedAtMs = cfg.updatedAtMs
+        )
+    }
+
+    fun decodeOrchestratorConfigDto(dto: OrchestratorConfigDto): OrchestratorConfigEntity {
+        val splitsStr = if (dto.sessionPacingSplitsJson.isNotEmpty()) {
+            json.encodeToString(JsonArray(dto.sessionPacingSplitsJson))
+        } else {
+            """[{"sessionIndex":1,"targetProfitNgn":1500},{"sessionIndex":2,"targetProfitNgn":1500},{"sessionIndex":3,"targetProfitNgn":2000}]"""
+        }
+        return OrchestratorConfigEntity(
+            id = "default",
+            arbitrationMode = dto.arbitrationMode,
+            maxConcurrentActiveTabs = dto.maxConcurrentActiveTabs.coerceIn(1, 6),
+            deepLadderSafetyEnabled = if (dto.deepLadderSafetyEnabled) 1 else 0,
+            maxConcurrentDeepLadders = dto.maxConcurrentDeepLadders.coerceIn(1, 6),
+            deepLadderStepThreshold = dto.deepLadderStepThreshold.coerceIn(2, 10),
+            dispatchJitterMinMs = dto.dispatchJitterMinMs.coerceIn(0, 500),
+            dispatchJitterMaxMs = dto.dispatchJitterMaxMs.coerceIn(50, 1500),
+            signalExpiryRounds = dto.signalExpiryRounds.coerceIn(1, 3),
+            fleetDailyProfitTarget = MoneyMath.safeParseNgn(dto.fleetDailyProfitTarget, MoneyMath.ngn(5000)),
+            fleetDailyStopLoss = MoneyMath.safeParseNgn(dto.fleetDailyStopLoss, MoneyMath.ngn(37000)),
+            sliceLockEnabled = if (dto.sliceLockEnabled) 1 else 0,
+            rebalanceOnAccountStop = if (dto.rebalanceOnAccountStop) 1 else 0,
+            sessionPacingEnabled = if (dto.sessionPacingEnabled) 1 else 0,
+            sessionPacingSplitsJson = splitsStr,
+            interSessionCooldownMinutes = dto.interSessionCooldownMinutes.coerceIn(1, 720),
+            maxStepsCeiling = dto.maxStepsCeiling.coerceIn(1, 10),
+            maxBaseStake = MoneyMath.safeParseNgn(dto.maxBaseStake, MoneyMath.ngn(200)),
+            maxAccountDailyStopLoss = MoneyMath.safeParseNgn(dto.maxAccountDailyStopLoss, MoneyMath.ngn(18500)),
+            maxFleetDailyStopLoss = MoneyMath.safeParseNgn(dto.maxFleetDailyStopLoss, MoneyMath.ngn(37000)),
+            maxSingleBetCap = dto.maxSingleBetCap?.let { MoneyMath.safeParseNgn(it, MoneyMath.ngn(15000)) },
+            syncedToCloud = 1,
+            updatedAtMs = dto.updatedAtMs
+        )
+    }
+
+    suspend fun pushOrchestratorConfig(cfg: OrchestratorConfigEntity): Result<OrchestratorConfigDto> = withContext(Dispatchers.IO) {
+        if (tokenVault.getAccessToken().isNullOrBlank()) {
+            return@withContext Result.failure(IllegalStateException("Not authenticated"))
+        }
+        val baseUrl = resolveBaseUrl()
+        val dto = encodeOrchestratorConfigDto(cfg)
+        val raw = putAuthenticated("${baseUrl}orchestrator/config/", json.encodeToString(dto))
+            .getOrElse { return@withContext Result.failure(it) }
+        val saved = runCatching { json.decodeFromString<OrchestratorConfigDto>(raw) }
+            .getOrElse { return@withContext Result.failure(it) }
+        database.orchestratorConfigDao().markSynced()
+        Result.success(saved)
     }
 
     private fun JsonObject.str(key: String, default: String): String {
@@ -1004,6 +1130,23 @@ class CloudRepository(
         val request = Request.Builder()
             .url(url)
             .post(bodyJson.toRequestBody(jsonMediaType))
+            .header("Authorization", "Bearer $token")
+            .header("X-Device-UUID", deviceUuid)
+            .build()
+        return executeRequest(client, request)
+    }
+
+    private suspend fun putAuthenticated(
+        url: String,
+        bodyJson: String,
+        client: OkHttpClient = authenticatedClient
+    ): Result<String> {
+        val token = tokenVault.getAccessToken()
+            ?: return Result.failure(IllegalStateException("Not authenticated"))
+        val deviceUuid = getDeviceUuid()
+        val request = Request.Builder()
+            .url(url)
+            .put(bodyJson.toRequestBody(jsonMediaType))
             .header("Authorization", "Bearer $token")
             .header("X-Device-UUID", deviceUuid)
             .build()

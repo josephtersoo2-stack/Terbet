@@ -174,7 +174,8 @@ class HybridLobbyNavigator(
     private val navOrderOverridesProvider: suspend () -> Map<String, List<LobbyNavStrategy>> = { emptyMap() },
     private val tabPageController: TabPageController? = null,
     private val pace: HumanPaceConfig = HumanPaceConfig.NATURAL_HUMAN,
-    private val nowProvider: () -> Long = { System.currentTimeMillis() }
+    private val nowProvider: () -> Long = { System.currentTimeMillis() },
+    private val foregroundVisionLock: suspend (tabId: String, block: suspend () -> VisionNavResult) -> VisionNavResult = { _, block -> block() }
 ) {
 
     private val _bannerState = MutableStateFlow<VisionNavBannerState?>(null)
@@ -271,7 +272,7 @@ class HybridLobbyNavigator(
         lobbyUrl: String,
         preferredCrashGames: List<String> = DEFAULT_PRIORITY_GAME_IDS,
         customNavOrderOverrides: Map<String, List<LobbyNavStrategy>>? = null
-    ): VisionNavResult {
+    ): VisionNavResult = foregroundVisionLock(tabId) {
         val effectiveOverrides = customNavOrderOverrides ?: navOrderOverridesProvider()
         var liveUrl = tabPageController?.getCurrentUrl(tabId)?.takeIf { it.isNotBlank() } ?: lobbyUrl
         val playbook = ProviderPlaybookRegistry.resolvePlaybook(
@@ -347,7 +348,7 @@ class HybridLobbyNavigator(
                                     fingerprintStore.incrementSuccess(providerId, firstResultAnchor.gameId, nowProvider())
                                     _bannerState.value = null
                                     runCatching { Log.i(TAG, "Calibrated Search-First entered $exactQuery on $providerId") }
-                                    return VisionNavResult.Success(
+                                    return@foregroundVisionLock VisionNavResult.Success(
                                         usedVision = false,
                                         iframeUrl = attachedUrl,
                                         selectedGameName = exactQuery
@@ -407,7 +408,7 @@ class HybridLobbyNavigator(
                             fingerprintStore.incrementSuccess(providerId, candidateId, nowProvider())
                             _bannerState.value = null
                             runCatching { Log.i(TAG, "Direct calibrated shortcut attached $candidateId on $providerId") }
-                            return VisionNavResult.Success(
+                            return@foregroundVisionLock VisionNavResult.Success(
                                 usedVision = false,
                                 iframeUrl = attachedUrl,
                                 selectedGameName = candidateTitle
@@ -457,7 +458,7 @@ class HybridLobbyNavigator(
                                 )
                             }
                             _bannerState.value = null
-                            return VisionNavResult.Success(
+                            return@foregroundVisionLock VisionNavResult.Success(
                                 usedVision = false,
                                 iframeUrl = domOutcome.iframeDetected.iframeUrl,
                                 selectedGameName = finalGameName
@@ -485,9 +486,9 @@ class HybridLobbyNavigator(
                     when (visionOutcome) {
                         is VisionNavResult.Success -> {
                             delay(pace.afterGameEnteredSettleMs)
-                            return visionOutcome
+                            return@foregroundVisionLock visionOutcome
                         }
-                        is VisionNavResult.NeedsUserIntervention -> return visionOutcome
+                        is VisionNavResult.NeedsUserIntervention -> return@foregroundVisionLock visionOutcome
                         is VisionNavResult.Failed -> {
                             lastFailureReason = visionOutcome.reason
                             runCatching { Log.w(TAG, "Gemini Vision failed (${visionOutcome.reason}); continuing to next fallback") }
@@ -501,7 +502,7 @@ class HybridLobbyNavigator(
             playbook.orderedStrategies.joinToString(" → ") { it.shortLabel }
         }
         val detail = lastFailureReason?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
-        return fail(tabId, "Could not enter $displayTarget on ${playbook.displayName} via $modesSummary$detail.")
+        fail(tabId, "Could not enter $displayTarget on ${playbook.displayName} via $modesSummary$detail.")
     }
 
     /**

@@ -79,3 +79,65 @@ enum class OrchestratorMode(val label: String) {
     RULE_BASED("Rule-Based"),
     LLM_AGENT("LLM AI Agent")
 }
+
+@Serializable
+enum class ArbitrationMode(val label: String, val shortLabel: String) {
+    PARALLEL_PER_WALLET("Parallel Per Wallet", "Parallel"),
+    HYBRID_STEP_HANDOVER("Hybrid Step Handover", "Hybrid"),
+    STRICT_SINGLE_MUTEX("Strict Single Mutex", "Single")
+}
+
+@Serializable
+enum class TabExecutionState(val label: String) {
+    IDLE("Idle"),
+    SCOUTING("Scouting"),
+    ACTIVE_CYCLE("Active Cycle"),
+    PARKED_COOLOFF("Parked Cooloff"),
+    READY_TO_RESUME("Ready to Resume"),
+    SLICE_LOCKED("Slice Locked"),
+    STOP_LOSS_HALTED("Stop-Loss Halted"),
+    DOM_ERROR("DOM Error")
+}
+
+@Serializable
+enum class ProgressionMode(val label: String) {
+    UNIFORM_MULTIPLIER("Uniform Multiplier"),
+    BREAK_EVEN_EXACT("Break-Even Exact"),
+    ASYMMETRIC_SPLIT("Asymmetric Split"),
+    CUSTOM_STEP_TABLE("Custom Step Table")
+}
+
+@Serializable
+enum class ColdResumeMode(val label: String) {
+    CONSECUTIVE_CLEARS("Consecutive Clears"),
+    COOLDOWN_ROUNDS("Cooldown Rounds"),
+    COOLDOWN_MINUTES("Cooldown Minutes"),
+    MANUAL_ONLY("Manual Resume Only")
+}
+
+@Serializable
+enum class ColdResumeStepPolicy(val label: String) {
+    RESUME_NEXT_STEP("Resume Next Step"),
+    RESET_TO_BASE("Reset to Step 1"),
+    DEFER_TO_AI_AGENT("Ask AI Co-Pilot")
+}
+
+@Serializable
+enum class MaxStepLossAction(val label: String) {
+    STOP_AND_ALERT("Stop Tab & Alert"),
+    PARK_FOR_COOLDOWN("Park for Cooldown"),
+    RESET_TO_STEP_1("Reset to Step 1")
+}
+
+@Serializable
+enum class TabLifecycleAction {
+    PAUSE_TAB,
+    RESUME_TAB,
+    RESET_STEP,
+    ADJUST_STEP,
+    SWAP_STRATEGY,
+    UNLOCK_SLICE,
+    FORCE_FLEET_PAUSE,
+    EMERGENCY_STOP
+}
+

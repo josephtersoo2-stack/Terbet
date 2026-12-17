@@ -96,6 +96,14 @@
       ".bet-control:nth-of-type(2) input[type='number']",
       ".bet-block:nth-of-type(2) input"
     ],
+    panel3Stake: [
+      "#panel3-stake",
+      "input[data-testid='bet-input-3']",
+      "app-bet-control:nth-of-type(3) input",
+      ".bet-control:nth-of-type(3) input[type='text']",
+      ".bet-control:nth-of-type(3) input[type='number']",
+      ".bet-block:nth-of-type(3) input"
+    ],
     panel1BetBtn: [
       "#panel1-bet-btn",
       "button[data-testid='bet-btn-1']",
@@ -115,6 +123,14 @@
       ".bet-control:nth-of-type(2) button[class*='bet']",
       ".bet-block:nth-of-type(2) button.bet"
     ],
+    panel3BetBtn: [
+      "#panel3-bet-btn",
+      "button[data-testid='bet-btn-3']",
+      "app-bet-control:nth-of-type(3) button.bet",
+      ".bet-control:nth-of-type(3) button.bet",
+      ".bet-control:nth-of-type(3) button[class*='bet']",
+      ".bet-block:nth-of-type(3) button.bet"
+    ],
     panel1CashoutBtn: [
       "#panel1-cashout-btn",
       "button[data-testid='cashout-btn-1']",
@@ -131,6 +147,13 @@
       ".bet-control:nth-of-type(2) button.cashout",
       ".bet-control:nth-of-type(2) button[class*='cashout']"
     ],
+    panel3CashoutBtn: [
+      "#panel3-cashout-btn",
+      "button[data-testid='cashout-btn-3']",
+      "app-bet-control:nth-of-type(3) button.cashout",
+      ".bet-control:nth-of-type(3) button.cashout",
+      ".bet-control:nth-of-type(3) button[class*='cashout']"
+    ],
     panel1AutoCashoutToggle: [
       "#panel1-autocashout-toggle",
       "app-bet-control:nth-of-type(1) input[type='checkbox']",
@@ -142,6 +165,12 @@
       "app-bet-control:nth-of-type(2) input[type='checkbox']",
       ".bet-control:nth-of-type(2) input[type='checkbox']",
       ".bet-control:nth-of-type(2) [class*='auto-cashout'] [class*='toggle']"
+    ],
+    panel3AutoCashoutToggle: [
+      "#panel3-autocashout-toggle",
+      "app-bet-control:nth-of-type(3) input[type='checkbox']",
+      ".bet-control:nth-of-type(3) input[type='checkbox']",
+      ".bet-control:nth-of-type(3) [class*='auto-cashout'] [class*='toggle']"
     ],
     panel1AutoCashoutInput: [
       "#panel1-autocashout",
@@ -155,6 +184,11 @@
       "app-bet-control:nth-of-type(2) input[class*='auto']",
       ".bet-control:nth-of-type(2) input[class*='auto']"
     ],
+    panel3AutoCashoutInput: [
+      "#panel3-autocashout",
+      "app-bet-control:nth-of-type(3) input[class*='auto']",
+      ".bet-control:nth-of-type(3) input[class*='auto']"
+    ],
     oneTapModal: [
       ".one-tap-modal",
       "[data-testid='one-tap-modal']"
@@ -166,6 +200,11 @@
       "button[class*='confirm']"
     ]
   };
+
+  function panelKey(panel, suffix) {
+    const p = (panel === 2 || panel === 3) ? panel : 1;
+    return `panel${p}${suffix}`;
+  }
 
   function normalizeOtaSelectors(raw) {
     if (!raw || typeof raw !== "object") return null;
@@ -198,6 +237,11 @@
     assign("panel2CashoutBtn", raw.panel2CashoutBtn);
     assign("panel2AutoCashoutInput", raw.panel2AutoCashoutInput);
     assign("panel2AutoCashoutToggle", raw.panel2AutoCashoutToggle);
+    assign("panel3Stake", raw.panel3Stake);
+    assign("panel3BetBtn", raw.panel3BetBtn);
+    assign("panel3CashoutBtn", raw.panel3CashoutBtn);
+    assign("panel3AutoCashoutInput", raw.panel3AutoCashoutInput);
+    assign("panel3AutoCashoutToggle", raw.panel3AutoCashoutToggle);
 
     if (raw.p1 && typeof raw.p1 === "object") {
       assign("panel1Stake", raw.p1.stakeInput);
@@ -212,6 +256,13 @@
       assign("panel2CashoutBtn", raw.p2.cashoutBtn);
       assign("panel2AutoCashoutToggle", raw.p2.autoCashoutToggle);
       assign("panel2AutoCashoutInput", raw.p2.autoCashoutInput);
+    }
+    if (raw.p3 && typeof raw.p3 === "object") {
+      assign("panel3Stake", raw.p3.stakeInput);
+      assign("panel3BetBtn", raw.p3.betBtn);
+      assign("panel3CashoutBtn", raw.p3.cashoutBtn);
+      assign("panel3AutoCashoutToggle", raw.p3.autoCashoutToggle);
+      assign("panel3AutoCashoutInput", raw.p3.autoCashoutInput);
     }
 
     return out;
@@ -471,7 +522,7 @@
    * Heuristic fallback for Bet button inside crash-game frames (e.g. Spribe Aviator green "Bet 10.00 NGN" button).
    */
   function findBetButtonHeuristic(panel) {
-    const direct = queryFirst(panel === 2 ? "panel2BetBtn" : "panel1BetBtn");
+    const direct = queryFirst(panelKey(panel, "BetBtn"));
     if (direct) return direct;
     try {
       const btns = Array.from(document.querySelectorAll("button")).filter((b) => {
@@ -480,14 +531,15 @@
         return txt === "bet" || txt.startsWith("bet ") || txt.includes("place bet");
       });
       if (btns.length > 0) {
-        return panel === 2 && btns.length > 1 ? btns[1] : btns[0];
+        const idx = Math.min(Math.max(0, (panel || 1) - 1), btns.length - 1);
+        return btns[idx];
       }
     } catch (_) {}
     return null;
   }
 
   function findStakeInputHeuristic(panel) {
-    const direct = queryFirst(panel === 2 ? "panel2Stake" : "panel1Stake");
+    const direct = queryFirst(panelKey(panel, "Stake"));
     if (direct) return direct;
     try {
       const inputs = Array.from(document.querySelectorAll("input[type='text'], input[type='number'], input:not([type])")).filter((inp) => {
@@ -498,7 +550,8 @@
         return val !== null && val >= 1 && val <= 1000000;
       });
       if (inputs.length > 0) {
-        return panel === 2 && inputs.length > 1 ? inputs[1] : inputs[0];
+        const idx = Math.min(Math.max(0, (panel || 1) - 1), inputs.length - 1);
+        return inputs[idx];
       }
     } catch (_) {}
     return null;
@@ -1394,9 +1447,9 @@
   // HYBRID UNIVERSAL CRASH GAME UI CONTROLLER (Spribe Aviator + Inline + Heuristic)
   // =========================================================================
 
-  const panelActionBusy = { 1: false, 2: false };
-  const panelLastConfiguredOdds = { 1: null, 2: null };
-  const lastBetClickTsByPanel = { 1: 0, 2: 0 };
+  const panelActionBusy = { 1: false, 2: false, 3: false };
+  const panelLastConfiguredOdds = { 1: null, 2: null, 3: null };
+  const lastBetClickTsByPanel = { 1: 0, 2: 0, 3: 0 };
 
   function formatStakeForTyping(stakeVal) {
     const num = Number(stakeVal);
@@ -1725,7 +1778,8 @@
           return r.width >= 180 && r.height >= 90;
         });
         if (nodes.length > 0) {
-          return panel === 2 && nodes.length > 1 ? nodes[1] : nodes[0];
+          const idx = Math.min(Math.max(0, (panel || 1) - 1), nodes.length - 1);
+          return nodes[idx];
         }
       } catch (_) {}
     }
@@ -1847,13 +1901,13 @@
     const scope = root || document;
     const toggleEl =
       findLabeledToggleInPanel(scope, ["auto cash out", "auto cashout", "cash out"], ["auto bet"]) ||
-      queryFirst(panel === 2 ? "panel2AutoCashoutToggle" : "panel1AutoCashoutToggle");
+      queryFirst(panelKey(panel, "AutoCashoutToggle"));
 
     const autoBetToggleEl = findLabeledToggleInPanel(scope, ["auto bet", "autobet"], ["cash out", "cashout"]);
 
     let inputEl = null;
     // 1. Check direct OTA / default selectors inside panel scope
-    const otaKeys = getSelectors(panel === 2 ? "panel2AutoCashoutInput" : "panel1AutoCashoutInput");
+    const otaKeys = getSelectors(panelKey(panel, "AutoCashoutInput"));
     for (const sel of otaKeys) {
       try {
         const candidate = scope.querySelector(sel);
@@ -1907,7 +1961,7 @@
 
   function findStakeInputInPanel(root, panel) {
     const scope = root || document;
-    const selectors = getSelectors(panel === 2 ? "panel2Stake" : "panel1Stake");
+    const selectors = getSelectors(panelKey(panel, "Stake"));
     for (const sel of selectors) {
       try {
         const el = scope.querySelector(sel);
@@ -1927,7 +1981,7 @@
 
   function findBetButtonInPanel(root, panel) {
     const scope = root || document;
-    const selectors = getSelectors(panel === 2 ? "panel2BetBtn" : "panel1BetBtn");
+    const selectors = getSelectors(panelKey(panel, "BetBtn"));
     for (const sel of selectors) {
       try {
         const el = scope.querySelector(sel);
@@ -2300,7 +2354,8 @@
     const cmd = typeof rawMsg === "string" ? JSON.parse(rawMsg) : rawMsg;
     if (!cmd || !cmd.command) return;
 
-    const panel = cmd.panel === 2 ? 2 : 1;
+    const parsedPanel = Number(cmd.panel);
+    const panel = (parsedPanel === 2 || parsedPanel === 3) ? parsedPanel : 1;
 
     switch (cmd.command) {
       case "APPLY_OTA_SELECTORS": {
@@ -2347,7 +2402,7 @@
 
       case "CASH_OUT": {
         if (!detectedGame && !isCrashGameFrame()) return;
-        const cashoutBtn = queryFirst(panel === 2 ? "panel2CashoutBtn" : "panel1CashoutBtn");
+        const cashoutBtn = queryFirst(panelKey(panel, "CashoutBtn"));
         if (!cashoutBtn) return;
         const clicked = dispatchHumanClick(cashoutBtn);
         if (clicked) {
@@ -2832,11 +2887,37 @@
     return true;
   }
 
+  function isStrongLoginIdentifierInput(el) {
+    if (!isLoginIdentifierInput(el)) return false;
+    const type = String(el.type || "").toLowerCase();
+    if (type === "tel" || type === "email") return true;
+    const meta = [
+      el.name || "",
+      el.id || "",
+      el.placeholder || "",
+      el.getAttribute("aria-label") || "",
+      el.getAttribute("autocomplete") || ""
+    ].join(" ").toLowerCase();
+    if (/(user|phone|mobile|tel|email|account|login|identifier)/.test(meta)) return true;
+    const inAuthScope = Boolean(el.closest && el.closest('form, [class*="login"], [class*="auth"], [class*="signin"], [class*="modal"], [class*="dialog"], [role="dialog"]'));
+    const path = (window.location.pathname || "").toLowerCase();
+    const isAuthPath = /(login|signin|sign-in|auth|account)/.test(path);
+    return inAuthScope && isAuthPath;
+  }
+
   function findVisibleLoginFields(preferredEl) {
     const pwInputs = Array.from(document.querySelectorAll('input[type="password"]'))
       .filter((el) => !el.disabled && isElementVisible(el));
     if (pwInputs.length === 0) {
-      return { usernameInput: null, passwordInput: null };
+      // Support 2-step sportsbook logins (e.g. phone/email first -> Next -> password)
+      const step1Candidate = (preferredEl && isStrongLoginIdentifierInput(preferredEl))
+        ? preferredEl
+        : Array.from(document.querySelectorAll("input")).find((el) => isStrongLoginIdentifierInput(el)) || null;
+      return {
+        usernameInput: step1Candidate,
+        passwordInput: null,
+        isAuthStep1: Boolean(step1Candidate)
+      };
     }
     const preferredPw = preferredEl && preferredEl.tagName === "INPUT" &&
       String(preferredEl.type || "").toLowerCase() === "password" &&
@@ -2878,7 +2959,8 @@
     scored.sort((a, b) => b.score - a.score);
     return {
       usernameInput: scored.length > 0 ? scored[0].el : null,
-      passwordInput
+      passwordInput,
+      isAuthStep1: false
     };
   }
 
@@ -2898,7 +2980,7 @@
     const fields = findVisibleLoginFields(preferredEl);
     let username = fields.usernameInput ? String(fields.usernameInput.value || "").trim() : "";
     let password = fields.passwordInput ? String(fields.passwordInput.value || "") : "";
-    if ((!username || !password) && now - cachedTypedLogin.ts <= 12000 &&
+    if ((!username || !password) && now - cachedTypedLogin.ts <= 120000 &&
       cachedTypedLogin.domain === (window.location.hostname || "")) {
       username = username || cachedTypedLogin.username;
       password = password || cachedTypedLogin.password;
@@ -2920,14 +3002,13 @@
   }
 
   function installLoginFormWatchers() {
-    document.addEventListener("focusin", (ev) => {
-      const target = ev.target;
+    const notifyLoginFieldInteraction = (target) => {
       if (!target || target.tagName !== "INPUT") return;
       const fields = findVisibleLoginFields(target);
-      if (!fields.passwordInput) return;
+      if (!fields.passwordInput && !fields.isAuthStep1) return;
       if (target !== fields.passwordInput && target !== fields.usernameInput) return;
       const now = Date.now();
-      if (now - lastLoginFocusEmitAt < 1200) return;
+      if (now - lastLoginFocusEmitAt < 900) return;
       lastLoginFocusEmitAt = now;
       sendNative({
         type: "LOGIN_FORM_FOCUSED",
@@ -2938,19 +3019,24 @@
         currentUsername: fields.usernameInput ? String(fields.usernameInput.value || "").trim() : "",
         timestamp: now
       });
+    };
+
+    document.addEventListener("focusin", (ev) => {
+      notifyLoginFieldInteraction(ev.target);
     }, true);
 
     const captureTypedLogin = (ev) => {
       const target = ev.target;
       if (!target || target.tagName !== "INPUT") return;
       const fields = findVisibleLoginFields(target);
-      if (!fields.passwordInput) return;
+      if (!fields.passwordInput && !fields.isAuthStep1) return;
       const u = fields.usernameInput ? String(fields.usernameInput.value || "").trim() : "";
-      const p = String(fields.passwordInput.value || "");
-      if (u && p) {
+      const p = fields.passwordInput ? String(fields.passwordInput.value || "") : "";
+      const sameHost = cachedTypedLogin.domain === (window.location.hostname || "");
+      if (u || p) {
         cachedTypedLogin = {
-          username: u,
-          password: p,
+          username: u || (sameHost ? cachedTypedLogin.username : ""),
+          password: p || (sameHost ? cachedTypedLogin.password : ""),
           domain: window.location.hostname || "",
           ts: Date.now()
         };
@@ -2964,6 +3050,9 @@
     }, true);
 
     document.addEventListener("click", (ev) => {
+      if (ev.target && ev.target.tagName === "INPUT") {
+        notifyLoginFieldInteraction(ev.target);
+      }
       const clickable = ev.target && ev.target.closest
         ? ev.target.closest('button, input[type="submit"], a[role="button"], [role="button"]')
         : null;
@@ -2973,9 +3062,20 @@
         .trim()
         .toLowerCase();
       const isSubmitBtn = clickable.type === "submit" ||
-        /^(log\s*in|login|sign\s*in|submit|enter|continue)$/i.test(label);
+        /^(log\s*in|login|sign\s*in|submit|enter|continue|next)$/i.test(label);
       if (!isSubmitBtn) return;
       const fields = findVisibleLoginFields(clickable);
+      if (fields.isAuthStep1 && fields.usernameInput) {
+        const u = String(fields.usernameInput.value || "").trim();
+        if (u) {
+          cachedTypedLogin = {
+            username: u,
+            password: cachedTypedLogin.domain === (window.location.hostname || "") ? cachedTypedLogin.password : "",
+            domain: window.location.hostname || "",
+            ts: Date.now()
+          };
+        }
+      }
       if (fields.passwordInput) {
         emitLoginSubmittedIfReady(clickable);
       }

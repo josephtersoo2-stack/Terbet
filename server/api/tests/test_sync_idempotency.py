@@ -205,3 +205,129 @@ def test_ota_selector_and_exception_telemetry(api_client, make_subscriber):
     assert exc_resp.status_code == 201
     assert exc_resp.json()["ingested"] == 1
     assert SystemException.objects.filter(user=user, error_type="DOM_BREAK").count() == 1
+
+
+@pytest.mark.django_db
+def test_orchestrator_config_get_patch_and_jitter_validation(api_client, make_subscriber):
+    user, _ = make_subscriber("orch_cfg_user")
+    api_client.force_authenticate(user=user)
+
+    get_resp = api_client.get("/terbet-api/v1/orchestrator/config/")
+    assert get_resp.status_code == 200
+    body = get_resp.json()
+    assert body["arbitration_mode"] == "PARALLEL_PER_WALLET"
+    assert body["deep_ladder_safety_enabled"] is True
+    assert body["max_base_stake"] == "200.00"
+    assert body["max_steps_ceiling"] == 6
+
+    patch_resp = api_client.patch(
+        "/terbet-api/v1/orchestrator/config/",
+        {
+            "arbitration_mode": "HYBRID_STEP_HANDOVER",
+            "max_base_stake": "350.00",
+            "max_concurrent_deep_ladders": 3,
+            "session_pacing_enabled": True,
+            "session_pacing_splits_json": [{"label": "Morning", "target": "1500.00"}],
+        },
+        format="json",
+    )
+    assert patch_resp.status_code == 200
+    updated = patch_resp.json()
+    assert updated["arbitration_mode"] == "HYBRID_STEP_HANDOVER"
+    assert updated["max_base_stake"] == "350.00"
+    assert updated["max_concurrent_deep_ladders"] == 3
+    assert updated["session_pacing_enabled"] is True
+
+    bad_resp = api_client.patch(
+        "/terbet-api/v1/orchestrator/config/",
+        {"dispatch_jitter_min_ms": 400, "dispatch_jitter_max_ms": 100},
+        format="json",
+    )
+    assert bad_resp.status_code == 400
+    assert "dispatch_jitter_max_ms" in bad_resp.json()
+
+
+@pytest.mark.django_db
+def test_sync_batch_and_restore_persist_orchestrator_and_split_risk_fields(
+    api_client,
+    make_subscriber,
+):
+    user, _ = make_subscriber("orch_sync_user")
+    api_client.force_authenticate(user=user)
+
+    payload = {
+        "strategies": [
+            {
+                "id": "strat-custom-1",
+                "name": "Per-Step Ladder",
+                "strategy_type": "MARTINGALE",
+                "progression_mode": "PER_STEP_EXPLICIT",
+                "bet_panel_index": 2,
+                "cold_pause_enabled": True,
+                "cold_pause_after_step": 4,
+                "config_json": {"baseStake": "100.00"},
+                "is_deleted": False,
+                "updated_at": 1765000010000,
+            }
+        ],
+        "targets": [
+            {
+                "id": "target-fleet-1",
+                "title": "3-Wallet Fleet Daily",
+                "timeframe": "DAILY",
+                "target_amount": "5000.00",
+                "current_amount": "1700.00",
+                "global_stop_loss": "37000.00",
+                "slice_lock_enabled": True,
+                "rebalance_on_account_stop": False,
+                "session_pacing_enabled": True,
+                "inter_session_cooldown_minutes": 45,
+                "start_time": 1765000000000,
+                "end_time": 1765086400000,
+                "status": "ACTIVE",
+                "updated_at": 1765000011000,
+            }
+        ],
+        "target_splits": [
+            {
+                "id": "split-bc-1",
+                "target_id": "target-fleet-1",
+                "provider_id": "BC_GAME",
+                "game_id": "AVIATOR",
+                "allocated_amount": "1700.00",
+                "current_amount": "1700.00",
+                "reference_wallet": "50000.00",
+                "account_daily_stop_loss": "18500.00",
+                "strategy_id": "strat-custom-1",
+                "status": "LOCKED",
+                "auto_lock_on_hit": True,
+                "is_slice_locked": True,
+                "updated_at": 1765000012000,
+            }
+        ],
+        "orchestrator_config": {
+            "arbitration_mode": "STRICT_SINGLE_MUTEX",
+            "max_base_stake": "250.00",
+            "fleet_daily_profit_target": "6000.00",
+            "updated_at_ms": 1765000013000,
+        },
+    }
+
+    batch_resp = api_client.post("/terbet-api/v1/sync/batch/", payload, format="json")
+    assert batch_resp.status_code == 200
+    assert batch_resp.json()["counts"]["orchestrator_config"] == 1
+
+    restore_resp = api_client.get("/terbet-api/v1/sync/restore/?since=0")
+    assert restore_resp.status_code == 200
+    restored = restore_resp.json()
+    assert restored["strategies"][0]["progression_mode"] == "PER_STEP_EXPLICIT"
+    assert restored["strategies"][0]["bet_panel_index"] == 2
+    assert restored["strategies"][0]["cold_pause_after_step"] == 4
+    assert restored["targets"][0]["title"] == "3-Wallet Fleet Daily"
+    assert restored["targets"][0]["slice_lock_enabled"] is True
+    assert restored["target_splits"][0]["reference_wallet"] == "50000.00"
+    assert restored["target_splits"][0]["account_daily_stop_loss"] == "18500.00"
+    assert restored["target_splits"][0]["is_slice_locked"] is True
+    assert restored["orchestrator_config"]["arbitration_mode"] == "STRICT_SINGLE_MUTEX"
+    assert restored["orchestrator_config"]["max_base_stake"] == "250.00"
+

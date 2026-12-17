@@ -33,7 +33,7 @@ from api.views.realtime import (
     RealtimeHeartbeatView,
     RealtimeTokenView,
 )
-from api.views.sync import SyncBatchView, SyncRestoreView
+from api.views.sync import SyncBatchView, SyncRestoreView, UserOrchestratorConfigView
 from api.views.telemetry import ExceptionIngestView
 
 urlpatterns = [
@@ -44,6 +44,11 @@ urlpatterns = [
     path("auth/me/", MeView.as_view(), name="auth-me"),
     path("sync/batch/", SyncBatchView.as_view(), name="sync-batch"),
     path("sync/restore/", SyncRestoreView.as_view(), name="sync-restore"),
+    path(
+        "orchestrator/config/",
+        UserOrchestratorConfigView.as_view(),
+        name="orchestrator-config",
+    ),
     path("selectors/latest/", LatestOtaSelectorView.as_view(), name="selectors-latest"),
     path("app/version/", AppVersionCheckView.as_view(), name="app-version"),
     path("app/config/", AppClientConfigView.as_view(), name="app-config"),

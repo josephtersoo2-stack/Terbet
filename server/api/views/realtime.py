@@ -22,14 +22,44 @@ logger = logging.getLogger(__name__)
 EVENT_STATUS_MAP = {
     "SESSION_STARTED": "RUNNING",
     "TRIGGER_MET": "RUNNING",
+    "TRIGGER_EXPIRED": "RUNNING",
     "BET_PLACED": "RUNNING",
     "BET_SETTLED": "RUNNING",
+    "COLD_WAVE_PARKED": "RUNNING",
+    "COLD_WAVE_RESUMED": "RUNNING",
+    "SLICE_LOCKED": "RUNNING",
+    "TAB_PAUSED": "RUNNING",
+    "TAB_STEP_RESET": "RUNNING",
     "TARGET_HIT": "PAUSED",
     "STOP_LOSS_HIT": "PAUSED",
     "DESYNC_PAUSED": "DESYNC_HOLD",
     "DOM_BREAK": "ERROR",
     "EMERGENCY_STOP": "PAUSED",
 }
+
+
+def _sanitize_tab_summaries(raw_items) -> list[dict]:
+    """Keep tab_summaries compact (summary metrics only, max 12 tabs, no round history)."""
+    sanitized: list[dict] = []
+    for item in (raw_items or [])[:12]:
+        if not isinstance(item, dict):
+            continue
+        sanitized.append(
+            {
+                "tab_id": str(item.get("tab_id", ""))[:64],
+                "provider_id": str(item.get("provider_id", ""))[:64],
+                "game_id": str(item.get("game_id", ""))[:64],
+                "tab_state": str(item.get("tab_state", "IDLE"))[:32],
+                "martingale_step": int(item.get("martingale_step", 1) or 0),
+                "max_steps": int(item.get("max_steps", 6) or 1),
+                "current_stake": str(item.get("current_stake", "0.00")),
+                "slice_pnl": str(item.get("slice_pnl", "0.00")),
+                "slice_target": str(item.get("slice_target", "1700.00")),
+                "cooloff_progress": str(item.get("cooloff_progress", ""))[:32],
+                "live_balance": str(item.get("live_balance", "0.00")),
+            }
+        )
+    return sanitized
 
 
 def _safe_publish(channel: str, event_name: str, payload: dict) -> None:
@@ -149,6 +179,7 @@ class RealtimeHeartbeatView(APIView):
             computed_status = "ONLINE_IDLE"
 
         last_event_text = data.get("last_event_text") or data.get("active_tab_title") or ""
+        tab_summaries = _sanitize_tab_summaries(data.get("tab_summaries", []))
 
         session, _ = BotLiveSession.objects.update_or_create(
             device=device,
@@ -164,6 +195,10 @@ class RealtimeHeartbeatView(APIView):
                 "live_balance": data["live_balance"],
                 "session_profit": data["session_profit"],
                 "open_tabs_count": data["open_tabs_count"],
+                "arbitration_mode": data.get("arbitration_mode", "PARALLEL_PER_WALLET"),
+                "fleet_pnl": data.get("fleet_pnl", data["session_profit"]),
+                "fleet_stop_loss_remaining": data.get("fleet_stop_loss_remaining", "37000.00"),
+                "tab_summaries_json": tab_summaries,
                 "last_event_text": last_event_text[:255],
             },
         )
@@ -176,6 +211,10 @@ class RealtimeHeartbeatView(APIView):
                 **serialized,
                 "live_balance": str(session.live_balance),
                 "session_profit": str(session.session_profit),
+                "fleet_pnl": str(session.fleet_pnl),
+                "fleet_stop_loss_remaining": str(session.fleet_stop_loss_remaining),
+                "arbitration_mode": session.arbitration_mode,
+                "tab_summaries": session.tab_summaries_json,
                 "active_tab_title": data.get("active_tab_title", ""),
                 "is_running": session.status == "RUNNING",
                 "timestamp": timezone.now().isoformat(),
@@ -235,6 +274,14 @@ class RealtimeEventView(APIView):
             session.live_balance = data["live_balance"]
         if "session_profit" in data:
             session.session_profit = data["session_profit"]
+        if data.get("arbitration_mode"):
+            session.arbitration_mode = data["arbitration_mode"]
+        if "fleet_pnl" in data:
+            session.fleet_pnl = data["fleet_pnl"]
+        if "fleet_stop_loss_remaining" in data:
+            session.fleet_stop_loss_remaining = data["fleet_stop_loss_remaining"]
+        if "tab_summaries" in data:
+            session.tab_summaries_json = _sanitize_tab_summaries(data["tab_summaries"])
         session.save()
 
         now_iso = timezone.now().isoformat()
@@ -243,6 +290,10 @@ class RealtimeEventView(APIView):
             **serialized,
             "live_balance": str(session.live_balance),
             "session_profit": str(session.session_profit),
+            "fleet_pnl": str(session.fleet_pnl),
+            "fleet_stop_loss_remaining": str(session.fleet_stop_loss_remaining),
+            "arbitration_mode": session.arbitration_mode,
+            "tab_summaries": session.tab_summaries_json,
             "event_type": event_type,
             "message": event_text,
             "metadata": data.get("metadata", {}),

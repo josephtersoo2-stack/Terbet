@@ -11,23 +11,32 @@ import com.terbet.core.database.BotRuntimeStateEntity
 import com.terbet.core.database.BrowserTabEntity
 import com.terbet.core.database.DomLobbyFingerprintEntity
 import com.terbet.core.database.InFlightBetJournalEntity
+import com.terbet.core.database.OrchestratorConfigEntity
 import com.terbet.core.database.SportsbookSiteEntity
 import com.terbet.core.database.StrategyEntity
 import com.terbet.core.database.TargetSplitEntity
 import com.terbet.core.database.TargetWithSplitsRelation
 import com.terbet.core.datastore.AppPreferences
+import com.terbet.core.model.ArbitrationMode
+import com.terbet.core.model.CeilingOverrideProposal
+import com.terbet.core.model.CeilingViolationItem
 import com.terbet.core.model.ExecutionMode
 import com.terbet.core.model.HeatmapDay
 import com.terbet.core.model.HeatmapOutcome
+import com.terbet.core.model.MaxStepLossAction
 import com.terbet.core.model.MoneyMath
+import com.terbet.core.model.OrchestratorConfig
 import com.terbet.core.model.OrchestratorMode
 import com.terbet.core.model.PanelAssignment
 import com.terbet.core.model.PortfolioMetrics
+import com.terbet.core.model.ProgressionMode
 import com.terbet.core.model.ServiceRuntimeSnapshot
 import com.terbet.core.model.SplitStatus
 import com.terbet.core.model.StrategyConfig
 import com.terbet.core.model.StrategyType
 import com.terbet.core.model.SystemHealthSnapshot
+import com.terbet.core.model.TabExecutionState
+import com.terbet.core.model.TabFleetSummary
 import com.terbet.core.model.TargetGoal
 import com.terbet.core.model.TargetSplit
 import com.terbet.core.model.TargetStatus
@@ -187,7 +196,10 @@ data class TerBetUiState(
     val isConfiguringGameUi: Boolean = false,
     val savedLogins: List<SavedLoginUiModel> = emptyList(),
     val pendingSaveLogin: PendingSaveLoginPrompt? = null,
-    val showSavedLoginsPicker: Boolean = false
+    val showSavedLoginsPicker: Boolean = false,
+    val orchestratorConfig: OrchestratorConfig = OrchestratorConfig(),
+    val fleetTabSummaries: List<TabFleetSummary> = emptyList(),
+    val pendingCeilingProposal: CeilingOverrideProposal? = null
 )
 
 class TerBetViewModel(application: Application) : AndroidViewModel(application) {
@@ -211,6 +223,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private val _isConfiguringGameUi = MutableStateFlow(false)
     private val _pendingSaveLogin = MutableStateFlow<PendingSaveLoginPrompt?>(null)
     private val _showSavedLoginsPicker = MutableStateFlow(false)
+    private val _pendingCeilingProposal = MutableStateFlow<CeilingOverrideProposal?>(null)
     private var lastLoginPickerDismissKey: String = ""
     private var lastLoginPickerDismissAtMs: Long = 0L
     private val _navigationRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
@@ -232,7 +245,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         onEnqueueCloudSync = { CloudSyncWorker.enqueueImmediate(app) },
         onFeedback = { msg -> _syncFeedback.value = msg },
         preferredCrashGamesProvider = { container.preferencesRepository.getSnapshot().selectedCrashGames },
-        navOrderOverridesProvider = { container.preferencesRepository.getSnapshot().providerNavOrderOverrides }
+        navOrderOverridesProvider = { container.preferencesRepository.getSnapshot().providerNavOrderOverrides },
+        onCeilingProposal = { proposal -> _pendingCeilingProposal.value = proposal }
     )
 
     private val coreDataFlow = combine(
@@ -298,8 +312,10 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private val savedLoginFlow = combine(
         container.savedLoginVault.observeAll(),
         _pendingSaveLogin,
-        _showSavedLoginsPicker
-    ) { entities, pendingSave, showPicker ->
+        _showSavedLoginsPicker,
+        engine.observeOrchestratorConfig(),
+        _pendingCeilingProposal
+    ) { entities, pendingSave, showPicker, orchEntity, ceilingProposal ->
         SavedLoginBundle(
             savedLogins = entities.map {
                 SavedLoginUiModel(
@@ -312,7 +328,9 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                 )
             },
             pendingSave = pendingSave,
-            showPicker = showPicker
+            showPicker = showPicker,
+            orchestratorConfig = orchEntity?.toDomain() ?: OrchestratorConfig(),
+            pendingCeilingProposal = ceilingProposal
         )
     }
 
@@ -330,7 +348,9 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             isConfiguringGameUi = configuringGameUi,
             savedLogins = savedLoginBundle.savedLogins,
             pendingSaveLogin = savedLoginBundle.pendingSave,
-            showSavedLoginsPicker = savedLoginBundle.showPicker
+            showSavedLoginsPicker = savedLoginBundle.showPicker,
+            orchestratorConfig = savedLoginBundle.orchestratorConfig,
+            pendingCeilingProposal = savedLoginBundle.pendingCeilingProposal
         )
     }
 
@@ -360,6 +380,40 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val dailyTargetGoal = domainTargets.firstOrNull { it.timeframe == TargetTimeframe.DAILY }?.targetAmount
             ?: MoneyMath.ngn(10000)
         val (monthLabel, heatmap) = buildMonthlyHeatmap(sec.ledger, dailyTargetGoal)
+        val splitsById = domainTargets.flatMap { it.splits }.associateBy { it.id }
+        val stratsById = domainStrategies.associateBy { it.id }
+        val runtimeByTab = core.runtime.associateBy { it.tabId }
+        val fleetSummaries = core.tabs.map { tab ->
+            val rt = runtimeByTab[tab.tabId]
+            val snap = bridge.engineSnapshots[tab.tabId]
+            val strat = rt?.strategyId?.let { stratsById[it] }
+            val split = rt?.targetSplitId?.let { splitsById[it] }
+            val rawState = snap?.tabState ?: rt?.tabState ?: if (rt?.isRunning == 1) "ACTIVE_CYCLE" else "IDLE"
+            val tabState = runCatching { TabExecutionState.valueOf(rawState) }.getOrDefault(TabExecutionState.IDLE)
+            val cooloffText = when (tabState) {
+                TabExecutionState.PARKED_COOLOFF -> {
+                    val roundsLeft = snap?.cooloffRoundsRemaining ?: rt?.cooloffRoundsRemaining ?: 0
+                    val clears = snap?.consecutiveClears ?: rt?.consecutiveClears ?: 0
+                    val req = snap?.coldClearsRequired ?: 2
+                    if (roundsLeft > 0) "${roundsLeft}r" else "$clears/$req"
+                }
+                TabExecutionState.READY_TO_RESUME -> "RDY"
+                else -> ""
+            }
+            TabFleetSummary(
+                tabId = tab.tabId,
+                providerId = tab.providerId,
+                gameId = tab.gameId,
+                tabState = tabState,
+                martingaleStep = snap?.currentStep ?: rt?.currentStep ?: 1,
+                maxSteps = strat?.maxSteps ?: snap?.maxSteps ?: 6,
+                currentStake = snap?.nextStake ?: rt?.currentStake ?: MoneyMath.ngn(100),
+                slicePnl = split?.currentAmount ?: snap?.sessionProfit ?: rt?.sessionProfit ?: MoneyMath.ZERO,
+                sliceTarget = split?.allocatedAmount ?: snap?.sliceTarget ?: MoneyMath.ngn(1700),
+                cooloffProgress = cooloffText,
+                liveBalance = snap?.activeBalance ?: rt?.lastKnownBalance ?: MoneyMath.ZERO
+            )
+        }
 
         TerBetUiState(
             preferences = sec.prefs,
@@ -404,7 +458,10 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             isConfiguringGameUi = phase6d.calibration.isConfiguringGameUi,
             savedLogins = phase6d.calibration.savedLogins,
             pendingSaveLogin = phase6d.calibration.pendingSaveLogin,
-            showSavedLoginsPicker = phase6d.calibration.showSavedLoginsPicker
+            showSavedLoginsPicker = phase6d.calibration.showSavedLoginsPicker,
+            orchestratorConfig = phase6d.calibration.orchestratorConfig,
+            fleetTabSummaries = fleetSummaries,
+            pendingCeilingProposal = phase6d.calibration.pendingCeilingProposal
         )
     }.stateIn(
         scope = viewModelScope,
@@ -486,7 +543,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                             }
                             val dismissKey = "${ev.tabId}|$domain"
                             val recentlyDismissed = dismissKey == lastLoginPickerDismissKey &&
-                                (System.currentTimeMillis() - lastLoginPickerDismissAtMs) < 20_000L
+                                (System.currentTimeMillis() - lastLoginPickerDismissAtMs) < 2_500L
                             if (hasMatch && !recentlyDismissed) {
                                 _showSavedLoginsPicker.value = true
                             }
@@ -1152,8 +1209,13 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     fun assignStrategyToActiveTab(strategyId: String) = viewModelScope.launch {
         val activeTab = uiState.value.tabs.firstOrNull { it.isActiveTab == 1 }
             ?: uiState.value.tabs.firstOrNull() ?: return@launch
+        assignStrategyToTab(activeTab.tabId, strategyId)
+    }
+
+    fun assignStrategyToTab(tabId: String, strategyId: String) = viewModelScope.launch {
+        val tab = uiState.value.tabs.firstOrNull { it.tabId == tabId } ?: return@launch
         val strategy = uiState.value.strategies.firstOrNull { it.id == strategyId } ?: return@launch
-        val runtime = db.workspaceDao().getRuntimeState(activeTab.tabId) ?: return@launch
+        val runtime = db.workspaceDao().getRuntimeState(tabId) ?: return@launch
         db.workspaceDao().upsertRuntimeState(
             runtime.copy(
                 strategyId = strategy.id,
@@ -1161,12 +1223,80 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                 currentStake = MoneyMath.clampStake(strategy.baseStake),
                 triggerStreakCount = 0,
                 cooldownRemaining = 0,
+                pendingConfigEditsJson = null,
                 updatedAt = System.currentTimeMillis()
             )
         )
-        val msg = "Assigned '${strategy.name}' to ${activeTab.title}"
-        engine.onStrategyAssigned(activeTab.tabId, msg)
+        val msg = "Assigned '${strategy.name}' to ${tab.title}"
+        engine.onStrategyAssigned(tabId, msg)
         _syncFeedback.value = msg
+    }
+
+    fun updateOrchestratorConfig(config: OrchestratorConfig) = viewModelScope.launch {
+        engine.updateOrchestratorConfig(config.toEntity())
+        CloudSyncWorker.enqueueImmediate(app)
+        _syncFeedback.value = "Saved Multi-Tab Fleet rules (${config.arbitrationMode.shortLabel})"
+    }
+
+    fun applyLiveTabStrategyEdit(
+        tabId: String,
+        baseStake: BigDecimal?,
+        progressionMode: ProgressionMode?,
+        targetOdds: BigDecimal?,
+        maxSteps: Int?,
+        coldPauseEnabled: Boolean?,
+        sliceTarget: BigDecimal?,
+        betPanelIndex: Int?
+    ) = viewModelScope.launch {
+        val outcome = engine.applyLiveTabStrategyEdit(
+            tabId = tabId,
+            baseStake = baseStake,
+            progressionMode = progressionMode,
+            targetOdds = targetOdds,
+            maxSteps = maxSteps,
+            coldPauseEnabled = coldPauseEnabled,
+            sliceTarget = sliceTarget,
+            betPanelIndex = betPanelIndex
+        )
+        CloudSyncWorker.enqueueImmediate(app)
+        _syncFeedback.value = when (outcome) {
+            is com.terbet.strategy.engine.LiveEditOutcome.AppliedImmediately -> outcome.summary
+            is com.terbet.strategy.engine.LiveEditOutcome.QueuedForNextCycle -> outcome.summary
+            is com.terbet.strategy.engine.LiveEditOutcome.DeferredUntilRoundSettles -> outcome.summary
+        }
+    }
+
+    fun controlTabLifecycle(tabId: String, action: String) = viewModelScope.launch {
+        val msg = engine.controlTabLifecycle(tabId, action)
+        CloudSyncWorker.enqueueImmediate(app)
+        _syncFeedback.value = msg
+    }
+
+    fun approveCeilingOverride() = viewModelScope.launch {
+        val proposal = _pendingCeilingProposal.value ?: return@launch
+        val current = engine.getOrInitOrchestratorConfig()
+        val updated = current.copy(
+            maxStepsCeiling = proposal.proposedMaxSteps?.coerceIn(current.maxStepsCeiling, 10)
+                ?: current.maxStepsCeiling,
+            maxBaseStake = proposal.proposedMaxBaseStake?.let { MoneyMath.clampStake(it).max(current.maxBaseStake) }
+                ?: current.maxBaseStake,
+            maxAccountDailyStopLoss = proposal.proposedAccountStopLoss?.max(current.maxAccountDailyStopLoss)
+                ?: current.maxAccountDailyStopLoss,
+            maxFleetDailyStopLoss = proposal.proposedFleetStopLoss?.max(current.maxFleetDailyStopLoss)
+                ?: current.maxFleetDailyStopLoss,
+            maxSingleBetCap = proposal.proposedSingleBetCap?.let { MoneyMath.clampStake(it) }
+                ?: current.maxSingleBetCap
+        )
+        engine.updateOrchestratorConfig(updated)
+        CloudSyncWorker.enqueueImmediate(app)
+        _pendingCeilingProposal.value = null
+        _syncFeedback.value = "Hard Risk ceilings raised with Co-Pilot approval"
+        autonomousMissionExecutor.resumePausedMission(viewModelScope)
+    }
+
+    fun dismissCeilingOverride() {
+        _pendingCeilingProposal.value = null
+        _syncFeedback.value = "Kept existing Hard Risk ceilings"
     }
 
     /**
@@ -1296,6 +1426,10 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         lossCooldownRounds = config.lossCooldownRounds.coerceIn(0, 10),
         takeProfit = config.takeProfit.max(MoneyMath.ngn(50)),
         stopLoss = config.stopLoss.max(MoneyMath.ngn(50)),
+        betPanelIndex = config.betPanelIndex.coerceIn(1, 3),
+        coldPauseAfterStep = config.coldPauseAfterStep.coerceIn(1, 10),
+        maxSingleBetCap = MoneyMath.clampStake(config.maxSingleBetCap),
+        maxSequenceRiskPctWallet = config.maxSequenceRiskPctWallet.max(MoneyMath.ngn(1)).min(MoneyMath.ngn(100)),
         syncedToCloud = false,
         updatedAt = System.currentTimeMillis()
     )
@@ -2244,7 +2378,10 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                 clientTabs = clientTabs,
                 clientTargets = clientTargets,
                 availableProviders = orderedProviders,
-                walletBalances = walletBalances
+                walletBalances = walletBalances,
+                clientOrchestratorConfig = container.cloudRepository.encodeOrchestratorConfigDto(
+                    stateSnapshot.orchestratorConfig.toEntity()
+                )
             )
         )
         _agentSending.value = false
@@ -2265,6 +2402,39 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                         modelUsed = resp.modelUsed,
                         actionBadge = actionBadge
                     )
+                }
+
+                if (resp.requiresCopilotConfirmation || resp.ceilingViolations.isNotEmpty()) {
+                    val orchCfg = stateSnapshot.orchestratorConfig.toEntity()
+                    val proposedMaxSteps = executableSteps.mapNotNull { it.maxSteps }.maxOrNull()
+                    val proposedBaseStake = executableSteps.mapNotNull { it.baseStakeNgn?.let { v -> MoneyMath.ngn(v) } }.maxOrNull()
+                    val proposedAcctSl = executableSteps.mapNotNull { it.accountDailyStopLossNgn?.let { v -> MoneyMath.ngn(v) } }.maxOrNull()
+                    val proposedFleetSl = executableSteps.mapNotNull { it.fleetDailyStopLossNgn?.let { v -> MoneyMath.ngn(v) } }.maxOrNull()
+                    val detectedProposal = container.localHardRiskValidator.checkOrchestratorCeilings(
+                        config = orchCfg,
+                        proposedMaxSteps = proposedMaxSteps,
+                        proposedBaseStake = proposedBaseStake,
+                        proposedAccountStopLoss = proposedAcctSl,
+                        proposedFleetStopLoss = proposedFleetSl,
+                        proposalSummary = resp.reply.take(180)
+                    ) ?: CeilingOverrideProposal(
+                        proposalId = "cop_${System.currentTimeMillis()}",
+                        title = "Co-Pilot Risk Ceiling Approval",
+                        summary = resp.ceilingViolations.joinToString(" • ").ifBlank { resp.reply.take(180) },
+                        violations = resp.ceilingViolations.mapIndexed { idx, label ->
+                            CeilingViolationItem(
+                                field = "ceiling_$idx",
+                                label = label,
+                                currentCeiling = orchCfg.maxBaseStake,
+                                proposedValue = proposedBaseStake ?: orchCfg.maxBaseStake
+                            )
+                        },
+                        proposedMaxSteps = proposedMaxSteps,
+                        proposedMaxBaseStake = proposedBaseStake,
+                        proposedAccountStopLoss = proposedAcctSl,
+                        proposedFleetStopLoss = proposedFleetSl
+                    )
+                    _pendingCeilingProposal.value = detectedProposal
                 }
 
                 if (executableSteps.isNotEmpty()) {
@@ -2815,7 +2985,9 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private data class SavedLoginBundle(
         val savedLogins: List<SavedLoginUiModel>,
         val pendingSave: PendingSaveLoginPrompt?,
-        val showPicker: Boolean
+        val showPicker: Boolean,
+        val orchestratorConfig: OrchestratorConfig,
+        val pendingCeilingProposal: CeilingOverrideProposal?
     )
 
     private data class CalibrationBundle(
@@ -2825,7 +2997,9 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val isConfiguringGameUi: Boolean,
         val savedLogins: List<SavedLoginUiModel>,
         val pendingSaveLogin: PendingSaveLoginPrompt?,
-        val showSavedLoginsPicker: Boolean
+        val showSavedLoginsPicker: Boolean,
+        val orchestratorConfig: OrchestratorConfig,
+        val pendingCeilingProposal: CeilingOverrideProposal?
     )
 
     private data class Phase6dBundle(
@@ -2854,6 +3028,13 @@ private fun StrategyEntity.toDomain(): StrategyConfig = StrategyConfig(
     stopLoss = stopLoss,
     customLadderJson = customLadderJson,
     extraConfigJson = extraConfigJson,
+    progressionMode = runCatching { ProgressionMode.valueOf(progressionMode) }.getOrDefault(ProgressionMode.UNIFORM_MULTIPLIER),
+    betPanelIndex = betPanelIndex.coerceIn(1, 3),
+    coldPauseEnabled = coldPauseEnabled == 1,
+    coldPauseAfterStep = coldPauseAfterStep.coerceIn(1, 10),
+    maxSingleBetCap = maxSingleBetCap,
+    maxSequenceRiskPctWallet = maxSequenceRiskPctWallet,
+    onMaxStepLossAction = runCatching { MaxStepLossAction.valueOf(onMaxStepLossAction) }.getOrDefault(MaxStepLossAction.STOP_AND_ALERT),
     isTemplate = isTemplate == 1,
     syncedToCloud = syncedToCloud == 1,
     updatedAt = updatedAt
@@ -2876,6 +3057,13 @@ private fun StrategyConfig.toEntity(): StrategyEntity = StrategyEntity(
     stopLoss = stopLoss,
     customLadderJson = customLadderJson,
     extraConfigJson = extraConfigJson,
+    progressionMode = progressionMode.name,
+    betPanelIndex = betPanelIndex.coerceIn(1, 3),
+    coldPauseEnabled = if (coldPauseEnabled) 1 else 0,
+    coldPauseAfterStep = coldPauseAfterStep.coerceIn(1, 10),
+    maxSingleBetCap = maxSingleBetCap,
+    maxSequenceRiskPctWallet = maxSequenceRiskPctWallet,
+    onMaxStepLossAction = onMaxStepLossAction.name,
     isTemplate = if (isTemplate) 1 else 0,
     syncedToCloud = if (syncedToCloud) 1 else 0,
     updatedAt = updatedAt
@@ -2889,6 +3077,10 @@ private fun TargetWithSplitsRelation.toDomain(): TargetGoal = TargetGoal(
     targetAmount = target.targetAmount,
     currentAmount = target.currentAmount,
     globalStopLoss = target.globalStopLoss,
+    sliceLockEnabled = target.sliceLockEnabled == 1,
+    rebalanceOnAccountStop = target.rebalanceOnAccountStop == 1,
+    sessionPacingEnabled = target.sessionPacingEnabled == 1,
+    interSessionCooldownMinutes = target.interSessionCooldownMinutes,
     startTime = target.startTime,
     endTime = target.endTime,
     status = runCatching { TargetStatus.valueOf(target.status) }.getOrDefault(TargetStatus.ACTIVE),
@@ -2902,10 +3094,65 @@ private fun TargetWithSplitsRelation.toDomain(): TargetGoal = TargetGoal(
             gameId = sp.gameId,
             allocatedAmount = sp.allocatedAmount,
             currentAmount = sp.currentAmount,
+            referenceWallet = sp.referenceWallet,
+            accountDailyStopLoss = sp.accountDailyStopLoss,
             strategyId = sp.strategyId,
             status = runCatching { SplitStatus.valueOf(sp.status) }.getOrDefault(SplitStatus.WAITING),
             autoLockOnHit = sp.autoLockOnHit == 1,
+            isSliceLocked = sp.isSliceLocked == 1,
             updatedAt = sp.updatedAt
         )
     }
+)
+
+private fun OrchestratorConfigEntity.toDomain(): OrchestratorConfig = OrchestratorConfig(
+    id = id,
+    arbitrationMode = runCatching { ArbitrationMode.valueOf(arbitrationMode) }.getOrDefault(ArbitrationMode.PARALLEL_PER_WALLET),
+    maxConcurrentActiveTabs = maxConcurrentActiveTabs,
+    deepLadderSafetyEnabled = deepLadderSafetyEnabled == 1,
+    maxConcurrentDeepLadders = maxConcurrentDeepLadders,
+    deepLadderStepThreshold = deepLadderStepThreshold,
+    dispatchJitterMinMs = dispatchJitterMinMs,
+    dispatchJitterMaxMs = dispatchJitterMaxMs,
+    signalExpiryRounds = signalExpiryRounds,
+    fleetDailyProfitTarget = fleetDailyProfitTarget,
+    fleetDailyStopLoss = fleetDailyStopLoss,
+    sliceLockEnabled = sliceLockEnabled == 1,
+    rebalanceOnAccountStop = rebalanceOnAccountStop == 1,
+    sessionPacingEnabled = sessionPacingEnabled == 1,
+    sessionPacingSplitsJson = sessionPacingSplitsJson,
+    interSessionCooldownMinutes = interSessionCooldownMinutes,
+    maxStepsCeiling = maxStepsCeiling,
+    maxBaseStake = maxBaseStake,
+    maxAccountDailyStopLoss = maxAccountDailyStopLoss,
+    maxFleetDailyStopLoss = maxFleetDailyStopLoss,
+    maxSingleBetCap = maxSingleBetCap,
+    syncedToCloud = syncedToCloud == 1,
+    updatedAtMs = updatedAtMs
+)
+
+private fun OrchestratorConfig.toEntity(): OrchestratorConfigEntity = OrchestratorConfigEntity(
+    id = id,
+    arbitrationMode = arbitrationMode.name,
+    maxConcurrentActiveTabs = maxConcurrentActiveTabs.coerceIn(1, 6),
+    deepLadderSafetyEnabled = if (deepLadderSafetyEnabled) 1 else 0,
+    maxConcurrentDeepLadders = maxConcurrentDeepLadders.coerceIn(1, 6),
+    deepLadderStepThreshold = deepLadderStepThreshold.coerceIn(2, 10),
+    dispatchJitterMinMs = dispatchJitterMinMs.coerceIn(0, 500),
+    dispatchJitterMaxMs = dispatchJitterMaxMs.coerceIn(dispatchJitterMinMs.coerceAtLeast(50), 1500),
+    signalExpiryRounds = signalExpiryRounds.coerceIn(1, 3),
+    fleetDailyProfitTarget = fleetDailyProfitTarget,
+    fleetDailyStopLoss = fleetDailyStopLoss,
+    sliceLockEnabled = if (sliceLockEnabled) 1 else 0,
+    rebalanceOnAccountStop = if (rebalanceOnAccountStop) 1 else 0,
+    sessionPacingEnabled = if (sessionPacingEnabled) 1 else 0,
+    sessionPacingSplitsJson = sessionPacingSplitsJson,
+    interSessionCooldownMinutes = interSessionCooldownMinutes.coerceIn(1, 720),
+    maxStepsCeiling = maxStepsCeiling.coerceIn(1, 10),
+    maxBaseStake = MoneyMath.clampStake(maxBaseStake),
+    maxAccountDailyStopLoss = maxAccountDailyStopLoss,
+    maxFleetDailyStopLoss = maxFleetDailyStopLoss,
+    maxSingleBetCap = maxSingleBetCap,
+    syncedToCloud = if (syncedToCloud) 1 else 0,
+    updatedAtMs = System.currentTimeMillis()
 )

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -85,10 +86,12 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -106,6 +109,8 @@ import com.terbet.core.designsystem.TerBetCard
 import com.terbet.core.designsystem.TerBetThemeTokens
 import com.terbet.core.model.ExecutionMode
 import com.terbet.core.model.MoneyMath
+import com.terbet.core.model.OrchestratorConfig
+import com.terbet.core.model.ProgressionMode
 import com.terbet.core.model.TargetTimeframe
 import com.terbet.core.model.browser.LiveTabTelemetry
 import com.terbet.core.model.browser.TabNavigationSnapshot
@@ -174,7 +179,13 @@ fun BrowserScreen(
     onSaveManualLogin: (providerId: String, domain: String, label: String, username: String, password: String) -> Unit = { _, _, _, _, _ -> },
     onDeleteSavedLogin: (String) -> Unit = {},
     onConfirmSavePendingLogin: () -> Unit = {},
-    onDismissSavePendingLogin: () -> Unit = {}
+    onDismissSavePendingLogin: () -> Unit = {},
+    onSaveOrchestratorConfig: (OrchestratorConfig) -> Unit = {},
+    onControlTabLifecycle: (String, String) -> Unit = { _, _ -> },
+    onAssignTabStrategy: (String, String) -> Unit = { _, _ -> },
+    onApplyLiveTabStrategyEdit: (String, BigDecimal?, ProgressionMode?, BigDecimal?, Int?, Boolean?, BigDecimal?, Int?) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onApproveCeilingOverride: () -> Unit = {},
+    onDismissCeilingOverride: () -> Unit = {}
 ) {
     val ext = TerBetThemeTokens.colors
     val focusManager = LocalFocusManager.current
@@ -200,8 +211,10 @@ fun BrowserScreen(
         ?: TabNavigationSnapshot(tabId = activeTab?.tabId ?: "", currentUrl = activeTab?.currentUrl.orEmpty())
 
     val displayUrl = navSnapshot.currentUrl.ifBlank { activeTab?.currentUrl ?: activeSite?.baseUrl ?: "https://www.football.com/ng/games" }
-    var urlInput by remember(activeTab?.tabId) { mutableStateOf(displayUrl) }
+    var urlInput by remember(activeTab?.tabId) { mutableStateOf(TextFieldValue(displayUrl)) }
     var isUrlEditing by remember(activeTab?.tabId) { mutableStateOf(false) }
+    var wasUrlFocused by remember(activeTab?.tabId) { mutableStateOf(false) }
+    val urlScrollState = rememberScrollState()
     var hudMode by remember { mutableStateOf(BotHudMode.COMPACT) }
     val hudExpanded = hudMode == BotHudMode.EXPANDED
     var strategyMenuExpanded by remember { mutableStateOf(false) }
@@ -212,13 +225,15 @@ fun BrowserScreen(
     var calibratorOpenInGameControls by remember { mutableStateOf(false) }
     var showCrashRosterDialog by remember { mutableStateOf(false) }
     var showNavOrderDialog by remember { mutableStateOf(false) }
+    var showFleetSettingsSheet by remember { mutableStateOf(false) }
+    var liveTabControlTargetId by remember { mutableStateOf<String?>(null) }
     val providerCalibrations = remember(state.calibratedFingerprints, activeProviderId) {
         state.calibratedFingerprints.filter { it.providerId.equals(activeProviderId, ignoreCase = true) }
     }
 
     LaunchedEffect(displayUrl, isUrlEditing) {
-        if (!isUrlEditing) {
-            urlInput = displayUrl
+        if (!isUrlEditing && urlInput.text != displayUrl) {
+            urlInput = TextFieldValue(displayUrl)
         }
     }
 
@@ -276,10 +291,17 @@ fun BrowserScreen(
     val viewportBgArgb = MaterialTheme.colorScheme.background.toArgb()
 
     LaunchedEffect(isBrowserVisible, activeTab?.tabId) {
-        val tabId = activeTab?.tabId ?: return@LaunchedEffect
+        val tab = activeTab ?: return@LaunchedEffect
+        val tabId = tab.tabId
         if (isBrowserVisible) {
             tabManager.reactivateSession(tabId)
             geckoViewHolder.value?.let { view ->
+                val targetSession = tabManager.getOrCreateSession(tabId, tab.currentUrl)
+                if (view.session !== targetSession) {
+                    runCatching { view.releaseSession() }
+                    view.setSession(targetSession)
+                }
+                runCatching { view.requestNewSurface() }
                 frameCapturer?.attachView(view)
             }
         }
@@ -468,21 +490,43 @@ fun BrowserScreen(
                     keyboardActions = KeyboardActions(
                         onGo = {
                             isUrlEditing = false
+                            wasUrlFocused = false
                             focusManager.clearFocus()
-                            onNavigateUrl(urlInput)
+                            onNavigateUrl(urlInput.text)
                         }
                     ),
                     modifier = Modifier
                         .weight(1f)
+                        .horizontalScroll(urlScrollState)
                         .padding(vertical = 10.dp)
-                        .onFocusChanged { isUrlEditing = it.isFocused }
+                        .onFocusChanged { focusState ->
+                            if (focusState.isFocused && !wasUrlFocused) {
+                                urlInput = urlInput.copy(selection = TextRange(0, urlInput.text.length))
+                            }
+                            wasUrlFocused = focusState.isFocused
+                            isUrlEditing = focusState.isFocused
+                        }
                         .testTag("browser_url_input")
                 )
                 if (isUrlEditing) {
+                    if (urlInput.text.isNotEmpty()) {
+                        IconButton(
+                            onClick = { urlInput = TextFieldValue("") },
+                            modifier = Modifier.testTag("browser_url_clear_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Clear,
+                                contentDescription = "Clear URL",
+                                tint = ext.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = {
-                            urlInput = displayUrl
+                            urlInput = TextFieldValue(displayUrl)
                             isUrlEditing = false
+                            wasUrlFocused = false
                             focusManager.clearFocus()
                         },
                         modifier = Modifier.testTag("browser_url_cancel_button")
@@ -497,8 +541,9 @@ fun BrowserScreen(
                     IconButton(
                         onClick = {
                             isUrlEditing = false
+                            wasUrlFocused = false
                             focusManager.clearFocus()
-                            onNavigateUrl(urlInput)
+                            onNavigateUrl(urlInput.text)
                         },
                         modifier = Modifier.testTag("browser_url_go_button")
                     ) {
@@ -750,6 +795,13 @@ fun BrowserScreen(
             }
         }
 
+        // 2c. Multi-Tab Fleet Status Strip (runtime arbitration, Fleet PnL/SL & live tab chips)
+        FleetStatusStrip(
+            state = state,
+            onOpenTabControl = { targetTabId -> liveTabControlTargetId = targetTabId },
+            onOpenFleetSettings = { showFleetSettingsSheet = true }
+        )
+
         // Real-time GeckoView page load progress bar
         if (navSnapshot.isLoading) {
             LinearProgressIndicator(
@@ -897,14 +949,16 @@ fun BrowserScreen(
                     },
                     update = { view ->
                         geckoViewHolder.value = view
-                        if (isBrowserVisible) {
-                            frameCapturer?.attachView(view)
-                            tabManager.reactivateSession(activeTab.tabId)
-                        }
                         val targetSession = tabManager.getOrCreateSession(activeTab.tabId, activeTab.currentUrl)
                         if (view.session !== targetSession) {
-                            view.releaseSession()
+                            runCatching { view.releaseSession() }
                             view.setSession(targetSession)
+                            if (isBrowserVisible) {
+                                runCatching { view.requestNewSurface() }
+                            }
+                        }
+                        if (isBrowserVisible) {
+                            frameCapturer?.attachView(view)
                         }
                     },
                     modifier = Modifier
@@ -2521,6 +2575,33 @@ fun BrowserScreen(
             onSaveManual = onSaveManualLogin,
             onDelete = onDeleteSavedLogin,
             onDismiss = onDismissSavedLogins
+        )
+    }
+
+    liveTabControlTargetId?.let { targetTabId ->
+        LiveTabControlSheet(
+            state = state,
+            tabId = targetTabId,
+            onDismiss = { liveTabControlTargetId = null },
+            onControlLifecycle = onControlTabLifecycle,
+            onAssignStrategy = onAssignTabStrategy,
+            onApplyLiveEdit = onApplyLiveTabStrategyEdit
+        )
+    }
+
+    if (showFleetSettingsSheet) {
+        OrchestratorFleetSettingsSheet(
+            config = state.orchestratorConfig,
+            onDismiss = { showFleetSettingsSheet = false },
+            onSaveConfig = onSaveOrchestratorConfig
+        )
+    }
+
+    state.pendingCeilingProposal?.let { proposal ->
+        CopilotCeilingApprovalSheet(
+            proposal = proposal,
+            onApprove = onApproveCeilingOverride,
+            onReject = onDismissCeilingOverride
         )
     }
 

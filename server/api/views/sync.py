@@ -13,6 +13,7 @@ from api.models import (
     CloudStrategy,
     CloudTarget,
     CloudTargetSplit,
+    UserOrchestratorConfig,
 )
 from api.permissions import IsActiveSubscriber
 from api.serializers import (
@@ -24,6 +25,7 @@ from api.serializers import (
     SyncBatchRequestSerializer,
     SyncBatchResponseSerializer,
     SyncRestoreResponseSerializer,
+    UserOrchestratorConfigSerializer,
 )
 
 DEFAULT_RESTORE_LEDGER_LIMIT = 500
@@ -35,6 +37,40 @@ def _assert_not_owned_by_other(model_cls, record_id: str, user) -> None:
         raise PermissionDenied(
             f"Record '{record_id}' belongs to another account and cannot be modified."
         )
+
+
+def _upsert_orchestrator_config(user, item: dict) -> UserOrchestratorConfig:
+    cfg = UserOrchestratorConfig.get_for_user(user)
+    incoming_ts = int(item.get("updated_at_ms", 0) or 0)
+    if cfg.updated_at_ms == 0 or incoming_ts >= cfg.updated_at_ms:
+        updatable_fields = [
+            "arbitration_mode",
+            "max_concurrent_active_tabs",
+            "deep_ladder_safety_enabled",
+            "max_concurrent_deep_ladders",
+            "deep_ladder_step_threshold",
+            "dispatch_jitter_min_ms",
+            "dispatch_jitter_max_ms",
+            "signal_expiry_rounds",
+            "fleet_daily_profit_target",
+            "fleet_daily_stop_loss",
+            "slice_lock_enabled",
+            "rebalance_on_account_stop",
+            "session_pacing_enabled",
+            "session_pacing_splits_json",
+            "inter_session_cooldown_minutes",
+            "max_steps_ceiling",
+            "max_base_stake",
+            "max_account_daily_stop_loss",
+            "max_fleet_daily_stop_loss",
+            "max_single_bet_cap",
+        ]
+        for field in updatable_fields:
+            if field in item:
+                setattr(cfg, field, item[field])
+        cfg.updated_at_ms = incoming_ts or int(time.time() * 1000)
+        cfg.save()
+    return cfg
 
 
 class SyncBatchView(APIView):
@@ -89,6 +125,10 @@ class SyncBatchView(APIView):
                             "user": user,
                             "name": item["name"],
                             "strategy_type": item["strategy_type"],
+                            "progression_mode": item.get("progression_mode", "UNIFORM_MULTIPLIER"),
+                            "bet_panel_index": item.get("bet_panel_index", 1),
+                            "cold_pause_enabled": item.get("cold_pause_enabled", True),
+                            "cold_pause_after_step": item.get("cold_pause_after_step", 3),
                             "config_json": item["config_json"],
                             "is_deleted": item["is_deleted"],
                             "updated_at": item["updated_at"],
@@ -105,10 +145,21 @@ class SyncBatchView(APIView):
                         id=row_id,
                         defaults={
                             "user": user,
+                            "title": item.get("title", ""),
                             "timeframe": item["timeframe"],
                             "target_amount": item["target_amount"],
                             "current_amount": item["current_amount"],
                             "global_stop_loss": item["global_stop_loss"],
+                            "slice_lock_enabled": item.get("slice_lock_enabled", True),
+                            "rebalance_on_account_stop": item.get(
+                                "rebalance_on_account_stop", False
+                            ),
+                            "session_pacing_enabled": item.get(
+                                "session_pacing_enabled", False
+                            ),
+                            "inter_session_cooldown_minutes": item.get(
+                                "inter_session_cooldown_minutes", 45
+                            ),
                             "start_time": item["start_time"],
                             "end_time": item["end_time"],
                             "status": item["status"],
@@ -142,9 +193,14 @@ class SyncBatchView(APIView):
                             "game_id": item["game_id"],
                             "allocated_amount": item["allocated_amount"],
                             "current_amount": item["current_amount"],
+                            "reference_wallet": item.get("reference_wallet", "50000.00"),
+                            "account_daily_stop_loss": item.get(
+                                "account_daily_stop_loss", "18500.00"
+                            ),
                             "strategy_id": item["strategy_id"],
                             "status": item["status"],
                             "auto_lock_on_hit": item["auto_lock_on_hit"],
+                            "is_slice_locked": item.get("is_slice_locked", False),
                             "updated_at": item["updated_at"],
                         },
                     )
@@ -175,6 +231,11 @@ class SyncBatchView(APIView):
                     },
                 )
                 synced_ids["bet_ledger"].append(row_id)
+
+            orch_payload = payload.get("orchestrator_config")
+            if orch_payload is not None:
+                _upsert_orchestrator_config(user, orch_payload)
+                synced_ids["orchestrator_config"] = [str(user.pk)]
 
         counts = {key: len(values) for key, values in synced_ids.items()}
         return Response(
@@ -236,6 +297,7 @@ class SyncRestoreView(APIView):
         bet_ledger = CloudBetLedger.objects.filter(
             user=user, timestamp__gte=since
         ).order_by("-timestamp")[:ledger_limit]
+        orchestrator_cfg = UserOrchestratorConfig.get_for_user(user)
 
         return Response(
             {
@@ -246,6 +308,48 @@ class SyncRestoreView(APIView):
                 "targets": CloudTargetSyncSerializer(targets, many=True).data,
                 "target_splits": CloudTargetSplitSyncSerializer(target_splits, many=True).data,
                 "bet_ledger": CloudBetLedgerSyncSerializer(bet_ledger, many=True).data,
+                "orchestrator_config": UserOrchestratorConfigSerializer(orchestrator_cfg).data,
             },
             status=status.HTTP_200_OK,
         )
+
+
+class UserOrchestratorConfigView(APIView):
+    """Read or update subscriber-level multi-tab orchestrator, pacing, and hard AI risk ceilings."""
+
+    permission_classes = [IsActiveSubscriber]
+
+    @extend_schema(
+        summary="Get subscriber multi-tab orchestrator config and hard AI risk ceilings",
+        responses={200: UserOrchestratorConfigSerializer},
+    )
+    def get(self, request):
+        cfg = UserOrchestratorConfig.get_for_user(request.user)
+        return Response(UserOrchestratorConfigSerializer(cfg).data, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        summary="Replace subscriber multi-tab orchestrator config and hard AI risk ceilings",
+        request=UserOrchestratorConfigSerializer,
+        responses={200: UserOrchestratorConfigSerializer},
+    )
+    def put(self, request):
+        return self._save(request, partial=False)
+
+    @extend_schema(
+        summary="Partially update subscriber multi-tab orchestrator config and hard AI risk ceilings",
+        request=UserOrchestratorConfigSerializer,
+        responses={200: UserOrchestratorConfigSerializer},
+    )
+    def patch(self, request):
+        return self._save(request, partial=True)
+
+    def _save(self, request, *, partial: bool):
+        cfg = UserOrchestratorConfig.get_for_user(request.user)
+        serializer = UserOrchestratorConfigSerializer(cfg, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        updated = serializer.save()
+        if not serializer.validated_data.get("updated_at_ms"):
+            updated.updated_at_ms = int(time.time() * 1000)
+            updated.save(update_fields=["updated_at_ms", "updated_at"])
+        return Response(UserOrchestratorConfigSerializer(updated).data, status=status.HTTP_200_OK)
+

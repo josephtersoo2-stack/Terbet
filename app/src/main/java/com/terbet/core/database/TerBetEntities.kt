@@ -25,6 +25,13 @@ data class StrategyEntity(
     @ColumnInfo(name = "stop_loss") val stopLoss: BigDecimal,
     @ColumnInfo(name = "custom_ladder_json") val customLadderJson: String? = null,
     @ColumnInfo(name = "extra_config_json") val extraConfigJson: String? = null,
+    @ColumnInfo(name = "progression_mode") val progressionMode: String = "UNIFORM_MULTIPLIER",
+    @ColumnInfo(name = "bet_panel_index") val betPanelIndex: Int = 1,
+    @ColumnInfo(name = "cold_pause_enabled") val coldPauseEnabled: Int = 1,
+    @ColumnInfo(name = "cold_pause_after_step") val coldPauseAfterStep: Int = 3,
+    @ColumnInfo(name = "max_single_bet_cap") val maxSingleBetCap: BigDecimal = com.terbet.core.model.MoneyMath.ngn(15000),
+    @ColumnInfo(name = "max_sequence_risk_pct_wallet") val maxSequenceRiskPctWallet: BigDecimal = com.terbet.core.model.MoneyMath.ngn(40),
+    @ColumnInfo(name = "on_max_step_loss_action") val onMaxStepLossAction: String = "STOP_AND_ALERT",
     @ColumnInfo(name = "is_template") val isTemplate: Int = 0,
     @ColumnInfo(name = "synced_to_cloud") val syncedToCloud: Int = 0,
     @ColumnInfo(name = "updated_at") val updatedAt: Long
@@ -39,6 +46,10 @@ data class TargetEntity(
     @ColumnInfo(name = "target_amount") val targetAmount: BigDecimal,
     @ColumnInfo(name = "current_amount") val currentAmount: BigDecimal,
     @ColumnInfo(name = "global_stop_loss") val globalStopLoss: BigDecimal,
+    @ColumnInfo(name = "slice_lock_enabled") val sliceLockEnabled: Int = 1,
+    @ColumnInfo(name = "rebalance_on_account_stop") val rebalanceOnAccountStop: Int = 0,
+    @ColumnInfo(name = "session_pacing_enabled") val sessionPacingEnabled: Int = 0,
+    @ColumnInfo(name = "inter_session_cooldown_minutes") val interSessionCooldownMinutes: Int = 45,
     @ColumnInfo(name = "start_time") val startTime: Long,
     @ColumnInfo(name = "end_time") val endTime: Long,
     val status: String,
@@ -74,9 +85,12 @@ data class TargetSplitEntity(
     @ColumnInfo(name = "game_id") val gameId: String,
     @ColumnInfo(name = "allocated_amount") val allocatedAmount: BigDecimal,
     @ColumnInfo(name = "current_amount") val currentAmount: BigDecimal,
+    @ColumnInfo(name = "reference_wallet") val referenceWallet: BigDecimal = com.terbet.core.model.MoneyMath.ngn(50000),
+    @ColumnInfo(name = "account_daily_stop_loss") val accountDailyStopLoss: BigDecimal = com.terbet.core.model.MoneyMath.ngn(18500),
     @ColumnInfo(name = "strategy_id") val strategyId: String,
     val status: String,
     @ColumnInfo(name = "auto_lock_on_hit") val autoLockOnHit: Int = 1,
+    @ColumnInfo(name = "is_slice_locked") val isSliceLocked: Int = 0,
     @ColumnInfo(name = "updated_at") val updatedAt: Long
 )
 
@@ -138,6 +152,12 @@ data class BotRuntimeStateEntity(
     @ColumnInfo(name = "is_running") val isRunning: Int = 0,
     @ColumnInfo(name = "needs_resume_confirmation") val needsResumeConfirmation: Int = 0,
     @ColumnInfo(name = "last_known_balance") val lastKnownBalance: BigDecimal,
+    @ColumnInfo(name = "tab_state") val tabState: String = "IDLE",
+    @ColumnInfo(name = "cooloff_rounds_remaining") val cooloffRoundsRemaining: Int = 0,
+    @ColumnInfo(name = "cooloff_until_ms") val cooloffUntilMs: Long = 0L,
+    @ColumnInfo(name = "consecutive_clears") val consecutiveClears: Int = 0,
+    @ColumnInfo(name = "signal_valid_until_round") val signalValidUntilRound: Long = 0L,
+    @ColumnInfo(name = "pending_config_edits_json") val pendingConfigEditsJson: String? = null,
     @ColumnInfo(name = "updated_at") val updatedAt: Long
 )
 
@@ -247,4 +267,32 @@ data class SavedLoginEntity(
     @ColumnInfo(name = "password_iv") val passwordIv: String,
     @ColumnInfo(name = "updated_at") val updatedAt: Long
 )
+
+@Entity(tableName = "orchestrator_config")
+data class OrchestratorConfigEntity(
+    @PrimaryKey val id: String = "default",
+    @ColumnInfo(name = "arbitration_mode") val arbitrationMode: String = "PARALLEL_PER_WALLET",
+    @ColumnInfo(name = "max_concurrent_active_tabs") val maxConcurrentActiveTabs: Int = 3,
+    @ColumnInfo(name = "deep_ladder_safety_enabled") val deepLadderSafetyEnabled: Int = 1,
+    @ColumnInfo(name = "max_concurrent_deep_ladders") val maxConcurrentDeepLadders: Int = 2,
+    @ColumnInfo(name = "deep_ladder_step_threshold") val deepLadderStepThreshold: Int = 4,
+    @ColumnInfo(name = "dispatch_jitter_min_ms") val dispatchJitterMinMs: Int = 50,
+    @ColumnInfo(name = "dispatch_jitter_max_ms") val dispatchJitterMaxMs: Int = 150,
+    @ColumnInfo(name = "signal_expiry_rounds") val signalExpiryRounds: Int = 1,
+    @ColumnInfo(name = "fleet_daily_profit_target") val fleetDailyProfitTarget: BigDecimal = com.terbet.core.model.MoneyMath.ngn(5000),
+    @ColumnInfo(name = "fleet_daily_stop_loss") val fleetDailyStopLoss: BigDecimal = com.terbet.core.model.MoneyMath.ngn(37000),
+    @ColumnInfo(name = "slice_lock_enabled") val sliceLockEnabled: Int = 1,
+    @ColumnInfo(name = "rebalance_on_account_stop") val rebalanceOnAccountStop: Int = 0,
+    @ColumnInfo(name = "session_pacing_enabled") val sessionPacingEnabled: Int = 0,
+    @ColumnInfo(name = "session_pacing_splits_json") val sessionPacingSplitsJson: String = """[{"sessionIndex":1,"targetProfitNgn":1500},{"sessionIndex":2,"targetProfitNgn":1500},{"sessionIndex":3,"targetProfitNgn":2000}]""",
+    @ColumnInfo(name = "inter_session_cooldown_minutes") val interSessionCooldownMinutes: Int = 45,
+    @ColumnInfo(name = "max_steps_ceiling") val maxStepsCeiling: Int = 6,
+    @ColumnInfo(name = "max_base_stake") val maxBaseStake: BigDecimal = com.terbet.core.model.MoneyMath.ngn(200),
+    @ColumnInfo(name = "max_account_daily_stop_loss") val maxAccountDailyStopLoss: BigDecimal = com.terbet.core.model.MoneyMath.ngn(18500),
+    @ColumnInfo(name = "max_fleet_daily_stop_loss") val maxFleetDailyStopLoss: BigDecimal = com.terbet.core.model.MoneyMath.ngn(37000),
+    @ColumnInfo(name = "max_single_bet_cap") val maxSingleBetCap: BigDecimal? = com.terbet.core.model.MoneyMath.ngn(15000),
+    @ColumnInfo(name = "synced_to_cloud") val syncedToCloud: Int = 0,
+    @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long = 0L
+)
+
 

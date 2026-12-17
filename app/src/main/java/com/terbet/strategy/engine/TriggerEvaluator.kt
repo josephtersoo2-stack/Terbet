@@ -100,4 +100,107 @@ class TriggerEvaluator {
         }
         return streak
     }
+
+    data class ColdResumeProgress(
+        val isReadyToResume: Boolean,
+        val consecutiveClears: Int,
+        val cooloffRoundsRemaining: Int,
+        val statusSummary: String
+    )
+
+    /**
+     * Cold-Wave Pause Trigger:
+     * Activates after a loss at >= [strategy.coldPauseAfterStep] when the rolling window contains
+     * at least [extra.coldClusterMinLowHits] low crashes (< targetOdds or < waitBelowOdds).
+     */
+    fun shouldEnterColdWavePause(
+        strategy: StrategyEntity,
+        extra: ExtraStrategyConfig,
+        stepJustLost: Int,
+        recentMultipliersOldestFirst: List<BigDecimal>
+    ): Boolean {
+        if (strategy.coldPauseEnabled != 1) return false
+        if (stepJustLost < strategy.coldPauseAfterStep.coerceAtLeast(1)) return false
+        val windowSize = extra.coldClusterWindowRounds.coerceAtLeast(1)
+        val minLowHits = extra.coldClusterMinLowHits.coerceAtLeast(1)
+        val window = recentMultipliersOldestFirst.takeLast(windowSize)
+        if (window.isEmpty()) return false
+        val lowCeiling = strategy.targetOdds.max(strategy.waitBelowOdds)
+        val lowCount = window.count { it < lowCeiling }
+        return lowCount >= minLowHits
+    }
+
+    /**
+     * Evaluates whether a tab currently in PARKED_COOLOFF is ready to resume.
+     */
+    fun evaluateColdWaveResume(
+        strategy: StrategyEntity,
+        extra: ExtraStrategyConfig,
+        latestCrash: BigDecimal?,
+        currentConsecutiveClears: Int,
+        cooloffRoundsRemaining: Int,
+        cooloffUntilMs: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): ColdResumeProgress {
+        return when (extra.coldResumeMode.uppercase()) {
+            "CONSECUTIVE_CLEARS" -> {
+                val req = extra.coldConsecutiveClearsRequired.coerceAtLeast(1)
+                val nextClears = if (latestCrash != null && latestCrash >= strategy.targetOdds) {
+                    currentConsecutiveClears + 1
+                } else {
+                    0
+                }
+                val ready = nextClears >= req
+                ColdResumeProgress(
+                    isReadyToResume = ready,
+                    consecutiveClears = nextClears,
+                    cooloffRoundsRemaining = 0,
+                    statusSummary = if (ready) {
+                        "Cold-Wave cleared ($nextClears/$req ≥ ${MoneyMath.formatMultiplier(strategy.targetOdds)})"
+                    } else {
+                        "Cooloff $nextClears/$req clears (≥ ${MoneyMath.formatMultiplier(strategy.targetOdds)})"
+                    }
+                )
+            }
+
+            "COOLDOWN_ROUNDS" -> {
+                val rem = (cooloffRoundsRemaining - 1).coerceAtLeast(0)
+                ColdResumeProgress(
+                    isReadyToResume = rem == 0,
+                    consecutiveClears = 0,
+                    cooloffRoundsRemaining = rem,
+                    statusSummary = if (rem == 0) {
+                        "Cooldown rounds complete"
+                    } else {
+                        "Cooloff $rem round(s) remaining"
+                    }
+                )
+            }
+
+            "COOLDOWN_MINUTES" -> {
+                val ready = nowMs >= cooloffUntilMs
+                val remSec = ((cooloffUntilMs - nowMs) / 1000L).coerceAtLeast(0L)
+                ColdResumeProgress(
+                    isReadyToResume = ready,
+                    consecutiveClears = 0,
+                    cooloffRoundsRemaining = 0,
+                    statusSummary = if (ready) {
+                        "Cooldown timer elapsed"
+                    } else {
+                        "Cooloff ${remSec}s remaining"
+                    }
+                )
+            }
+
+            else -> {
+                ColdResumeProgress(
+                    isReadyToResume = false,
+                    consecutiveClears = currentConsecutiveClears,
+                    cooloffRoundsRemaining = cooloffRoundsRemaining,
+                    statusSummary = "Paused (Manual resume required)"
+                )
+            }
+        }
+    }
 }
+

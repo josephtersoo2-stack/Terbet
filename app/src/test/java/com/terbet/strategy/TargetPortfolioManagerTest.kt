@@ -177,12 +177,12 @@ class TargetPortfolioManagerTest {
     }
 
     @Test
-    fun seederCreatesNoDefaultSplitsAndSupportsMultiTargetTitleAndSplitDelete() = runTest {
+    fun seederCreatesDefaultPresetSplitsAndSupportsMultiTargetTitleAndSplitDelete() = runTest {
         TerBetDatabaseSeeder.seedIfEmpty(db)
 
-        // Fresh install should NOT have default multi-game target splits or hardcoded live sessions
+        // Fresh install seeds 3 preset account splits (BC.Game, Football.com, iLotBet) with zero hardcoded browser tabs/running bots
         val initialSplits = db.targetDao().getSplitsForTarget("target_daily_current")
-        assertTrue(initialSplits.isEmpty())
+        assertEquals(3, initialSplits.size)
         assertTrue(db.workspaceDao().observeTabs().first().isEmpty())
         assertTrue(db.workspaceDao().getRunningStates().isEmpty())
 

@@ -20,6 +20,10 @@ data class SyncStrategyDto(
     val id: String,
     val name: String,
     @SerialName("strategy_type") val strategyType: String,
+    @SerialName("progression_mode") val progressionMode: String = "UNIFORM_MULTIPLIER",
+    @SerialName("bet_panel_index") val betPanelIndex: Int = 1,
+    @SerialName("cold_pause_enabled") val coldPauseEnabled: Boolean = true,
+    @SerialName("cold_pause_after_step") val coldPauseAfterStep: Int = 3,
     @SerialName("config_json") val configJson: JsonObject,
     @SerialName("is_deleted") val isDeleted: Boolean = false,
     @SerialName("updated_at") val updatedAt: Long
@@ -28,10 +32,15 @@ data class SyncStrategyDto(
 @Serializable
 data class SyncTargetDto(
     val id: String,
+    val title: String = "",
     val timeframe: String,
     @SerialName("target_amount") val targetAmount: String,
     @SerialName("current_amount") val currentAmount: String,
-    @SerialName("global_stop_loss") val globalStopLoss: String = "5000.00",
+    @SerialName("global_stop_loss") val globalStopLoss: String = "37000.00",
+    @SerialName("slice_lock_enabled") val sliceLockEnabled: Boolean = true,
+    @SerialName("rebalance_on_account_stop") val rebalanceOnAccountStop: Boolean = false,
+    @SerialName("session_pacing_enabled") val sessionPacingEnabled: Boolean = false,
+    @SerialName("inter_session_cooldown_minutes") val interSessionCooldownMinutes: Int = 45,
     @SerialName("start_time") val startTime: Long,
     @SerialName("end_time") val endTime: Long,
     val status: String,
@@ -46,10 +55,38 @@ data class SyncTargetSplitDto(
     @SerialName("game_id") val gameId: String,
     @SerialName("allocated_amount") val allocatedAmount: String,
     @SerialName("current_amount") val currentAmount: String,
+    @SerialName("reference_wallet") val referenceWallet: String = "50000.00",
+    @SerialName("account_daily_stop_loss") val accountDailyStopLoss: String = "18500.00",
     @SerialName("strategy_id") val strategyId: String,
     val status: String,
     @SerialName("auto_lock_on_hit") val autoLockOnHit: Boolean = true,
+    @SerialName("is_slice_locked") val isSliceLocked: Boolean = false,
     @SerialName("updated_at") val updatedAt: Long
+)
+
+@Serializable
+data class OrchestratorConfigDto(
+    @SerialName("arbitration_mode") val arbitrationMode: String = "PARALLEL_PER_WALLET",
+    @SerialName("max_concurrent_active_tabs") val maxConcurrentActiveTabs: Int = 3,
+    @SerialName("deep_ladder_safety_enabled") val deepLadderSafetyEnabled: Boolean = true,
+    @SerialName("max_concurrent_deep_ladders") val maxConcurrentDeepLadders: Int = 2,
+    @SerialName("deep_ladder_step_threshold") val deepLadderStepThreshold: Int = 4,
+    @SerialName("dispatch_jitter_min_ms") val dispatchJitterMinMs: Int = 50,
+    @SerialName("dispatch_jitter_max_ms") val dispatchJitterMaxMs: Int = 150,
+    @SerialName("signal_expiry_rounds") val signalExpiryRounds: Int = 1,
+    @SerialName("fleet_daily_profit_target") val fleetDailyProfitTarget: String = "5000.00",
+    @SerialName("fleet_daily_stop_loss") val fleetDailyStopLoss: String = "37000.00",
+    @SerialName("slice_lock_enabled") val sliceLockEnabled: Boolean = true,
+    @SerialName("rebalance_on_account_stop") val rebalanceOnAccountStop: Boolean = false,
+    @SerialName("session_pacing_enabled") val sessionPacingEnabled: Boolean = false,
+    @SerialName("session_pacing_splits_json") val sessionPacingSplitsJson: List<JsonObject> = emptyList(),
+    @SerialName("inter_session_cooldown_minutes") val interSessionCooldownMinutes: Int = 45,
+    @SerialName("max_steps_ceiling") val maxStepsCeiling: Int = 6,
+    @SerialName("max_base_stake") val maxBaseStake: String = "200.00",
+    @SerialName("max_account_daily_stop_loss") val maxAccountDailyStopLoss: String = "18500.00",
+    @SerialName("max_fleet_daily_stop_loss") val maxFleetDailyStopLoss: String = "37000.00",
+    @SerialName("max_single_bet_cap") val maxSingleBetCap: String? = "15000.00",
+    @SerialName("updated_at_ms") val updatedAtMs: Long = 0L
 )
 
 @Serializable
@@ -78,7 +115,8 @@ data class SyncBatchRequest(
     val strategies: List<SyncStrategyDto> = emptyList(),
     val targets: List<SyncTargetDto> = emptyList(),
     @SerialName("target_splits") val targetSplits: List<SyncTargetSplitDto> = emptyList(),
-    @SerialName("bet_ledger") val betLedger: List<SyncLedgerDto> = emptyList()
+    @SerialName("bet_ledger") val betLedger: List<SyncLedgerDto> = emptyList(),
+    @SerialName("orchestrator_config") val orchestratorConfig: OrchestratorConfigDto? = null
 )
 
 @Serializable
@@ -95,7 +133,8 @@ data class SyncRestoreResponse(
     val strategies: List<SyncStrategyDto> = emptyList(),
     val targets: List<SyncTargetDto> = emptyList(),
     @SerialName("target_splits") val targetSplits: List<SyncTargetSplitDto> = emptyList(),
-    @SerialName("bet_ledger") val betLedger: List<SyncLedgerDto> = emptyList()
+    @SerialName("bet_ledger") val betLedger: List<SyncLedgerDto> = emptyList(),
+    @SerialName("orchestrator_config") val orchestratorConfig: OrchestratorConfigDto? = null
 )
 
 @Serializable

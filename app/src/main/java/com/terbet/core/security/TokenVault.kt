@@ -55,17 +55,17 @@ class SharedPrefsTokenVaultStorage(
     override fun getString(key: String): String? = prefs.getString(key, null)
 
     override fun putString(key: String, value: String) {
-        prefs.edit().putString(key, value).apply()
+        prefs.edit().putString(key, value).commit()
     }
 
     override fun remove(key: String) {
-        prefs.edit().remove(key).apply()
+        prefs.edit().remove(key).commit()
     }
 
     override fun clearKeys(keys: Collection<String>) {
         prefs.edit().apply {
             keys.forEach { remove(it) }
-        }.apply()
+        }.commit()
     }
 }
 

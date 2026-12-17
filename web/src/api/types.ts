@@ -10,7 +10,64 @@ export type RemoteCommandType =
   | 'REMOTE_PAUSE'
   | 'REMOTE_EMERGENCY_STOP'
   | 'PUSH_OTA_SELECTOR'
-  | 'FORCE_LOGOUT';
+  | 'FORCE_LOGOUT'
+  | 'PAUSE_SINGLE_TAB'
+  | 'RESET_TAB_STEP'
+  | 'FORCE_FLEET_PAUSE';
+
+export type ArbitrationMode =
+  | 'PARALLEL_PER_WALLET'
+  | 'HYBRID_STEP_HANDOVER'
+  | 'STRICT_SINGLE_MUTEX';
+
+export type TabState =
+  | 'IDLE'
+  | 'SCOUTING'
+  | 'ACTIVE_CYCLE'
+  | 'PARKED_COOLOFF'
+  | 'READY_TO_RESUME'
+  | 'SLICE_LOCKED'
+  | 'STOP_LOSS_HALTED'
+  | 'DOM_ERROR';
+
+export interface TabSummary {
+  tab_id: string;
+  provider_id: string;
+  game_id: string;
+  tab_state: TabState;
+  martingale_step: number;
+  max_steps: number;
+  current_stake: string;
+  slice_pnl: string;
+  slice_target: string;
+  cooloff_progress: string;
+  live_balance: string;
+}
+
+export interface UserOrchestratorConfig {
+  arbitration_mode: ArbitrationMode;
+  max_concurrent_active_tabs: number;
+  deep_ladder_safety_enabled: boolean;
+  max_concurrent_deep_ladders: number;
+  deep_ladder_step_threshold: number;
+  dispatch_jitter_min_ms: number;
+  dispatch_jitter_max_ms: number;
+  signal_expiry_rounds: number;
+  fleet_daily_profit_target: string;
+  fleet_daily_stop_loss: string;
+  slice_lock_enabled: boolean;
+  rebalance_on_account_stop: boolean;
+  session_pacing_enabled: boolean;
+  session_pacing_splits_json: Record<string, unknown>[];
+  inter_session_cooldown_minutes: number;
+  max_steps_ceiling: number;
+  max_base_stake: string;
+  max_account_daily_stop_loss: string;
+  max_fleet_daily_stop_loss: string;
+  max_single_bet_cap: string | null;
+  updated_at_ms: number;
+  updated_at: string | null;
+}
 
 export interface SubscriptionSummary {
   plan_name: string;
@@ -75,6 +132,10 @@ export interface BotLiveSession {
   live_balance: string;
   session_profit: string;
   open_tabs_count: number;
+  arbitration_mode?: ArbitrationMode;
+  fleet_pnl?: string;
+  fleet_stop_loss_remaining?: string;
+  tab_summaries?: TabSummary[];
   last_event_text: string;
   last_heartbeat_at: string;
 }
@@ -100,10 +161,15 @@ export interface FleetResponse {
 
 export interface CloudTarget {
   id: string;
+  title?: string;
   timeframe: string;
   target_amount: string;
   current_amount: string;
   global_stop_loss: string;
+  slice_lock_enabled?: boolean;
+  rebalance_on_account_stop?: boolean;
+  session_pacing_enabled?: boolean;
+  inter_session_cooldown_minutes?: number;
   start_time: number;
   end_time: number;
   status: string;
@@ -117,9 +183,12 @@ export interface CloudTargetSplit {
   game_id: string;
   allocated_amount: string;
   current_amount: string;
+  reference_wallet?: string;
+  account_daily_stop_loss?: string;
   strategy_id: string;
   status: string;
   auto_lock_on_hit: boolean;
+  is_slice_locked?: boolean;
   updated_at: number;
 }
 
@@ -127,6 +196,10 @@ export interface CloudStrategy {
   id: string;
   name: string;
   strategy_type: string;
+  progression_mode?: string;
+  bet_panel_index?: number;
+  cold_pause_enabled?: boolean;
+  cold_pause_after_step?: number;
   config_json: Record<string, unknown>;
   is_deleted: boolean;
   updated_at: number;
@@ -184,6 +257,7 @@ export interface UserDetailResponse {
     last_login: string | null;
   };
   subscription: SubscriptionSummary | null;
+  orchestrator_config?: UserOrchestratorConfig;
   devices: UserDevice[];
   live_sessions: BotLiveSession[];
   targets: CloudTarget[];

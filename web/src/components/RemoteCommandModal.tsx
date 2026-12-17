@@ -1,5 +1,15 @@
 import { useState } from 'react';
-import { AlertTriangle, Loader2, OctagonAlert, PauseCircle, RefreshCw, ShieldOff, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Loader2,
+  OctagonAlert,
+  PauseCircle,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  ShieldOff,
+  X,
+} from 'lucide-react';
 import type { RemoteCommandType } from '../api/types';
 
 interface RemoteCommandModalProps {
@@ -7,6 +17,7 @@ interface RemoteCommandModalProps {
   username: string;
   deviceUuid: string;
   command: RemoteCommandType;
+  targetLabel?: string;
   isSubmitting: boolean;
   onConfirm: (reason: string) => void;
   onCancel: () => void;
@@ -54,6 +65,30 @@ const COMMAND_META: Record<
     danger: true,
     icon: ShieldOff,
   },
+  PAUSE_SINGLE_TAB: {
+    title: 'Pause Single Betting Tab',
+    description:
+      'Disarms and parks only the selected browser tab while keeping other open wallet tabs running.',
+    buttonLabel: 'Pause Tab',
+    danger: false,
+    icon: PauseCircle,
+  },
+  RESET_TAB_STEP: {
+    title: 'Reset Tab Martingale Step',
+    description:
+      'Resets the selected tab’s Martingale ladder back to Step 1 after current round settlement.',
+    buttonLabel: 'Reset Tab Step',
+    danger: false,
+    icon: RotateCcw,
+  },
+  FORCE_FLEET_PAUSE: {
+    title: 'Force Fleet Pause Across All Tabs',
+    description:
+      'Immediately pauses every active tab in the multi-tab fleet on this device.',
+    buttonLabel: 'Force Fleet Pause',
+    danger: true,
+    icon: ShieldAlert,
+  },
 };
 
 export function RemoteCommandModal({
@@ -61,6 +96,7 @@ export function RemoteCommandModal({
   username,
   deviceUuid,
   command,
+  targetLabel,
   isSubmitting,
   onConfirm,
   onCancel,
@@ -90,6 +126,7 @@ export function RemoteCommandModal({
               <h3 className="text-base font-semibold text-white">{meta.title}</h3>
               <p className="font-mono text-xs text-slate-400">
                 {username} • {deviceUuid.slice(0, 14)}
+                {targetLabel ? ` • ${targetLabel}` : ''}
               </p>
             </div>
           </div>

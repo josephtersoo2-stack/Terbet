@@ -112,6 +112,13 @@ class BotEngineService : LifecycleService() {
             val tab = primary?.let { container.database.workspaceDao().getTabById(it.tabId) }
             val snap = primary?.let { container.strategyEngineManager.snapshots.value[it.tabId] }
             val strategy = primary?.let { container.database.strategyDao().getById(it.strategyId) }
+            val orchCfg = container.multiTabOrchestrator.getOrSeedConfig()
+            val dailyTarget = container.database.targetDao().getLatestNonArchivedTargetForTimeframe("DAILY")
+            val fleetPnl = dailyTarget?.currentAmount ?: com.terbet.core.model.MoneyMath.ZERO
+            val fleetSlRemaining = orchCfg.fleetDailyStopLoss.add(fleetPnl).max(com.terbet.core.model.MoneyMath.ZERO)
+            val tabSummaries = container.multiTabOrchestrator.buildCompactTabSummaries(
+                container.strategyEngineManager.snapshots.value
+            )
 
             RealtimeHeartbeatRequestDto(
                 deviceUuid = deviceUuid,
@@ -125,6 +132,10 @@ class BotEngineService : LifecycleService() {
                 liveBalance = (snap?.activeBalance ?: primary?.lastKnownBalance)?.toPlainString() ?: "0.00",
                 sessionProfit = (primary?.sessionProfit)?.toPlainString() ?: "0.00",
                 openTabsCount = container.tabManager.getOpenTabIds().size,
+                arbitrationMode = orchCfg.arbitrationMode,
+                fleetPnl = fleetPnl.toPlainString(),
+                fleetStopLossRemaining = fleetSlRemaining.toPlainString(),
+                tabSummaries = tabSummaries,
                 activeTabTitle = tab?.title.orEmpty(),
                 isRunning = runningStates.isNotEmpty(),
                 lastEventText = snap?.statusLog.orEmpty()

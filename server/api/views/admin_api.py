@@ -32,6 +32,7 @@ from api.models import (
     CloudTargetSplit,
     RemoteCommandLog,
     UserDevice,
+    UserOrchestratorConfig,
     UserPrivateFile,
     UserProfile,
 )
@@ -48,6 +49,7 @@ from api.serializers import (
     RemoteCommandRequestSerializer,
     SubscriptionSummarySerializer,
     UserDeviceSerializer,
+    UserOrchestratorConfigSerializer,
     UserPrivateFileSerializer,
 )
 from api.services.entitlement import active_seat_count
@@ -238,6 +240,7 @@ class AdminUserDetailView(APIView):
         recent_commands = RemoteCommandLog.objects.filter(
             target_device__user=target_user
         ).select_related("issued_by", "target_device").order_by("-created_at")[:20]
+        orchestrator_cfg = UserOrchestratorConfig.get_for_user(target_user)
 
         return Response(
             {
@@ -255,6 +258,7 @@ class AdminUserDetailView(APIView):
                 "subscription": (
                     SubscriptionSummarySerializer(subscription).data if subscription else None
                 ),
+                "orchestrator_config": UserOrchestratorConfigSerializer(orchestrator_cfg).data,
                 "devices": UserDeviceSerializer(devices, many=True).data,
                 "live_sessions": BotLiveSessionSerializer(live_sessions, many=True).data,
                 "targets": CloudTargetSyncSerializer(targets, many=True).data,
@@ -320,10 +324,14 @@ class AdminDeviceCommandView(APIView):
                 session.status = "OFFLINE"
                 session.last_event_text = f"FORCE_LOGOUT by {request.user.username}"
                 session.save(update_fields=["status", "last_event_text", "last_heartbeat_at"])
-            elif command in ("REMOTE_PAUSE", "REMOTE_EMERGENCY_STOP"):
+            elif command in ("REMOTE_PAUSE", "REMOTE_EMERGENCY_STOP", "FORCE_FLEET_PAUSE"):
                 session.status = "PAUSED"
                 session.last_event_text = f"{command} by {request.user.username}"
                 session.save(update_fields=["status", "last_event_text", "last_heartbeat_at"])
+            elif command in ("PAUSE_SINGLE_TAB", "RESET_TAB_STEP"):
+                target_tab = str(payload_json.get("tab_id") or payload_json.get("provider_id") or "tab")
+                session.last_event_text = f"{command} ({target_tab}) by {request.user.username}"[:255]
+                session.save(update_fields=["last_event_text", "last_heartbeat_at"])
 
         now_iso = timezone.now().isoformat()
         publisher = get_realtime_publisher()
@@ -348,6 +356,10 @@ class AdminDeviceCommandView(APIView):
                         **fleet_data,
                         "live_balance": str(session.live_balance),
                         "session_profit": str(session.session_profit),
+                        "fleet_pnl": str(session.fleet_pnl),
+                        "fleet_stop_loss_remaining": str(session.fleet_stop_loss_remaining),
+                        "arbitration_mode": session.arbitration_mode,
+                        "tab_summaries": session.tab_summaries_json,
                         "event_type": command,
                         "message": session.last_event_text,
                         "timestamp": now_iso,

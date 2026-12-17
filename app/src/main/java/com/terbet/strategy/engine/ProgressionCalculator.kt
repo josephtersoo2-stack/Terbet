@@ -1,8 +1,9 @@
 package com.terbet.strategy.engine
 
 import com.terbet.core.database.StrategyEntity
+import com.terbet.core.model.LiveLadderRow
 import com.terbet.core.model.MoneyMath
-import com.terbet.core.model.PanelAssignment
+import com.terbet.core.model.ProgressionMode
 import com.terbet.core.model.StrategyConfig
 import com.terbet.core.model.StrategyType
 import com.terbet.strategy.model.CustomLadderStep
@@ -11,11 +12,12 @@ import com.terbet.strategy.model.PlannedBet
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.math.BigDecimal
+import java.math.RoundingMode
 
 /**
- * Deterministic 8-Strategy Progression Engine.
+ * Deterministic 8-Strategy & 4-Progression-Mode Engine.
  * All currency and multiplier math uses java.math.BigDecimal (scale 2, HALF_UP)
- * with sportsbook table-limit clamping (₦20 – ₦150,000 by default).
+ * with sportsbook table-limit & rounding increment clamping (zero Float/Double drift).
  */
 class ProgressionCalculator {
 
@@ -65,6 +67,37 @@ class ProgressionCalculator {
         }
     }
 
+    fun resolveProgressionMode(strategy: StrategyEntity): ProgressionMode {
+        if (strategy.type.equals("RECOVERY_LADDER", ignoreCase = true) &&
+            strategy.progressionMode.equals("UNIFORM_MULTIPLIER", ignoreCase = true)
+        ) {
+            return ProgressionMode.CUSTOM_STEP_TABLE
+        }
+        return runCatching { ProgressionMode.valueOf(strategy.progressionMode.uppercase()) }
+            .getOrDefault(ProgressionMode.UNIFORM_MULTIPLIER)
+    }
+
+    /**
+     * Rounds a stake to the configured increment (e.g. ₦10.00) and enforces table + strategy caps.
+     */
+    fun roundAndCapStake(
+        rawStake: BigDecimal,
+        strategy: StrategyEntity,
+        extra: ExtraStrategyConfig,
+        roundUp: Boolean = false
+    ): BigDecimal {
+        val cap = strategy.maxSingleBetCap.takeIf { it > MoneyMath.ZERO } ?: MoneyMath.DEFAULT_MAX_TABLE_STAKE
+        val effectiveMax = cap.min(MoneyMath.DEFAULT_MAX_TABLE_STAKE).max(MoneyMath.DEFAULT_MIN_TABLE_STAKE)
+        val increment = MoneyMath.safeParseNgn(extra.stakeRoundingIncrement, MoneyMath.ZERO)
+        val rounded = if (increment > MoneyMath.ZERO) {
+            val units = rawStake.divide(increment, 0, if (roundUp) RoundingMode.CEILING else MoneyMath.ROUNDING)
+            units.multiply(increment).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+        } else {
+            rawStake.setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+        }
+        return MoneyMath.clampStake(rounded, MoneyMath.DEFAULT_MIN_TABLE_STAKE, effectiveMax)
+    }
+
     /**
      * Builds the concrete panel wager(s) for the current progression step.
      */
@@ -74,40 +107,54 @@ class ProgressionCalculator {
         currentStake: BigDecimal
     ): List<PlannedBet> {
         val extra = parseExtra(strategy.extraConfigJson)
-        val safeStake = MoneyMath.clampStake(
-            if (currentStake > MoneyMath.ZERO) currentStake else strategy.baseStake
+        val safeStake = roundAndCapStake(
+            if (currentStake > MoneyMath.ZERO) currentStake else strategy.baseStake,
+            strategy = strategy,
+            extra = extra
         )
         val baseOdds = strategy.targetOdds.max(MoneyMath.MIN_ODDS)
+        val mode = resolveProgressionMode(strategy)
+        val primaryPanel = strategy.betPanelIndex.coerceIn(1, 3).let { idx ->
+            if (idx == 1 && strategy.panelAssignment.equals("PANEL_2", ignoreCase = true)) 2 else idx
+        }
+
+        if (mode == ProgressionMode.CUSTOM_STEP_TABLE || strategy.type.equals("RECOVERY_LADDER", ignoreCase = true)) {
+            val ladder = parseLadder(strategy.customLadderJson)
+            val matched = ladder.firstOrNull { it.step == currentStep } ?: ladder.lastOrNull()
+            val stake = if (matched != null) {
+                roundAndCapStake(MoneyMath.ngn(matched.stake.toString()), strategy, extra)
+            } else {
+                safeStake
+            }
+            val odds = if (matched != null) {
+                MoneyMath.ngn(matched.targetOdds.toString()).max(MoneyMath.MIN_ODDS)
+            } else {
+                baseOdds
+            }
+            return listOf(PlannedBet(panel = primaryPanel, stake = stake, targetOdds = odds))
+        }
 
         return when (strategy.type.uppercase()) {
-            "RECOVERY_LADDER" -> {
-                val ladder = parseLadder(strategy.customLadderJson)
-                val matched = ladder.firstOrNull { it.step == currentStep } ?: ladder.lastOrNull()
-                val stake = if (matched != null) MoneyMath.clampStake(MoneyMath.ngn(matched.stake)) else safeStake
-                val odds = if (matched != null) MoneyMath.ngn(matched.targetOdds).max(MoneyMath.MIN_ODDS) else baseOdds
-                val panel = if (strategy.panelAssignment.equals("PANEL_2", ignoreCase = true)) 2 else 1
-                listOf(PlannedBet(panel = panel, stake = stake, targetOdds = odds))
-            }
-
             "DUAL_HEDGE" -> {
-                val panel1Bet = PlannedBet(panel = 1, stake = safeStake, targetOdds = baseOdds)
-                val panel2Stake = MoneyMath.clampStake(MoneyMath.ngn(extra.panel2Stake))
-                val panel2Odds = MoneyMath.ngn(extra.panel2TargetOdds).max(MoneyMath.MIN_ODDS)
-                listOf(panel1Bet, PlannedBet(panel = 2, stake = panel2Stake, targetOdds = panel2Odds))
+                val panel1Bet = PlannedBet(panel = primaryPanel, stake = safeStake, targetOdds = baseOdds)
+                val panel2Stake = roundAndCapStake(MoneyMath.ngn(extra.panel2Stake.toString()), strategy, extra)
+                val panel2Odds = MoneyMath.ngn(extra.panel2TargetOdds.toString()).max(MoneyMath.MIN_ODDS)
+                val secondaryPanel = if (primaryPanel == 2) 1 else 2
+                listOf(panel1Bet, PlannedBet(panel = secondaryPanel, stake = panel2Stake, targetOdds = panel2Odds))
             }
 
             else -> {
                 when (strategy.panelAssignment.uppercase()) {
-                    "PANEL_2" -> listOf(PlannedBet(panel = 2, stake = safeStake, targetOdds = baseOdds))
+                    "PANEL_2" -> listOf(PlannedBet(panel = if (strategy.betPanelIndex in 2..3) strategy.betPanelIndex else 2, stake = safeStake, targetOdds = baseOdds))
                     "DUAL" -> listOf(
-                        PlannedBet(panel = 1, stake = safeStake, targetOdds = baseOdds),
+                        PlannedBet(panel = primaryPanel, stake = safeStake, targetOdds = baseOdds),
                         PlannedBet(
-                            panel = 2,
-                            stake = MoneyMath.clampStake(MoneyMath.ngn(extra.panel2Stake)),
-                            targetOdds = MoneyMath.ngn(extra.panel2TargetOdds).max(MoneyMath.MIN_ODDS)
+                            panel = if (primaryPanel == 2) 1 else 2,
+                            stake = roundAndCapStake(MoneyMath.ngn(extra.panel2Stake.toString()), strategy, extra),
+                            targetOdds = MoneyMath.ngn(extra.panel2TargetOdds.toString()).max(MoneyMath.MIN_ODDS)
                         )
                     )
-                    else -> listOf(PlannedBet(panel = 1, stake = safeStake, targetOdds = baseOdds))
+                    else -> listOf(PlannedBet(panel = primaryPanel, stake = safeStake, targetOdds = baseOdds))
                 }
             }
         }
@@ -120,90 +167,236 @@ class ProgressionCalculator {
     ): List<PlannedBet> = buildPlannedBets(strategy.toEngineEntity(), currentStep, currentStake)
 
     /**
+     * Computes exact Break-Even or Asymmetric or Uniform step stakes for step [step] given prior cumulative spend.
+     */
+    fun computeStakeForStep(
+        strategy: StrategyEntity,
+        extra: ExtraStrategyConfig,
+        step: Int,
+        previousStake: BigDecimal,
+        cumulativeSpentBeforeStep: BigDecimal
+    ): BigDecimal {
+        val baseStake = roundAndCapStake(strategy.baseStake, strategy, extra)
+        if (step <= 1) return baseStake
+
+        val mode = resolveProgressionMode(strategy)
+        return when (mode) {
+            ProgressionMode.CUSTOM_STEP_TABLE -> {
+                val ladder = parseLadder(strategy.customLadderJson)
+                val matched = ladder.firstOrNull { it.step == step }
+                if (matched != null) {
+                    roundAndCapStake(MoneyMath.ngn(matched.stake.toString()), strategy, extra)
+                } else {
+                    val mult = strategy.lossMultiplier.max(MoneyMath.ONE)
+                    roundAndCapStake(previousStake.multiply(mult), strategy, extra)
+                }
+            }
+
+            ProgressionMode.BREAK_EVEN_EXACT -> {
+                val odds = strategy.targetOdds.max(MoneyMath.MIN_ODDS)
+                val profitFactor = odds.subtract(MoneyMath.ONE).max(BigDecimal("0.01"))
+                val targetMargin = MoneyMath.safeParseNgn(extra.targetNetMarginPerWin, MoneyMath.ZERO).max(MoneyMath.ZERO)
+                val neededRecovery = cumulativeSpentBeforeStep.add(targetMargin)
+                val raw = neededRecovery.divide(profitFactor, 4, MoneyMath.ROUNDING)
+                roundAndCapStake(raw, strategy, extra, roundUp = true)
+            }
+
+            ProgressionMode.ASYMMETRIC_SPLIT -> {
+                val pivot = extra.progressionPivotStep.coerceAtLeast(1)
+                val tier1 = MoneyMath.safeParseNgn(extra.progressionTier1Multiplier, strategy.lossMultiplier).max(MoneyMath.ONE)
+                val tier2 = MoneyMath.safeParseNgn(extra.progressionTier2Multiplier, strategy.lossMultiplier).max(MoneyMath.ONE)
+                val chosenMult = if (step <= pivot) tier1 else tier2
+                roundAndCapStake(previousStake.multiply(chosenMult), strategy, extra)
+            }
+
+            ProgressionMode.UNIFORM_MULTIPLIER -> {
+                val lossMult = strategy.lossMultiplier.max(MoneyMath.ONE)
+                roundAndCapStake(previousStake.multiply(lossMult), strategy, extra)
+            }
+        }
+    }
+
+    /**
+     * Generates a pure-BigDecimal live risk ladder preview for Strategy Studio & Co-Pilot risk checks.
+     */
+    fun generateLadderPreview(
+        strategy: StrategyConfig,
+        referenceWalletBalance: BigDecimal = MoneyMath.ngn(50000)
+    ): List<LiveLadderRow> {
+        val entity = strategy.toEngineEntity()
+        val extra = parseExtra(strategy.extraConfigJson)
+        val mode = resolveProgressionMode(entity)
+        val ladder = if (mode == ProgressionMode.CUSTOM_STEP_TABLE || strategy.type == StrategyType.RECOVERY_LADDER) {
+            parseLadder(strategy.customLadderJson)
+        } else {
+            emptyList()
+        }
+        val totalSteps = when {
+            strategy.type == StrategyType.FLAT -> 1
+            ladder.isNotEmpty() -> ladder.size.coerceIn(1, 20)
+            else -> strategy.maxSteps.coerceIn(1, 20)
+        }
+        val safeWallet = referenceWalletBalance.max(MoneyMath.ZERO)
+        val riskLimitPct = strategy.maxSequenceRiskPctWallet.max(MoneyMath.ZERO)
+
+        val rows = mutableListOf<LiveLadderRow>()
+        var cumulativeSpent = MoneyMath.ZERO
+        var prevPrimaryStake = roundAndCapStake(strategy.baseStake, entity, extra)
+
+        for (stepIdx in 1..totalSteps) {
+            val stepOdds = if (ladder.isNotEmpty()) {
+                val item = ladder.firstOrNull { it.step == stepIdx }
+                item?.let { MoneyMath.ngn(it.targetOdds.toString()).max(MoneyMath.MIN_ODDS) } ?: strategy.targetOdds.max(MoneyMath.MIN_ODDS)
+            } else {
+                strategy.targetOdds.max(MoneyMath.MIN_ODDS)
+            }
+
+            val stepPrimaryStake = when {
+                strategy.type == StrategyType.FIBONACCI -> {
+                    roundAndCapStake(strategy.baseStake.multiply(BigDecimal.valueOf(fibonacci(stepIdx))), entity, extra)
+                }
+                strategy.type == StrategyType.D_ALEMBERT -> {
+                    val unit = MoneyMath.ngn(extra.dAlembertLossUnit.toString()).max(MoneyMath.ZERO)
+                    val ceiling = MoneyMath.ngn(extra.dAlembertMaxCeiling.toString()).max(strategy.baseStake)
+                    val raw = strategy.baseStake.add(unit.multiply(BigDecimal.valueOf((stepIdx - 1).toLong()))).min(ceiling)
+                    roundAndCapStake(raw, entity, extra)
+                }
+                strategy.type == StrategyType.PAROLI -> {
+                    if (stepIdx == 1) roundAndCapStake(strategy.baseStake, entity, extra)
+                    else {
+                        val winMult = MoneyMath.ngn(extra.paroliWinMultiplier.toString()).max(MoneyMath.ONE)
+                        roundAndCapStake(prevPrimaryStake.multiply(winMult), entity, extra)
+                    }
+                }
+                else -> computeStakeForStep(
+                    strategy = entity,
+                    extra = extra,
+                    step = stepIdx,
+                    previousStake = prevPrimaryStake,
+                    cumulativeSpentBeforeStep = cumulativeSpent
+                )
+            }
+
+            val secondaryStake = if (strategy.type == StrategyType.DUAL_HEDGE || strategy.panelAssignment.name == "DUAL") {
+                roundAndCapStake(MoneyMath.ngn(extra.panel2Stake.toString()), entity, extra)
+            } else {
+                MoneyMath.ZERO
+            }
+            val totalStepStake = stepPrimaryStake.add(secondaryStake).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+            cumulativeSpent = cumulativeSpent.add(totalStepStake).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+
+            val payoutOnWin = stepPrimaryStake.multiply(stepOdds).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+            val netProfitOnWin = payoutOnWin.subtract(cumulativeSpent).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+            val pctRisked = if (safeWallet > MoneyMath.ZERO) {
+                cumulativeSpent.multiply(BigDecimal("100"))
+                    .divide(safeWallet, MoneyMath.SCALE, MoneyMath.ROUNDING)
+            } else {
+                MoneyMath.ZERO
+            }
+
+            rows.add(
+                LiveLadderRow(
+                    step = stepIdx,
+                    betStake = totalStepStake,
+                    targetOdds = stepOdds,
+                    cumulativeSpent = cumulativeSpent,
+                    payoutOnWin = payoutOnWin,
+                    netProfitOnWin = netProfitOnWin,
+                    percentOfWalletRisked = pctRisked,
+                    exceedsRiskThreshold = safeWallet > MoneyMath.ZERO && riskLimitPct > MoneyMath.ZERO && pctRisked > riskLimitPct,
+                    exceedsWalletBalance = safeWallet > MoneyMath.ZERO && cumulativeSpent > safeWallet
+                )
+            )
+            prevPrimaryStake = stepPrimaryStake
+        }
+
+        return rows
+    }
+
+    /**
      * Advances progression state after a round settles as WIN or LOSS.
-     *
-     * Recovery semantics:
-     * - Active recovery steps (`nextStep > 1`) proceed on the immediate next round (`applyCooldown = false`)
-     *   so the bot recovers right away (e.g. 3x stake after a loss).
-     * - If a loss occurs at `currentStep >= maxSteps` on a recovery strategy, `maxStepsExceeded = true`
-     *   so the engine executes a hard abort instead of silently looping back to Step 1.
      */
     fun advanceAfterOutcome(
         strategy: StrategyEntity,
         currentStep: Int,
         currentStake: BigDecimal,
         currentWinStreak: Int,
-        roundWon: Boolean
+        roundWon: Boolean,
+        cumulativeSpentSoFar: BigDecimal? = null
     ): ProgressionStepResult {
-        val baseStake = MoneyMath.clampStake(strategy.baseStake)
+        val extra = parseExtra(strategy.extraConfigJson)
+        val baseStake = roundAndCapStake(strategy.baseStake, strategy, extra)
         val lossMult = strategy.lossMultiplier.max(MoneyMath.ONE)
         val maxSteps = strategy.maxSteps.coerceAtLeast(1)
-        val extra = parseExtra(strategy.extraConfigJson)
+        val mode = resolveProgressionMode(strategy)
+
+        // Explicit 4-mode override when strategy is Martingale / Volatility Pause / Dual Hedge / Recovery Ladder
+        val usesCore4Mode = strategy.type.uppercase() in setOf(
+            "MARTINGALE",
+            "VOLATILITY_PAUSE",
+            "DUAL_HEDGE",
+            "RECOVERY_LADDER"
+        )
+
+        if (usesCore4Mode) {
+            val ladder = if (mode == ProgressionMode.CUSTOM_STEP_TABLE || strategy.type.equals("RECOVERY_LADDER", true)) {
+                parseLadder(strategy.customLadderJson)
+            } else {
+                emptyList()
+            }
+            val step1Stake = ladder.firstOrNull()?.let {
+                roundAndCapStake(MoneyMath.ngn(it.stake.toString()), strategy, extra)
+            } ?: baseStake
+            val effectiveMax = if (ladder.isNotEmpty()) ladder.size else maxSteps
+
+            return if (roundWon) {
+                ProgressionStepResult(
+                    nextStep = 1,
+                    nextStake = step1Stake,
+                    nextWinStreak = currentWinStreak + 1,
+                    resetTriggerStreak = true,
+                    applyCooldown = false,
+                    maxStepsExceeded = false
+                )
+            } else {
+                val exceeded = currentStep >= effectiveMax
+                val nextStep = if (exceeded) 1 else currentStep + 1
+                val priorCum = cumulativeSpentSoFar ?: run {
+                    var sum = MoneyMath.ZERO
+                    var s = baseStake
+                    for (idx in 1..currentStep) {
+                        val iterStake = computeStakeForStep(strategy, extra, idx, s, sum)
+                        sum = sum.add(iterStake)
+                        s = iterStake
+                    }
+                    sum
+                }
+                val nextStake = if (exceeded) {
+                    step1Stake
+                } else {
+                    computeStakeForStep(
+                        strategy = strategy,
+                        extra = extra,
+                        step = nextStep,
+                        previousStake = currentStake,
+                        cumulativeSpentBeforeStep = priorCum
+                    )
+                }
+                ProgressionStepResult(
+                    nextStep = nextStep,
+                    nextStake = nextStake,
+                    nextWinStreak = 0,
+                    resetTriggerStreak = exceeded,
+                    applyCooldown = exceeded,
+                    maxStepsExceeded = exceeded
+                )
+            }
+        }
 
         return when (strategy.type.uppercase()) {
-            "MARTINGALE", "VOLATILITY_PAUSE", "DUAL_HEDGE" -> {
-                if (roundWon) {
-                    ProgressionStepResult(
-                        nextStep = 1,
-                        nextStake = baseStake,
-                        nextWinStreak = currentWinStreak + 1,
-                        resetTriggerStreak = true,
-                        applyCooldown = false,
-                        maxStepsExceeded = false
-                    )
-                } else {
-                    val exceeded = currentStep >= maxSteps
-                    val nextStep = if (exceeded) 1 else currentStep + 1
-                    val nextStake = if (exceeded) {
-                        baseStake
-                    } else {
-                        MoneyMath.clampStake(currentStake.multiply(lossMult))
-                    }
-                    ProgressionStepResult(
-                        nextStep = nextStep,
-                        nextStake = nextStake,
-                        nextWinStreak = 0,
-                        resetTriggerStreak = exceeded,
-                        applyCooldown = exceeded,
-                        maxStepsExceeded = exceeded
-                    )
-                }
-            }
-
-            "RECOVERY_LADDER" -> {
-                val ladder = parseLadder(strategy.customLadderJson)
-                val firstStepStake = ladder.firstOrNull()?.let { MoneyMath.clampStake(MoneyMath.ngn(it.stake)) } ?: baseStake
-                if (roundWon) {
-                    ProgressionStepResult(
-                        nextStep = 1,
-                        nextStake = firstStepStake,
-                        nextWinStreak = currentWinStreak + 1,
-                        resetTriggerStreak = true,
-                        applyCooldown = false,
-                        maxStepsExceeded = false
-                    )
-                } else {
-                    val effectiveMax = if (ladder.isNotEmpty()) ladder.size else maxSteps
-                    val exceeded = currentStep >= effectiveMax
-                    val nextStep = if (exceeded) 1 else currentStep + 1
-                    val nextStake = ladder.firstOrNull { it.step == nextStep }
-                        ?.let { MoneyMath.clampStake(MoneyMath.ngn(it.stake)) }
-                        ?: if (exceeded) firstStepStake else MoneyMath.clampStake(currentStake.multiply(lossMult))
-                    ProgressionStepResult(
-                        nextStep = nextStep,
-                        nextStake = nextStake,
-                        nextWinStreak = 0,
-                        resetTriggerStreak = exceeded,
-                        applyCooldown = exceeded,
-                        maxStepsExceeded = exceeded
-                    )
-                }
-            }
-
             "PAROLI" -> {
-                // Reverse Martingale: ride winning streaks up to paroliTargetStreak, reset immediately on loss
                 val targetStreak = extra.paroliTargetStreak.coerceAtLeast(1)
-                val winMult = MoneyMath.ngn(extra.paroliWinMultiplier).max(MoneyMath.ONE)
+                val winMult = MoneyMath.ngn(extra.paroliWinMultiplier.toString()).max(MoneyMath.ONE)
                 if (roundWon) {
                     val newStreak = currentWinStreak + 1
                     if (newStreak >= targetStreak) {
@@ -218,7 +411,7 @@ class ProgressionCalculator {
                     } else {
                         ProgressionStepResult(
                             nextStep = (currentStep + 1).coerceAtMost(targetStreak),
-                            nextStake = MoneyMath.clampStake(currentStake.multiply(winMult)),
+                            nextStake = roundAndCapStake(currentStake.multiply(winMult), strategy, extra),
                             nextWinStreak = newStreak,
                             resetTriggerStreak = false,
                             applyCooldown = false,
@@ -238,15 +431,15 @@ class ProgressionCalculator {
             }
 
             "D_ALEMBERT" -> {
-                val lossUnit = MoneyMath.ngn(extra.dAlembertLossUnit).max(MoneyMath.ZERO)
-                val winUnit = MoneyMath.ngn(extra.dAlembertWinUnit).max(MoneyMath.ZERO)
-                val ceiling = MoneyMath.ngn(extra.dAlembertMaxCeiling).max(baseStake)
+                val lossUnit = MoneyMath.ngn(extra.dAlembertLossUnit.toString()).max(MoneyMath.ZERO)
+                val winUnit = MoneyMath.ngn(extra.dAlembertWinUnit.toString()).max(MoneyMath.ZERO)
+                val ceiling = MoneyMath.ngn(extra.dAlembertMaxCeiling.toString()).max(baseStake)
                 if (roundWon) {
                     val reduced = currentStake.subtract(winUnit).max(baseStake)
                     val nextStep = (currentStep - 1).coerceAtLeast(1)
                     ProgressionStepResult(
                         nextStep = nextStep,
-                        nextStake = MoneyMath.clampStake(reduced),
+                        nextStake = roundAndCapStake(reduced, strategy, extra),
                         nextWinStreak = currentWinStreak + 1,
                         resetTriggerStreak = (nextStep == 1),
                         applyCooldown = false,
@@ -258,7 +451,7 @@ class ProgressionCalculator {
                     val nextStep = if (exceeded) 1 else (currentStep + 1).coerceAtMost(maxSteps)
                     ProgressionStepResult(
                         nextStep = nextStep,
-                        nextStake = if (exceeded) baseStake else MoneyMath.clampStake(increased),
+                        nextStake = if (exceeded) baseStake else roundAndCapStake(increased, strategy, extra),
                         nextWinStreak = 0,
                         resetTriggerStreak = exceeded,
                         applyCooldown = exceeded,
@@ -268,12 +461,9 @@ class ProgressionCalculator {
             }
 
             "FIBONACCI" -> {
-                // Standard Fibonacci sequence: 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89...
-                // On Loss: move +1 forward; abort when exceeding maxSteps
-                // On Win: move -2 back (clamped to step 1)
                 if (roundWon) {
                     val nextStep = (currentStep - 2).coerceAtLeast(1)
-                    val nextStake = MoneyMath.clampStake(baseStake.multiply(BigDecimal.valueOf(fibonacci(nextStep))))
+                    val nextStake = roundAndCapStake(baseStake.multiply(BigDecimal.valueOf(fibonacci(nextStep))), strategy, extra)
                     ProgressionStepResult(
                         nextStep = nextStep,
                         nextStake = nextStake,
@@ -285,7 +475,7 @@ class ProgressionCalculator {
                 } else {
                     val exceeded = currentStep >= maxSteps
                     val nextStep = if (exceeded) 1 else currentStep + 1
-                    val nextStake = MoneyMath.clampStake(baseStake.multiply(BigDecimal.valueOf(fibonacci(nextStep))))
+                    val nextStake = roundAndCapStake(baseStake.multiply(BigDecimal.valueOf(fibonacci(nextStep))), strategy, extra)
                     ProgressionStepResult(
                         nextStep = nextStep,
                         nextStake = nextStake,
@@ -309,13 +499,16 @@ class ProgressionCalculator {
             }
 
             else -> {
+                val exceeded = !roundWon && currentStep >= maxSteps
+                val nextStep = if (roundWon || exceeded) 1 else currentStep + 1
+                val nextStake = if (roundWon || exceeded) baseStake else roundAndCapStake(currentStake.multiply(lossMult), strategy, extra)
                 ProgressionStepResult(
-                    nextStep = 1,
-                    nextStake = baseStake,
+                    nextStep = nextStep,
+                    nextStake = nextStake,
                     nextWinStreak = if (roundWon) currentWinStreak + 1 else 0,
-                    resetTriggerStreak = true,
-                    applyCooldown = !roundWon,
-                    maxStepsExceeded = false
+                    resetTriggerStreak = roundWon || exceeded,
+                    applyCooldown = !roundWon && exceeded,
+                    maxStepsExceeded = exceeded
                 )
             }
         }
@@ -326,13 +519,15 @@ class ProgressionCalculator {
         currentStep: Int,
         currentStake: BigDecimal,
         currentWinStreak: Int,
-        roundWon: Boolean
+        roundWon: Boolean,
+        cumulativeSpentSoFar: BigDecimal? = null
     ): ProgressionStepResult = advanceAfterOutcome(
         strategy = strategy.toEngineEntity(),
         currentStep = currentStep,
         currentStake = currentStake,
         currentWinStreak = currentWinStreak,
-        roundWon = roundWon
+        roundWon = roundWon,
+        cumulativeSpentSoFar = cumulativeSpentSoFar
     )
 
     /**
@@ -340,44 +535,8 @@ class ProgressionCalculator {
      * (used in Strategy Studio's live risk preview strip).
      */
     fun computeMaxExposure(strategy: StrategyConfig): BigDecimal {
-        val entity = strategy.toEngineEntity()
-        val extra = parseExtra(strategy.extraConfigJson)
-        val steps = when (strategy.type) {
-            StrategyType.FLAT -> 1
-            StrategyType.PAROLI -> 1 // Paroli resets on loss; max downside per cycle is 1x baseStake
-            StrategyType.RECOVERY_LADDER -> {
-                val ladder = parseLadder(strategy.customLadderJson)
-                if (ladder.isNotEmpty()) ladder.size else strategy.maxSteps.coerceIn(1, 20)
-            }
-            else -> strategy.maxSteps.coerceIn(1, 20)
-        }
-
-        var step = 1
-        var stake = MoneyMath.clampStake(strategy.baseStake)
-        var totalExposure = MoneyMath.ZERO
-
-        repeat(steps) {
-            val planned = buildPlannedBets(entity, step, stake)
-            val roundRisk = planned.fold(MoneyMath.ZERO) { acc, bet -> acc.add(bet.stake) }
-            totalExposure = totalExposure.add(roundRisk).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
-            val next = advanceAfterOutcome(
-                strategy = entity,
-                currentStep = step,
-                currentStake = stake,
-                currentWinStreak = 0,
-                roundWon = false
-            )
-            step = next.nextStep
-            stake = next.nextStake
-            // Guard against wrap-around double counting
-            if (it < steps - 1 && step == 1 && strategy.type != StrategyType.FLAT && strategy.type != StrategyType.PAROLI) {
-                return totalExposure
-            }
-        }
-        // Keep extra referenced cleanly if needed for Paroli target streak exposure display
-        @Suppress("UNUSED_VARIABLE")
-        val unused = extra
-        return totalExposure
+        val rows = generateLadderPreview(strategy)
+        return rows.lastOrNull()?.cumulativeSpent ?: MoneyMath.ZERO
     }
 
     fun fibonacci(step: Int): Long {
@@ -409,6 +568,13 @@ class ProgressionCalculator {
         stopLoss = stopLoss,
         customLadderJson = customLadderJson,
         extraConfigJson = extraConfigJson,
+        progressionMode = progressionMode.name,
+        betPanelIndex = betPanelIndex,
+        coldPauseEnabled = if (coldPauseEnabled) 1 else 0,
+        coldPauseAfterStep = coldPauseAfterStep,
+        maxSingleBetCap = maxSingleBetCap,
+        maxSequenceRiskPctWallet = maxSequenceRiskPctWallet,
+        onMaxStepLossAction = onMaxStepLossAction.name,
         isTemplate = if (isTemplate) 1 else 0,
         syncedToCloud = if (syncedToCloud) 1 else 0,
         updatedAt = updatedAt

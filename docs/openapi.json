@@ -194,6 +194,72 @@
         }
       }
     },
+    "/terbet-api/v1/orchestrator/config/": {
+      "get": {
+        "operationId": "orchestrator_config_retrieve",
+        "summary": "Get subscriber multi-tab orchestrator config and hard AI risk ceilings",
+        "tags": ["sync"],
+        "security": [{ "jwtAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Subscriber orchestrator configuration",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UserOrchestratorConfig" }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "orchestrator_config_update",
+        "summary": "Replace subscriber multi-tab orchestrator config and hard AI risk ceilings",
+        "tags": ["sync"],
+        "security": [{ "jwtAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UserOrchestratorConfig" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated subscriber orchestrator configuration",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UserOrchestratorConfig" }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "orchestrator_config_partial_update",
+        "summary": "Partially update subscriber multi-tab orchestrator config and hard AI risk ceilings",
+        "tags": ["sync"],
+        "security": [{ "jwtAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UserOrchestratorConfig" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated subscriber orchestrator configuration",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UserOrchestratorConfig" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/terbet-api/v1/selectors/latest/": {
       "get": {
         "operationId": "selectors_latest_retrieve",
@@ -1263,6 +1329,13 @@
           "id": { "type": "string", "maxLength": 64 },
           "name": { "type": "string", "maxLength": 128 },
           "strategy_type": { "type": "string", "maxLength": 32 },
+          "progression_mode": {
+            "type": "string",
+            "enum": ["UNIFORM_MULTIPLIER", "CUSTOM_STEP_TABLE", "FLAT", "PAROLI", "FIBONACCI"]
+          },
+          "bet_panel_index": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1 },
+          "cold_pause_enabled": { "type": "boolean", "default": true },
+          "cold_pause_after_step": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3 },
           "config_json": { "type": "object", "additionalProperties": true },
           "is_deleted": { "type": "boolean" },
           "updated_at": { "type": "integer", "format": "int64" }
@@ -1273,10 +1346,15 @@
         "type": "object",
         "properties": {
           "id": { "type": "string", "maxLength": 64 },
+          "title": { "type": "string", "maxLength": 128 },
           "timeframe": { "type": "string", "maxLength": 16 },
           "target_amount": { "type": "string", "format": "decimal" },
           "current_amount": { "type": "string", "format": "decimal" },
           "global_stop_loss": { "type": "string", "format": "decimal" },
+          "slice_lock_enabled": { "type": "boolean", "default": true },
+          "rebalance_on_account_stop": { "type": "boolean", "default": false },
+          "session_pacing_enabled": { "type": "boolean", "default": false },
+          "inter_session_cooldown_minutes": { "type": "integer", "minimum": 1, "maximum": 720, "default": 45 },
           "start_time": { "type": "integer", "format": "int64" },
           "end_time": { "type": "integer", "format": "int64" },
           "status": { "type": "string", "maxLength": 16 },
@@ -1293,12 +1371,45 @@
           "game_id": { "type": "string", "maxLength": 64 },
           "allocated_amount": { "type": "string", "format": "decimal" },
           "current_amount": { "type": "string", "format": "decimal" },
+          "reference_wallet": { "type": "string", "format": "decimal" },
+          "account_daily_stop_loss": { "type": "string", "format": "decimal" },
           "strategy_id": { "type": "string", "maxLength": 64 },
           "status": { "type": "string", "maxLength": 16 },
           "auto_lock_on_hit": { "type": "boolean" },
+          "is_slice_locked": { "type": "boolean", "default": false },
           "updated_at": { "type": "integer", "format": "int64" }
         },
         "required": ["id", "target_id", "provider_id", "game_id", "allocated_amount", "strategy_id", "updated_at"]
+      },
+      "UserOrchestratorConfig": {
+        "type": "object",
+        "properties": {
+          "arbitration_mode": {
+            "type": "string",
+            "enum": ["PARALLEL_PER_WALLET", "HYBRID_STEP_HANDOVER", "STRICT_SINGLE_MUTEX"]
+          },
+          "max_concurrent_active_tabs": { "type": "integer", "minimum": 1, "maximum": 6 },
+          "deep_ladder_safety_enabled": { "type": "boolean" },
+          "max_concurrent_deep_ladders": { "type": "integer", "minimum": 1, "maximum": 6 },
+          "deep_ladder_step_threshold": { "type": "integer", "minimum": 2, "maximum": 10 },
+          "dispatch_jitter_min_ms": { "type": "integer", "minimum": 0, "maximum": 500 },
+          "dispatch_jitter_max_ms": { "type": "integer", "minimum": 50, "maximum": 1500 },
+          "signal_expiry_rounds": { "type": "integer", "minimum": 1, "maximum": 3 },
+          "fleet_daily_profit_target": { "type": "string", "format": "decimal" },
+          "fleet_daily_stop_loss": { "type": "string", "format": "decimal" },
+          "slice_lock_enabled": { "type": "boolean" },
+          "rebalance_on_account_stop": { "type": "boolean" },
+          "session_pacing_enabled": { "type": "boolean" },
+          "session_pacing_splits_json": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+          "inter_session_cooldown_minutes": { "type": "integer", "minimum": 1, "maximum": 720 },
+          "max_steps_ceiling": { "type": "integer", "minimum": 1, "maximum": 10 },
+          "max_base_stake": { "type": "string", "format": "decimal" },
+          "max_account_daily_stop_loss": { "type": "string", "format": "decimal" },
+          "max_fleet_daily_stop_loss": { "type": "string", "format": "decimal" },
+          "max_single_bet_cap": { "type": "string", "format": "decimal", "nullable": true },
+          "updated_at_ms": { "type": "integer", "format": "int64" },
+          "updated_at": { "type": "string", "format": "date-time", "readOnly": true }
+        }
       },
       "CloudBetLedgerSync": {
         "type": "object",
@@ -1333,7 +1444,8 @@
           "strategies": { "type": "array", "items": { "$ref": "#/components/schemas/CloudStrategySync" } },
           "targets": { "type": "array", "items": { "$ref": "#/components/schemas/CloudTargetSync" } },
           "target_splits": { "type": "array", "items": { "$ref": "#/components/schemas/CloudTargetSplitSync" } },
-          "bet_ledger": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/CloudBetLedgerSync" } }
+          "bet_ledger": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/CloudBetLedgerSync" } },
+          "orchestrator_config": { "$ref": "#/components/schemas/UserOrchestratorConfig", "nullable": true }
         }
       },
       "SyncBatchResponse": {
@@ -1359,7 +1471,8 @@
           "strategies": { "type": "array", "items": { "$ref": "#/components/schemas/CloudStrategySync" } },
           "targets": { "type": "array", "items": { "$ref": "#/components/schemas/CloudTargetSync" } },
           "target_splits": { "type": "array", "items": { "$ref": "#/components/schemas/CloudTargetSplitSync" } },
-          "bet_ledger": { "type": "array", "items": { "$ref": "#/components/schemas/CloudBetLedgerSync" } }
+          "bet_ledger": { "type": "array", "items": { "$ref": "#/components/schemas/CloudBetLedgerSync" } },
+          "orchestrator_config": { "$ref": "#/components/schemas/UserOrchestratorConfig" }
         }
       },
       "OtaSelectorResponse": {
@@ -1440,6 +1553,29 @@
         },
         "required": ["file", "category"]
       },
+      "TabSummary": {
+        "type": "object",
+        "properties": {
+          "tab_id": { "type": "string", "maxLength": 64 },
+          "provider_id": { "type": "string", "maxLength": 64 },
+          "game_id": { "type": "string", "maxLength": 64 },
+          "tab_state": {
+            "type": "string",
+            "enum": [
+              "IDLE", "SCOUTING", "ACTIVE_CYCLE", "PARKED_COOLOFF",
+              "READY_TO_RESUME", "SLICE_LOCKED", "STOP_LOSS_HALTED", "DOM_ERROR"
+            ]
+          },
+          "martingale_step": { "type": "integer", "minimum": 0 },
+          "max_steps": { "type": "integer", "minimum": 1 },
+          "current_stake": { "type": "string", "format": "decimal" },
+          "slice_pnl": { "type": "string", "format": "decimal" },
+          "slice_target": { "type": "string", "format": "decimal" },
+          "cooloff_progress": { "type": "string", "maxLength": 32 },
+          "live_balance": { "type": "string", "format": "decimal" }
+        },
+        "required": ["tab_id", "provider_id", "tab_state"]
+      },
       "RealtimeHeartbeatRequest": {
         "type": "object",
         "properties": {
@@ -1457,6 +1593,17 @@
           "live_balance": { "type": "string", "format": "decimal" },
           "session_profit": { "type": "string", "format": "decimal" },
           "open_tabs_count": { "type": "integer" },
+          "arbitration_mode": {
+            "type": "string",
+            "enum": ["PARALLEL_PER_WALLET", "HYBRID_STEP_HANDOVER", "STRICT_SINGLE_MUTEX"]
+          },
+          "fleet_pnl": { "type": "string", "format": "decimal" },
+          "fleet_stop_loss_remaining": { "type": "string", "format": "decimal" },
+          "tab_summaries": {
+            "type": "array",
+            "maxItems": 12,
+            "items": { "$ref": "#/components/schemas/TabSummary" }
+          },
           "active_tab_title": { "type": "string" },
           "is_running": { "type": "boolean" },
           "last_event_text": { "type": "string" }
@@ -1470,7 +1617,8 @@
           "event_type": {
             "type": "string",
             "enum": [
-              "SESSION_STARTED", "TRIGGER_MET", "BET_PLACED", "BET_SETTLED",
+              "SESSION_STARTED", "TRIGGER_MET", "TRIGGER_EXPIRED", "BET_PLACED", "BET_SETTLED",
+              "COLD_WAVE_PARKED", "COLD_WAVE_RESUMED", "SLICE_LOCKED", "TAB_PAUSED", "TAB_STEP_RESET",
               "TARGET_HIT", "STOP_LOSS_HIT", "DESYNC_PAUSED", "DOM_BREAK", "EMERGENCY_STOP"
             ]
           },
@@ -1484,6 +1632,17 @@
           "execution_mode": { "type": "string", "enum": ["REAL", "PAPER"] },
           "live_balance": { "type": "string", "format": "decimal" },
           "session_profit": { "type": "string", "format": "decimal" },
+          "arbitration_mode": {
+            "type": "string",
+            "enum": ["PARALLEL_PER_WALLET", "HYBRID_STEP_HANDOVER", "STRICT_SINGLE_MUTEX"]
+          },
+          "fleet_pnl": { "type": "string", "format": "decimal" },
+          "fleet_stop_loss_remaining": { "type": "string", "format": "decimal" },
+          "tab_summaries": {
+            "type": "array",
+            "maxItems": 12,
+            "items": { "$ref": "#/components/schemas/TabSummary" }
+          },
           "message": { "type": "string" },
           "metadata": { "type": "object", "additionalProperties": true }
         },
@@ -1520,6 +1679,16 @@
           "live_balance": { "type": "string", "format": "decimal" },
           "session_profit": { "type": "string", "format": "decimal" },
           "open_tabs_count": { "type": "integer" },
+          "arbitration_mode": {
+            "type": "string",
+            "enum": ["PARALLEL_PER_WALLET", "HYBRID_STEP_HANDOVER", "STRICT_SINGLE_MUTEX"]
+          },
+          "fleet_pnl": { "type": "string", "format": "decimal" },
+          "fleet_stop_loss_remaining": { "type": "string", "format": "decimal" },
+          "tab_summaries": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/TabSummary" }
+          },
           "last_event_text": { "type": "string" },
           "last_heartbeat_at": { "type": "string", "format": "date-time" }
         }
@@ -1554,7 +1723,10 @@
         "properties": {
           "command": {
             "type": "string",
-            "enum": ["REMOTE_PAUSE", "REMOTE_EMERGENCY_STOP", "PUSH_OTA_SELECTOR", "FORCE_LOGOUT"]
+            "enum": [
+              "REMOTE_PAUSE", "REMOTE_EMERGENCY_STOP", "PAUSE_SINGLE_TAB",
+              "RESET_TAB_STEP", "FORCE_FLEET_PAUSE", "PUSH_OTA_SELECTOR", "FORCE_LOGOUT"
+            ]
           },
           "payload_json": { "type": "object", "additionalProperties": true }
         },
@@ -1578,6 +1750,7 @@
         "properties": {
           "user": { "type": "object", "additionalProperties": true },
           "subscription": { "nullable": true, "allOf": [{ "$ref": "#/components/schemas/SubscriptionSummary" }] },
+          "orchestrator_config": { "$ref": "#/components/schemas/UserOrchestratorConfig" },
           "devices": { "type": "array", "items": { "$ref": "#/components/schemas/UserDevice" } },
           "live_sessions": { "type": "array", "items": { "$ref": "#/components/schemas/BotLiveSession" } },
           "targets": { "type": "array", "items": { "$ref": "#/components/schemas/CloudTargetSync" } },
@@ -1891,7 +2064,8 @@
             "type": "string",
             "enum": ["COPILOT", "SUPERVISED", "FULL_AUTOPILOT"],
             "default": "COPILOT"
-          }
+          },
+          "client_orchestrator_config": { "type": "object", "additionalProperties": true }
         }
       },
       "AgentChatApiResponse": {
@@ -1900,6 +2074,9 @@
           "reply": { "type": "string" },
           "steering_note": { "type": "string", "nullable": true },
           "suggested_action": { "$ref": "#/components/schemas/MidGameAction", "nullable": true },
+          "execution_plan": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+          "requires_copilot_confirmation": { "type": "boolean" },
+          "ceiling_violations": { "type": "array", "items": { "type": "string" } },
           "decision_log_id": { "type": "string", "format": "uuid" },
           "model_used": { "type": "string" },
           "latency_ms": { "type": "integer" },

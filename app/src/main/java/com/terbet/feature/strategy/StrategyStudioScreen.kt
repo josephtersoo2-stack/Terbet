@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Science
@@ -70,8 +71,12 @@ import com.terbet.core.designsystem.SegmentedSelector
 import com.terbet.core.designsystem.StatusPill
 import com.terbet.core.designsystem.TerBetCard
 import com.terbet.core.designsystem.TerBetThemeTokens
+import com.terbet.core.model.ColdResumeMode
+import com.terbet.core.model.ColdResumeStepPolicy
+import com.terbet.core.model.MaxStepLossAction
 import com.terbet.core.model.MoneyMath
 import com.terbet.core.model.PanelAssignment
+import com.terbet.core.model.ProgressionMode
 import com.terbet.core.model.StrategyConfig
 import com.terbet.core.model.StrategyType
 import com.terbet.strategy.PaperSimulationSummary
@@ -141,6 +146,35 @@ fun StrategyStudioScreen(
     var volatilityMinHitRateInput by remember { mutableStateOf("45") }
     val ladderRows = remember { mutableStateListOf<EditableLadderRow>() }
 
+    // Pass 2 Progression, Panel Slot, Cold-Wave & Risk Calculator fields
+    var progressionMode by remember { mutableStateOf(ProgressionMode.UNIFORM_MULTIPLIER) }
+    var betPanelIndex by remember { mutableStateOf(1) }
+    var targetNetMarginInput by remember { mutableStateOf("0") }
+    var pivotStepInput by remember { mutableStateOf("3") }
+    var tier1MultInput by remember { mutableStateOf("2.20") }
+    var tier2MultInput by remember { mutableStateOf("2.50") }
+    var roundingIncrementInput by remember { mutableStateOf("10") }
+    var maxSingleBetCapInput by remember { mutableStateOf("15000") }
+    var maxSequenceRiskPctInput by remember { mutableStateOf("40") }
+    var onMaxStepLossAction by remember { mutableStateOf(MaxStepLossAction.STOP_AND_ALERT) }
+
+    var coldPauseEnabled by remember { mutableStateOf(true) }
+    var coldPauseAfterStepInput by remember { mutableStateOf("3") }
+    var clusterWindowInput by remember { mutableStateOf("6") }
+    var clusterMinHitsInput by remember { mutableStateOf("5") }
+    var coldResumeMode by remember { mutableStateOf(ColdResumeMode.CONSECUTIVE_CLEARS) }
+    var clearsRequiredInput by remember { mutableStateOf("2") }
+    var cooldownRoundsInput by remember { mutableStateOf("4") }
+    var cooldownMinutesInput by remember { mutableStateOf("5") }
+    var resumeStepPolicy by remember { mutableStateOf(ColdResumeStepPolicy.RESUME_NEXT_STEP) }
+    var referenceWalletInput by remember { mutableStateOf("50000") }
+
+    // Collapsible Section states (2 open + 2 collapsed initially for zero cognitive overload)
+    var triggerSectionExpanded by remember { mutableStateOf(true) }
+    var progressionSectionExpanded by remember { mutableStateOf(true) }
+    var coldWaveSectionExpanded by remember { mutableStateOf(false) }
+    var riskSectionExpanded by remember { mutableStateOf(false) }
+
     // Exit & Safety limits
     var takeProfitInput by remember { mutableStateOf("4000") }
     var stopLossInput by remember { mutableStateOf("3000") }
@@ -158,6 +192,13 @@ fun StrategyStudioScreen(
             lossMultiplierInput = s.lossMultiplier.toPlainString()
             maxStepsInput = s.maxSteps.toString()
             panelAssignment = s.panelAssignment
+            progressionMode = s.progressionMode
+            betPanelIndex = s.betPanelIndex.coerceIn(1, 3)
+            coldPauseEnabled = s.coldPauseEnabled
+            coldPauseAfterStepInput = s.coldPauseAfterStep.toString()
+            maxSingleBetCapInput = s.maxSingleBetCap.stripTrailingZeros().toPlainString()
+            maxSequenceRiskPctInput = s.maxSequenceRiskPctWallet.stripTrailingZeros().toPlainString()
+            onMaxStepLossAction = s.onMaxStepLossAction
             takeProfitInput = s.takeProfit.stripTrailingZeros().toPlainString()
             stopLossInput = s.stopLoss.stripTrailingZeros().toPlainString()
 
@@ -177,6 +218,18 @@ fun StrategyStudioScreen(
             enableVolatilityFilter = s.type == StrategyType.VOLATILITY_PAUSE || extra.enableVolatilityFilter
             volatilityLookbackInput = extra.volatilityLookbackRounds.toString()
             volatilityMinHitRateInput = extra.volatilityMinHitRatePercent.toString()
+            tier1MultInput = extra.progressionTier1Multiplier
+            tier2MultInput = extra.progressionTier2Multiplier
+            pivotStepInput = extra.progressionPivotStep.toString()
+            targetNetMarginInput = extra.targetNetMarginPerWin
+            roundingIncrementInput = extra.stakeRoundingIncrement
+            clusterWindowInput = extra.coldClusterWindowRounds.toString()
+            clusterMinHitsInput = extra.coldClusterMinLowHits.toString()
+            coldResumeMode = runCatching { ColdResumeMode.valueOf(extra.coldResumeMode) }.getOrDefault(ColdResumeMode.CONSECUTIVE_CLEARS)
+            clearsRequiredInput = extra.coldConsecutiveClearsRequired.toString()
+            cooldownRoundsInput = extra.coldCooldownRounds.toString()
+            cooldownMinutesInput = extra.coldCooldownMinutes.toString()
+            resumeStepPolicy = runCatching { ColdResumeStepPolicy.valueOf(extra.coldResumeStepPolicy) }.getOrDefault(ColdResumeStepPolicy.RESUME_NEXT_STEP)
 
             ladderRows.clear()
             val parsedLadder = progressionCalculator.parseLadder(s.customLadderJson).ifEmpty {
@@ -196,6 +249,7 @@ fun StrategyStudioScreen(
 
     fun buildEditedStrategy(): StrategyConfig? {
         val base = activeStrategy ?: return null
+        val prevExtra = progressionCalculator.parseExtra(base.extraConfigJson)
         val extra = ExtraStrategyConfig(
             panel2Stake = MoneyMath.safeParseNgn(panel2StakeInput, MoneyMath.ngn(100)).toDouble(),
             panel2TargetOdds = MoneyMath.safeParseNgn(panel2OddsInput, MoneyMath.ngn("3.00")).max(MoneyMath.MIN_ODDS).toDouble(),
@@ -207,9 +261,22 @@ fun StrategyStudioScreen(
             volatilityLookbackRounds = (volatilityLookbackInput.toIntOrNull() ?: 20).coerceIn(5, 40),
             volatilityMinHitRatePercent = (volatilityMinHitRateInput.toIntOrNull() ?: 45).coerceIn(10, 95),
             enableVolatilityFilter = base.type == StrategyType.VOLATILITY_PAUSE || enableVolatilityFilter,
-            triggerDirection = triggerDirection.code
+            triggerDirection = triggerDirection.code,
+            progressionTier1Multiplier = MoneyMath.safeParseNgn(tier1MultInput, MoneyMath.ngn("2.20")).max(MoneyMath.ONE).toPlainString(),
+            progressionTier2Multiplier = MoneyMath.safeParseNgn(tier2MultInput, MoneyMath.ngn("2.50")).max(MoneyMath.ONE).toPlainString(),
+            progressionPivotStep = (pivotStepInput.toIntOrNull() ?: 3).coerceIn(1, 10),
+            targetNetMarginPerWin = MoneyMath.safeParseNgn(targetNetMarginInput, MoneyMath.ZERO).max(MoneyMath.ZERO).toPlainString(),
+            stakeRoundingIncrement = MoneyMath.safeParseNgn(roundingIncrementInput, MoneyMath.ngn(10)).max(MoneyMath.ZERO).toPlainString(),
+            coldClusterWindowRounds = (clusterWindowInput.toIntOrNull() ?: 6).coerceIn(2, 30),
+            coldClusterMinLowHits = (clusterMinHitsInput.toIntOrNull() ?: 5).coerceIn(1, 30),
+            coldResumeMode = coldResumeMode.name,
+            coldConsecutiveClearsRequired = (clearsRequiredInput.toIntOrNull() ?: 2).coerceIn(1, 10),
+            coldCooldownRounds = (cooldownRoundsInput.toIntOrNull() ?: 4).coerceIn(1, 50),
+            coldCooldownMinutes = (cooldownMinutesInput.toIntOrNull() ?: 5).coerceIn(1, 120),
+            coldResumeStepPolicy = resumeStepPolicy.name,
+            providerOverridesJson = prevExtra.providerOverridesJson
         )
-        val ladderJson = if (base.type == StrategyType.RECOVERY_LADDER) {
+        val ladderJson = if (base.type == StrategyType.RECOVERY_LADDER || progressionMode == ProgressionMode.CUSTOM_STEP_TABLE) {
             val steps = ladderRows.mapIndexed { idx, row ->
                 CustomLadderStep(
                     step = idx + 1,
@@ -221,7 +288,7 @@ fun StrategyStudioScreen(
         } else {
             base.customLadderJson
         }
-        val effectiveMaxSteps = if (base.type == StrategyType.RECOVERY_LADDER && ladderRows.isNotEmpty()) {
+        val effectiveMaxSteps = if ((base.type == StrategyType.RECOVERY_LADDER || progressionMode == ProgressionMode.CUSTOM_STEP_TABLE) && ladderRows.isNotEmpty()) {
             ladderRows.size
         } else {
             (maxStepsInput.toIntOrNull() ?: base.maxSteps).coerceIn(1, 20)
@@ -236,6 +303,14 @@ fun StrategyStudioScreen(
             lossMultiplier = MoneyMath.safeParseNgn(lossMultiplierInput, base.lossMultiplier).max(MoneyMath.ONE),
             maxSteps = effectiveMaxSteps,
             panelAssignment = if (base.type == StrategyType.DUAL_HEDGE) PanelAssignment.DUAL else panelAssignment,
+            progressionMode = progressionMode,
+            betPanelIndex = betPanelIndex.coerceIn(1, 3),
+            coldPauseEnabled = coldPauseEnabled,
+            coldPauseAfterStep = (coldPauseAfterStepInput.toIntOrNull() ?: base.coldPauseAfterStep).coerceIn(1, 10),
+            maxSingleBetCap = MoneyMath.clampStake(MoneyMath.safeParseNgn(maxSingleBetCapInput, base.maxSingleBetCap)),
+            maxSequenceRiskPctWallet = MoneyMath.safeParseNgn(maxSequenceRiskPctInput, base.maxSequenceRiskPctWallet)
+                .max(MoneyMath.ngn(1)).min(MoneyMath.ngn(100)),
+            onMaxStepLossAction = onMaxStepLossAction,
             takeProfit = MoneyMath.safeParseNgn(takeProfitInput, base.takeProfit),
             stopLoss = MoneyMath.safeParseNgn(stopLossInput, base.stopLoss),
             customLadderJson = ladderJson,
@@ -244,19 +319,38 @@ fun StrategyStudioScreen(
     }
 
     val liveDraft = buildEditedStrategy()
-    val maxExposure = remember(
+    val refWalletAmount = remember(referenceWalletInput) {
+        MoneyMath.safeParseNgn(referenceWalletInput, MoneyMath.ngn(50000)).max(MoneyMath.ngn(100))
+    }
+    val liveLadderRows = remember(
         activeStrategy?.id,
         activeStrategy?.type,
+        targetOddsInput,
         baseStakeInput,
         lossMultiplierInput,
         maxStepsInput,
         panelAssignment,
+        betPanelIndex,
+        progressionMode,
+        targetNetMarginInput,
+        pivotStepInput,
+        tier1MultInput,
+        tier2MultInput,
+        roundingIncrementInput,
+        maxSingleBetCapInput,
+        maxSequenceRiskPctInput,
         panel2StakeInput,
         dAlembertLossUnitInput,
         dAlembertCeilingInput,
-        ladderRows.toList()
+        ladderRows.toList(),
+        refWalletAmount
     ) {
-        liveDraft?.let { progressionCalculator.computeMaxExposure(it) } ?: MoneyMath.ZERO
+        liveDraft?.let { progressionCalculator.generateLadderPreview(it, refWalletAmount) } ?: emptyList()
+    }
+    val maxExposure = remember(liveLadderRows, liveDraft) {
+        liveLadderRows.lastOrNull()?.cumulativeSpent
+            ?: liveDraft?.let { progressionCalculator.computeMaxExposure(it) }
+            ?: MoneyMath.ZERO
     }
     val parsedStopLoss = MoneyMath.safeParseNgn(stopLossInput, MoneyMath.ngn(3000))
     val exposureExceedsStopLoss = maxExposure > parsedStopLoss && parsedStopLoss > MoneyMath.ZERO
@@ -425,37 +519,16 @@ fun StrategyStudioScreen(
                 }
             }
 
-            // 3. Card 1 — ENTRY TRIGGER RULES
-            TerBetCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.TrackChanges,
-                            contentDescription = null,
-                            tint = ext.profitEmerald,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "ENTRY TRIGGER RULES",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = ext.profitEmerald
-                        )
-                    }
-                    Text(
-                        text = "+${netProfitMultiplierHint.toPlainString()}x net",
-                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                        color = ext.profitEmerald
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
+            // 3. Collapsible Section 1 — ENTRY TRIGGER RULES
+            CollapsibleStudioSection(
+                title = "ENTRY TRIGGER RULES",
+                subtitle = "${consecutiveRoundsInput}x ${if (triggerDirection == TriggerDirectionOption.ABOVE) "≥" else "<"} ${waitBelowInput}x -> Target ${targetOddsInput}x",
+                icon = Icons.Filled.TrackChanges,
+                badgeText = "+${netProfitMultiplierHint.toPlainString()}x net",
+                expanded = triggerSectionExpanded,
+                onToggle = { triggerSectionExpanded = !triggerSectionExpanded },
+                testTag = "studio_section_triggers"
+            ) {
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -553,36 +626,16 @@ fun StrategyStudioScreen(
                 }
             }
 
-            // 4. Card 2 — PROGRESSION & SIZING (Dynamic per StrategyType)
-            TerBetCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.TrendingUp,
-                            contentDescription = null,
-                            tint = ext.profitEmerald,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "PROGRESSION & SIZING",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = ext.profitEmerald
-                        )
-                    }
-                    StatusPill(
-                        text = activeStrategy?.type?.label ?: "Martingale",
-                        tone = PillTone.NEUTRAL
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
+            // 4. Collapsible Section 2 — PROGRESSION, PANEL SLOTS & BREAK-EVEN
+            CollapsibleStudioSection(
+                title = "PROGRESSION & PANEL SLOTS",
+                subtitle = "Base ₦$baseStakeInput • ${progressionMode.label} • Panel $betPanelIndex",
+                icon = Icons.Filled.TrendingUp,
+                badgeText = activeStrategy?.type?.label ?: "Martingale",
+                expanded = progressionSectionExpanded,
+                onToggle = { progressionSectionExpanded = !progressionSectionExpanded },
+                testTag = "studio_section_progression"
+            ) {
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -619,44 +672,28 @@ fun StrategyStudioScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.Bottom
+                if (activeStrategy?.type != StrategyType.FLAT &&
+                    activeStrategy?.type != StrategyType.PAROLI &&
+                    activeStrategy?.type != StrategyType.D_ALEMBERT &&
+                    activeStrategy?.type != StrategyType.FIBONACCI &&
+                    activeStrategy?.type != StrategyType.RECOVERY_LADDER
                 ) {
-                    if (activeStrategy?.type != StrategyType.FLAT &&
-                        activeStrategy?.type != StrategyType.PAROLI &&
-                        activeStrategy?.type != StrategyType.D_ALEMBERT &&
-                        activeStrategy?.type != StrategyType.FIBONACCI &&
-                        activeStrategy?.type != StrategyType.RECOVERY_LADDER
-                    ) {
-                        StrategyNumericField(
-                            label = "Max Steps",
-                            value = maxStepsInput,
-                            onValueChange = { maxStepsInput = it },
-                            isInteger = true,
-                            testTag = "strategy_max_steps_input",
-                            modifier = Modifier.weight(0.75f)
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1.25f)) {
-                        Text(
-                            text = "Panel Assignment",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = ext.textSecondary
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        SegmentedSelector(
-                            options = PanelAssignment.entries,
-                            selected = if (activeStrategy?.type == StrategyType.DUAL_HEDGE) PanelAssignment.DUAL else panelAssignment,
-                            labelProvider = { it.label },
-                            onSelect = { panelAssignment = it },
-                            testTagPrefix = "panel"
-                        )
-                    }
+                    StrategyNumericField(
+                        label = "Max Steps",
+                        value = maxStepsInput,
+                        onValueChange = { maxStepsInput = it },
+                        isInteger = true,
+                        testTag = "strategy_max_steps_input",
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
+                CashoutPanelSelectorRow(
+                    betPanelIndex = betPanelIndex,
+                    onSelectPanelIndex = { betPanelIndex = it },
+                    panelAssignment = if (activeStrategy?.type == StrategyType.DUAL_HEDGE) PanelAssignment.DUAL else panelAssignment,
+                    onSelectPanelAssignment = { panelAssignment = it },
+                    isDualHedgeStrategy = activeStrategy?.type == StrategyType.DUAL_HEDGE
+                )
 
                 // Dynamic Strategy-Specific Parameter Editors
                 when (activeStrategy?.type) {
@@ -872,10 +909,31 @@ fun StrategyStudioScreen(
                     }
                 }
 
+                AsymmetricBreakEvenProgressionControls(
+                    progressionMode = progressionMode,
+                    onSelectProgressionMode = { progressionMode = it },
+                    targetNetMarginInput = targetNetMarginInput,
+                    onTargetNetMarginChange = { targetNetMarginInput = it },
+                    pivotStepInput = pivotStepInput,
+                    onPivotStepChange = { pivotStepInput = it },
+                    tier1MultInput = tier1MultInput,
+                    onTier1MultChange = { tier1MultInput = it },
+                    tier2MultInput = tier2MultInput,
+                    onTier2MultChange = { tier2MultInput = it },
+                    roundingIncrementInput = roundingIncrementInput,
+                    onRoundingIncrementChange = { roundingIncrementInput = it },
+                    maxSingleBetCapInput = maxSingleBetCapInput,
+                    onMaxSingleBetCapChange = { maxSingleBetCapInput = it },
+                    maxSequenceRiskPctInput = maxSequenceRiskPctInput,
+                    onMaxSequenceRiskPctChange = { maxSequenceRiskPctInput = it },
+                    onMaxStepLossAction = onMaxStepLossAction,
+                    onSelectMaxStepLossAction = { onMaxStepLossAction = it }
+                )
+
                 // Volatility Meta-Filter (always shown for VOLATILITY_PAUSE, toggleable for all others)
-                Spacer(modifier = Modifier.height(14.dp))
-                HorizontalDivider(color = ext.borderSubtle)
                 Spacer(modifier = Modifier.height(8.dp))
+                HorizontalDivider(color = ext.borderSubtle)
+                Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -906,7 +964,6 @@ fun StrategyStudioScreen(
                 }
 
                 if (activeStrategy?.type == StrategyType.VOLATILITY_PAUSE || enableVolatilityFilter) {
-                    Spacer(modifier = Modifier.height(8.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -929,9 +986,57 @@ fun StrategyStudioScreen(
                         )
                     }
                 }
+            }
 
-                // Live Max-Exposure Risk Preview Strip
-                Spacer(modifier = Modifier.height(14.dp))
+            // 5. Collapsible Section 3 — COLD-WAVE PAUSE & RESUME
+            CollapsibleStudioSection(
+                title = "COLD-WAVE PAUSE & RESUME",
+                subtitle = if (coldPauseEnabled) "Park after Step $coldPauseAfterStepInput • ${coldResumeMode.label}" else "Disabled",
+                icon = Icons.Filled.Pause,
+                badgeText = if (coldPauseEnabled) "ON" else "OFF",
+                expanded = coldWaveSectionExpanded,
+                onToggle = { coldWaveSectionExpanded = !coldWaveSectionExpanded },
+                testTag = "studio_section_cold_wave"
+            ) {
+                ColdWavePauseResumeControls(
+                    coldPauseEnabled = coldPauseEnabled,
+                    onColdPauseEnabledChange = { coldPauseEnabled = it },
+                    coldPauseAfterStepInput = coldPauseAfterStepInput,
+                    onColdPauseAfterStepChange = { coldPauseAfterStepInput = it },
+                    clusterWindowInput = clusterWindowInput,
+                    onClusterWindowChange = { clusterWindowInput = it },
+                    clusterMinHitsInput = clusterMinHitsInput,
+                    onClusterMinHitsChange = { clusterMinHitsInput = it },
+                    coldResumeMode = coldResumeMode,
+                    onSelectResumeMode = { coldResumeMode = it },
+                    clearsRequiredInput = clearsRequiredInput,
+                    onClearsRequiredChange = { clearsRequiredInput = it },
+                    cooldownRoundsInput = cooldownRoundsInput,
+                    onCooldownRoundsChange = { cooldownRoundsInput = it },
+                    cooldownMinutesInput = cooldownMinutesInput,
+                    onCooldownMinutesChange = { cooldownMinutesInput = it },
+                    resumeStepPolicy = resumeStepPolicy,
+                    onSelectResumeStepPolicy = { resumeStepPolicy = it }
+                )
+            }
+
+            // 6. Collapsible Section 4 — LIVE RISK CALCULATOR & EXIT LIMITS
+            CollapsibleStudioSection(
+                title = "LIVE RISK CALCULATOR & EXIT LIMITS",
+                subtitle = "Max Exposure ${MoneyMath.formatNaira(maxExposure)} • TP ₦$takeProfitInput / SL ₦$stopLossInput",
+                icon = Icons.Filled.Shield,
+                badgeText = MoneyMath.formatCompactNaira(maxExposure),
+                expanded = riskSectionExpanded,
+                onToggle = { riskSectionExpanded = !riskSectionExpanded },
+                testTag = "studio_section_risk_calculator"
+            ) {
+                LiveLadderRiskCalculatorSection(
+                    rows = liveLadderRows,
+                    referenceWalletInput = referenceWalletInput,
+                    onReferenceWalletChange = { referenceWalletInput = it },
+                    maxExposure = maxExposure
+                )
+
                 val riskBg = if (exposureExceedsStopLoss) ext.dangerCrimson.copy(alpha = 0.14f) else ext.profitPillBg
                 val riskBorder = if (exposureExceedsStopLoss) ext.dangerCrimson.copy(alpha = 0.45f) else ext.profitEmerald.copy(alpha = 0.35f)
                 val riskAccent = if (exposureExceedsStopLoss) ext.dangerCrimson else ext.profitEmerald
@@ -976,28 +1081,6 @@ fun StrategyStudioScreen(
                         )
                     }
                 }
-            }
-
-            // 5. Card 3 — EXIT & SAFETY LIMITS
-            TerBetCard {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Shield,
-                        contentDescription = null,
-                        tint = ext.profitEmerald,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = "EXIT & SAFETY LIMITS",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = ext.profitEmerald
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),

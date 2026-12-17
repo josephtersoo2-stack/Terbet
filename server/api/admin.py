@@ -23,6 +23,7 @@ from api.models import (
     SubscriptionPlan,
     SystemException,
     UserDevice,
+    UserOrchestratorConfig,
     UserPrivateFile,
     UserProfile,
     UserSubscription,
@@ -301,9 +302,19 @@ class CloudSportsbookAdmin(ModelAdmin):
 
 @admin.register(CloudStrategy)
 class CloudStrategyAdmin(ModelAdmin):
-    list_display = ("id", "user", "name", "strategy_type", "is_deleted", "updated_at")
-    list_filter = ("strategy_type", "is_deleted")
-    search_fields = ("user__username", "name", "strategy_type")
+    list_display = (
+        "id",
+        "user",
+        "name",
+        "strategy_type",
+        "progression_mode",
+        "bet_panel_index",
+        "cold_pause_enabled",
+        "is_deleted",
+        "updated_at",
+    )
+    list_filter = ("strategy_type", "progression_mode", "cold_pause_enabled", "is_deleted")
+    search_fields = ("user__username", "name", "strategy_type", "progression_mode")
 
 
 @admin.register(CloudTarget)
@@ -311,15 +322,17 @@ class CloudTargetAdmin(ModelAdmin):
     list_display = (
         "id",
         "user",
+        "title",
         "timeframe",
         "target_amount",
         "current_amount",
         "global_stop_loss",
+        "slice_lock_enabled",
         "status",
         "updated_at",
     )
-    list_filter = ("timeframe", "status")
-    search_fields = ("user__username", "id")
+    list_filter = ("timeframe", "status", "slice_lock_enabled", "session_pacing_enabled")
+    search_fields = ("user__username", "title", "id")
 
 
 @admin.register(CloudTargetSplit)
@@ -332,9 +345,12 @@ class CloudTargetSplitAdmin(ModelAdmin):
         "game_id",
         "allocated_amount",
         "current_amount",
+        "reference_wallet",
+        "account_daily_stop_loss",
+        "is_slice_locked",
         "status",
     )
-    list_filter = ("status", "provider_id", "game_id")
+    list_filter = ("status", "is_slice_locked", "provider_id", "game_id")
     search_fields = ("user__username", "provider_id", "game_id", "strategy_id")
 
 
@@ -366,16 +382,18 @@ class BotLiveSessionAdmin(ModelAdmin):
         "user",
         "device",
         "status",
+        "arbitration_mode",
         "execution_mode",
         "provider_id",
         "game_id",
         "strategy_name",
         "current_step",
         "live_balance",
+        "fleet_pnl",
         "session_profit",
         "last_heartbeat_at",
     )
-    list_filter = ("status", "execution_mode", "provider_id", "game_id")
+    list_filter = ("status", "arbitration_mode", "execution_mode", "provider_id", "game_id")
     search_fields = ("user__username", "device__device_uuid", "provider_id", "game_id", "strategy_name")
     readonly_fields = ("last_heartbeat_at",)
 
@@ -535,5 +553,76 @@ class AppClientConfigAdmin(ModelAdmin):
 
     def has_delete_permission(self, request, obj=None) -> bool:
         return False
+
+
+@admin.register(UserOrchestratorConfig)
+class UserOrchestratorConfigAdmin(ModelAdmin):
+    list_display = (
+        "user",
+        "arbitration_mode",
+        "max_concurrent_active_tabs",
+        "deep_ladder_safety_enabled",
+        "max_concurrent_deep_ladders",
+        "fleet_daily_profit_target",
+        "fleet_daily_stop_loss",
+        "max_base_stake",
+        "max_steps_ceiling",
+        "updated_at",
+    )
+    list_filter = (
+        "arbitration_mode",
+        "deep_ladder_safety_enabled",
+        "slice_lock_enabled",
+        "session_pacing_enabled",
+    )
+    search_fields = ("user__username", "user__email", "arbitration_mode")
+    readonly_fields = ("updated_at",)
+    fieldsets = (
+        (
+            "Subscriber & Arbitration",
+            {
+                "fields": (
+                    "user",
+                    "arbitration_mode",
+                    "max_concurrent_active_tabs",
+                    "deep_ladder_safety_enabled",
+                    "max_concurrent_deep_ladders",
+                    "deep_ladder_step_threshold",
+                    "dispatch_jitter_min_ms",
+                    "dispatch_jitter_max_ms",
+                    "signal_expiry_rounds",
+                )
+            },
+        ),
+        (
+            "Fleet Portfolio & Session Pacing",
+            {
+                "fields": (
+                    "fleet_daily_profit_target",
+                    "fleet_daily_stop_loss",
+                    "slice_lock_enabled",
+                    "rebalance_on_account_stop",
+                    "session_pacing_enabled",
+                    "session_pacing_splits_json",
+                    "inter_session_cooldown_minutes",
+                )
+            },
+        ),
+        (
+            "Hard AI Risk Ceilings",
+            {
+                "fields": (
+                    "max_steps_ceiling",
+                    "max_base_stake",
+                    "max_account_daily_stop_loss",
+                    "max_fleet_daily_stop_loss",
+                    "max_single_bet_cap",
+                    "updated_at_ms",
+                    "updated_at",
+                )
+            },
+        ),
+    )
+
 
 

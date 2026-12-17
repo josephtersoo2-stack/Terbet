@@ -32,6 +32,7 @@ class TabManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val sessions = ConcurrentHashMap<String, GeckoSession>()
     private val delegatesAttached = ConcurrentHashMap<String, Boolean>()
+    private val sessionLastGoodUrl = ConcurrentHashMap<String, String>()
 
     private val _navigationStates = MutableStateFlow<Map<String, TabNavigationSnapshot>>(emptyMap())
     val navigationStates: StateFlow<Map<String, TabNavigationSnapshot>> = _navigationStates.asStateFlow()
@@ -44,6 +45,9 @@ class TabManager(
 
     @Volatile
     private var locationChangeListener: ((tabId: String, newUrl: String) -> Unit)? = null
+
+    @Volatile
+    private var crashRecoveryListener: ((tabId: String, reloadUrl: String) -> Unit)? = null
 
     init {
         // Attach the per-tab WebExtension MessageDelegate to any sessions created before extension init completes
@@ -62,23 +66,40 @@ class TabManager(
         locationChangeListener = listener
     }
 
+    fun setOnSessionCrashRecovered(listener: (tabId: String, reloadUrl: String) -> Unit) {
+        crashRecoveryListener = listener
+    }
+
     /**
-     * Designates [tabId] as the primary active staking tab and keeps up to [MAX_PASSIVE_SCOUT_TABS] (3)
-     * other open tabs in passive telemetry-only scouting mode.
+     * Designates [tabId] as the primary active staking tab, keeps up to [MAX_PASSIVE_SCOUT_TABS] (3)
+     * other open tabs in passive telemetry-only scouting mode, and keeps all open GeckoSessions
+     * active (`setActive(true)`) so background JS timers, MutationObservers, and WebSockets stay alive.
      */
     fun updateActiveAndScoutTabs(activeTabId: String?, allOpenTabIds: List<String>) {
         _activeStakingTabId.value = activeTabId
         _passiveScoutTabIds.value = allOpenTabIds
             .filter { it != activeTabId }
             .take(MAX_PASSIVE_SCOUT_TABS)
+        sessions.forEach { (id, session) ->
+            if (session.isOpen()) {
+                runCatching { session.setActive(true) }
+            } else {
+                recoverOrOpenSession(id, session, forceReload = false)
+            }
+        }
     }
 
     fun getOpenTabIds(): Set<String> = sessions.keys.toSet()
 
     fun getOrCreateSession(tabId: String, initialUrl: String): GeckoSession {
         sessions[tabId]?.let { existing ->
-            runtimeProvider.installedExtension.value?.let { ext ->
-                attachExtensionDelegateIfNeeded(tabId, existing, ext)
+            if (!existing.isOpen()) {
+                recoverOrOpenSession(tabId, existing, fallbackUrl = initialUrl, forceReload = true)
+            } else {
+                runCatching { existing.setActive(true) }
+                runtimeProvider.installedExtension.value?.let { ext ->
+                    attachExtensionDelegateIfNeeded(tabId, existing, ext)
+                }
             }
             return existing
         }
@@ -102,6 +123,9 @@ class TabManager(
         }
 
         val safeInitialUrl = sanitizeHttpUrl(initialUrl)
+        if (safeInitialUrl != null) {
+            sessionLastGoodUrl[tabId] = safeInitialUrl
+        }
         _navigationStates.update { current ->
             current + (tabId to TabNavigationSnapshot(
                 tabId = tabId,
@@ -116,20 +140,73 @@ class TabManager(
     }
 
     fun reactivateSession(tabId: String) {
+        val fallbackUrl = _navigationStates.value[tabId]?.currentUrl ?: sessionLastGoodUrl[tabId]
         sessions[tabId]?.let { session ->
+            val recovered = recoverOrOpenSession(
+                tabId = tabId,
+                session = session,
+                fallbackUrl = fallbackUrl,
+                forceReload = false
+            )
             runCatching {
                 session.setActive(true)
                 session.setFocused(true)
             }
-            runtimeProvider.installedExtension.value?.let { ext ->
-                attachExtensionDelegateIfNeeded(tabId, session, ext)
+            if (!recovered) {
+                runtimeProvider.installedExtension.value?.let { ext ->
+                    attachExtensionDelegateIfNeeded(tabId, session, ext)
+                }
             }
         }
+    }
+
+    private fun recoverOrOpenSession(
+        tabId: String,
+        session: GeckoSession,
+        fallbackUrl: String? = null,
+        forceReload: Boolean = false
+    ): Boolean {
+        val wasClosed = !session.isOpen()
+        attachSessionDelegates(tabId, session)
+        if (wasClosed) {
+            val runtime = runtimeProvider.getOrCreateRuntime()
+            session.open(runtime)
+            delegatesAttached.remove(tabId)
+        }
+        runCatching { session.setActive(true) }
+        runtimeProvider.installedExtension.value?.let { ext ->
+            attachExtensionDelegateIfNeeded(tabId, session, ext)
+        }
+
+        if (wasClosed || forceReload) {
+            val recoveryUrl = sessionLastGoodUrl[tabId]
+                ?: sanitizeHttpUrl(_navigationStates.value[tabId]?.currentUrl.orEmpty())
+                ?: fallbackUrl?.let { sanitizeHttpUrl(it) }
+            Log.w(TAG, "Recovering GeckoSession tab=$tabId wasClosed=$wasClosed url=$recoveryUrl")
+            crashRecoveryListener?.invoke(tabId, recoveryUrl.orEmpty())
+            if (recoveryUrl != null) {
+                session.loadUri(recoveryUrl)
+                _navigationStates.update { current ->
+                    val prev = current[tabId] ?: TabNavigationSnapshot(tabId)
+                    current + (tabId to prev.copy(currentUrl = recoveryUrl, isLoading = true, loadingProgress = 15))
+                }
+            }
+        }
+        return wasClosed || forceReload
     }
 
     fun loadUrl(tabId: String, rawInput: String): String? {
         val safeUrl = sanitizeHttpUrl(rawInput) ?: return null
         val session = sessions[tabId] ?: getOrCreateSession(tabId, safeUrl)
+        if (!session.isOpen()) {
+            attachSessionDelegates(tabId, session)
+            session.open(runtimeProvider.getOrCreateRuntime())
+            delegatesAttached.remove(tabId)
+            runtimeProvider.installedExtension.value?.let { ext ->
+                attachExtensionDelegateIfNeeded(tabId, session, ext)
+            }
+        }
+        sessionLastGoodUrl[tabId] = safeUrl
         runCatching {
             session.setActive(true)
             session.setFocused(true)
@@ -145,11 +222,16 @@ class TabManager(
     fun reload(tabId: String, fallbackUrl: String? = null) {
         val existing = sessions[tabId]
         val currentUrl = _navigationStates.value[tabId]?.currentUrl.orEmpty()
-        val safeFallback = fallbackUrl?.let { sanitizeHttpUrl(it) }
+        val safeFallback = fallbackUrl?.let { sanitizeHttpUrl(it) } ?: sessionLastGoodUrl[tabId]
         if (existing == null) {
             if (safeFallback != null) {
                 getOrCreateSession(tabId, safeFallback)
             }
+            return
+        }
+        if (!existing.isOpen()) {
+            recoverOrOpenSession(tabId, existing, fallbackUrl = safeFallback, forceReload = true)
+            runCatching { existing.setFocused(true) }
             return
         }
         runCatching {
@@ -169,16 +251,17 @@ class TabManager(
     }
 
     fun goBack(tabId: String) {
-        sessions[tabId]?.goBack()
+        sessions[tabId]?.takeIf { it.isOpen() }?.goBack()
     }
 
     fun goForward(tabId: String) {
-        sessions[tabId]?.goForward()
+        sessions[tabId]?.takeIf { it.isOpen() }?.goForward()
     }
 
     fun closeTab(tabId: String) {
         bridgeManager.removeTabPorts(tabId)
         delegatesAttached.remove(tabId)
+        sessionLastGoodUrl.remove(tabId)
         sessions.remove(tabId)?.close()
         _navigationStates.update { it - tabId }
         if (_activeStakingTabId.value == tabId) {
@@ -242,6 +325,9 @@ class TabManager(
                 hasUserGesture: Boolean
             ) {
                 if (url.isNullOrBlank()) return
+                sanitizeHttpUrl(url)?.takeIf { !it.equals("about:blank", ignoreCase = true) }?.let {
+                    sessionLastGoodUrl[tabId] = it
+                }
                 _navigationStates.update { current ->
                     val prev = current[tabId] ?: TabNavigationSnapshot(tabId)
                     current + (tabId to prev.copy(currentUrl = url))
@@ -297,6 +383,9 @@ class TabManager(
             }
 
             override fun onPageStart(session: GeckoSession, url: String) {
+                sanitizeHttpUrl(url)?.takeIf { !it.equals("about:blank", ignoreCase = true) }?.let {
+                    sessionLastGoodUrl[tabId] = it
+                }
                 _navigationStates.update { current ->
                     val prev = current[tabId] ?: TabNavigationSnapshot(tabId)
                     current + (tabId to prev.copy(currentUrl = url, isLoading = true, loadingProgress = 10))
@@ -317,6 +406,20 @@ class TabManager(
                 _navigationStates.update { current ->
                     val prev = current[tabId] ?: TabNavigationSnapshot(tabId)
                     current + (tabId to prev.copy(pageTitle = title))
+                }
+            }
+
+            override fun onCrash(session: GeckoSession) {
+                Log.w(TAG, "Gecko content process crashed for tab=$tabId — reopening session")
+                scope.launch {
+                    recoverOrOpenSession(tabId, session, forceReload = true)
+                }
+            }
+
+            override fun onKill(session: GeckoSession) {
+                Log.w(TAG, "Gecko content process killed by OS for tab=$tabId — reopening session")
+                scope.launch {
+                    recoverOrOpenSession(tabId, session, forceReload = true)
                 }
             }
         }

@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Optional
 
 from terbet_agent.schemas import (
@@ -17,6 +18,23 @@ DEFAULT_MIN_DWELL_ROUNDS = 10
 DEFAULT_MAX_WALLET_RISK_PERCENT = 30
 COLD_STREAK_OVERRIDE_THRESHOLD = 4
 STOP_LOSS_COOLDOWN_ROUNDS = 20
+
+DEFAULT_MAX_STEPS_CEILING = 6
+DEFAULT_MAX_BASE_STAKE = Decimal("200.00")
+DEFAULT_MAX_ACCOUNT_DAILY_STOP_LOSS = Decimal("18500.00")
+DEFAULT_MAX_FLEET_DAILY_STOP_LOSS = Decimal("37000.00")
+DEFAULT_MAX_SINGLE_BET_CAP = Decimal("15000.00")
+
+DECIMAL_2DP = Decimal("0.01")
+
+
+def _to_decimal(value: Any, default: Decimal = Decimal("0.00")) -> Decimal:
+    if value is None:
+        return default
+    try:
+        return Decimal(str(value)).quantize(DECIMAL_2DP, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError, TypeError):
+        return default
 
 
 @dataclass(frozen=True)
@@ -281,6 +299,96 @@ class HardRiskValidator:
             days = 30
         return round(amount, 2), days
 
+    @staticmethod
+    def _extract_ceilings(orchestrator_config: Optional[Any]) -> dict[str, Any]:
+        if orchestrator_config is None:
+            return {
+                "max_steps_ceiling": DEFAULT_MAX_STEPS_CEILING,
+                "max_base_stake": DEFAULT_MAX_BASE_STAKE,
+                "max_account_daily_stop_loss": DEFAULT_MAX_ACCOUNT_DAILY_STOP_LOSS,
+                "max_fleet_daily_stop_loss": DEFAULT_MAX_FLEET_DAILY_STOP_LOSS,
+                "max_single_bet_cap": DEFAULT_MAX_SINGLE_BET_CAP,
+            }
+        if isinstance(orchestrator_config, dict):
+            getter = orchestrator_config.get
+        else:
+            getter = lambda k, d=None: getattr(orchestrator_config, k, d)
+        return {
+            "max_steps_ceiling": max(
+                1, min(10, int(getter("max_steps_ceiling", DEFAULT_MAX_STEPS_CEILING) or DEFAULT_MAX_STEPS_CEILING))
+            ),
+            "max_base_stake": _to_decimal(
+                getter("max_base_stake", DEFAULT_MAX_BASE_STAKE), DEFAULT_MAX_BASE_STAKE
+            ),
+            "max_account_daily_stop_loss": _to_decimal(
+                getter("max_account_daily_stop_loss", DEFAULT_MAX_ACCOUNT_DAILY_STOP_LOSS),
+                DEFAULT_MAX_ACCOUNT_DAILY_STOP_LOSS,
+            ),
+            "max_fleet_daily_stop_loss": _to_decimal(
+                getter("max_fleet_daily_stop_loss", DEFAULT_MAX_FLEET_DAILY_STOP_LOSS),
+                DEFAULT_MAX_FLEET_DAILY_STOP_LOSS,
+            ),
+            "max_single_bet_cap": (
+                _to_decimal(getter("max_single_bet_cap", DEFAULT_MAX_SINGLE_BET_CAP), DEFAULT_MAX_SINGLE_BET_CAP)
+                if getter("max_single_bet_cap", DEFAULT_MAX_SINGLE_BET_CAP) is not None
+                else None
+            ),
+        }
+
+    @classmethod
+    def evaluate_hard_ceilings(
+        cls,
+        *,
+        base_stake: Any = None,
+        max_steps: Optional[int] = None,
+        account_daily_stop_loss: Any = None,
+        fleet_daily_stop_loss: Any = None,
+        orchestrator_config: Optional[Any] = None,
+    ) -> list[str]:
+        """Validate proposed AI parameter changes against user hard risk ceilings using Decimal."""
+        ceilings = cls._extract_ceilings(orchestrator_config)
+        violations: list[str] = []
+
+        if base_stake is not None:
+            stake_dec = _to_decimal(base_stake)
+            if stake_dec > ceilings["max_base_stake"]:
+                violations.append(
+                    f"base_stake ₦{stake_dec:.2f} exceeds hard ceiling ₦{ceilings['max_base_stake']:.2f}"
+                )
+
+        if max_steps is not None and int(max_steps) > ceilings["max_steps_ceiling"]:
+            violations.append(
+                f"max_steps {int(max_steps)} exceeds hard ceiling {ceilings['max_steps_ceiling']}"
+            )
+
+        if account_daily_stop_loss is not None:
+            acc_sl_dec = _to_decimal(account_daily_stop_loss)
+            if acc_sl_dec > ceilings["max_account_daily_stop_loss"]:
+                violations.append(
+                    f"account_daily_stop_loss ₦{acc_sl_dec:.2f} exceeds hard ceiling ₦{ceilings['max_account_daily_stop_loss']:.2f}"
+                )
+
+        if fleet_daily_stop_loss is not None:
+            fleet_sl_dec = _to_decimal(fleet_daily_stop_loss)
+            if fleet_sl_dec > ceilings["max_fleet_daily_stop_loss"]:
+                violations.append(
+                    f"fleet_daily_stop_loss ₦{fleet_sl_dec:.2f} exceeds hard ceiling ₦{ceilings['max_fleet_daily_stop_loss']:.2f}"
+                )
+
+        return violations
+
+    @staticmethod
+    def collect_plan_ceiling_summary(steps: list[Any]) -> tuple[bool, list[str]]:
+        violations: list[str] = []
+        requires_confirmation = False
+        for step in steps or []:
+            if getattr(step, "requires_copilot_confirmation", False):
+                requires_confirmation = True
+            for v in getattr(step, "ceiling_violations", []) or []:
+                if v not in violations:
+                    violations.append(v)
+        return requires_confirmation, violations
+
     @classmethod
     def sanitize_execution_plan(
         cls,
@@ -290,13 +398,14 @@ class HardRiskValidator:
         wallet_balances: dict[str, float],
         default_provider_id: str = "FOOTBALL_COM",
         config: Optional[Any] = None,
+        orchestrator_config: Optional[Any] = None,
         user_message: str = "",
     ) -> tuple[list[Any], bool, str]:
         """
         Deterministically clamp and validate every AutonomousStep in an agent execution_plan
         before returning it to Android. Enforces bankroll risk caps, strategy whitelists,
-        safe parameter bounds, guaranteed CREATE_TARGET for profit goals, auto-REAL mode when funded,
-        and an 8-step ceiling.
+        UserOrchestratorConfig hard ceilings, safe parameter bounds, guaranteed CREATE_TARGET
+        for profit goals, auto-REAL mode when funded, and an 8-step ceiling.
         """
         from terbet_agent.schemas import AutonomousStep
 
@@ -306,15 +415,17 @@ class HardRiskValidator:
             else DEFAULT_MAX_WALLET_RISK_PERCENT
         )
         max_risk_pct = max(1, min(100, max_risk_pct))
-        total_wallet_ngn = sum(
-            max(0.0, float(v)) for v in (wallet_balances or {}).values()
+        ceilings = cls._extract_ceilings(orchestrator_config)
+        total_wallet_dec = sum(
+            max(Decimal("0.00"), _to_decimal(v)) for v in (wallet_balances or {}).values()
         )
+        total_wallet_ngn = float(total_wallet_dec)
         fallback_strategy = available_strategy_ids[0] if available_strategy_ids else None
         explicitly_paper = any(
             tok in (user_message or "").lower()
             for tok in ("paper", "demo", "simulate", "simulation", "practice", "test mode")
         )
-        auto_execution_mode = "PAPER" if (explicitly_paper or total_wallet_ngn <= 0) else "REAL"
+        auto_execution_mode = "PAPER" if (explicitly_paper or total_wallet_dec <= Decimal("0.00")) else "REAL"
 
         working_steps = list(steps or [])
         reasons: list[str] = []
@@ -359,10 +470,17 @@ class HardRiskValidator:
 
         for step in capped_steps:
             updates: dict[str, Any] = {}
+            step_violations: list[str] = list(getattr(step, "ceiling_violations", []) or [])
             cmd = getattr(step, "command", "HOLD")
 
             # Normalize provider_id for provider/game/target steps
-            if cmd in ("CREATE_TARGET", "OPEN_PROVIDER", "LAUNCH_GAME_VISION", "START_AUTOPILOT"):
+            if cmd in (
+                "CREATE_TARGET",
+                "OPEN_PROVIDER",
+                "LAUNCH_GAME_VISION",
+                "START_AUTOPILOT",
+                "UPDATE_ACCOUNT_SLICE",
+            ):
                 pid = (getattr(step, "provider_id", None) or "").strip().upper()
                 if not pid:
                     updates["provider_id"] = default_provider_id
@@ -372,7 +490,7 @@ class HardRiskValidator:
                 raw_mode = getattr(step, "execution_mode", None)
                 if not raw_mode:
                     updates["execution_mode"] = auto_execution_mode
-                elif raw_mode == "PAPER" and not explicitly_paper and total_wallet_ngn > 0:
+                elif raw_mode == "PAPER" and not explicitly_paper and total_wallet_dec > Decimal("0.00"):
                     updates["execution_mode"] = "REAL"
 
             # Strategy whitelist mapping
@@ -389,64 +507,125 @@ class HardRiskValidator:
             elif cmd == "CONFIGURE_STRATEGY" and not strat_id and fallback_strategy:
                 updates["strategy_id"] = fallback_strategy
 
-            # Clamp target stop-loss against wallet risk ceiling
+            # Clamp target stop-loss against wallet risk ceiling & fleet stop-loss ceiling
             if cmd == "CREATE_TARGET":
                 target_amt = getattr(step, "target_amount_ngn", None)
                 stop_loss = getattr(step, "stop_loss_ngn", None)
                 if target_amt is not None and stop_loss is None:
                     stop_loss = round(max(100.0, float(target_amt) * 0.6), 2)
                     updates["stop_loss_ngn"] = stop_loss
-                if stop_loss is not None and total_wallet_ngn > 0:
-                    max_sl = round(total_wallet_ngn * (max_risk_pct / 100.0), 2)
-                    if max_sl > 0 and stop_loss > max_sl:
-                        updates["stop_loss_ngn"] = max_sl
-                        adjusted = True
-                        reasons.append(
-                            f"Clamped target stop-loss to {max_risk_pct}% of wallet (₦{max_sl:,.2f})."
+                if stop_loss is not None:
+                    stop_loss_dec = _to_decimal(stop_loss)
+                    if total_wallet_dec > Decimal("0.00"):
+                        max_sl_dec = (
+                            total_wallet_dec * Decimal(max_risk_pct) / Decimal("100")
+                        ).quantize(DECIMAL_2DP, rounding=ROUND_HALF_UP)
+                        if max_sl_dec > Decimal("0.00") and stop_loss_dec > max_sl_dec:
+                            stop_loss_dec = max_sl_dec
+                            updates["stop_loss_ngn"] = float(stop_loss_dec)
+                            adjusted = True
+                            reasons.append(
+                                f"Clamped target stop-loss to {max_risk_pct}% of wallet (₦{max_sl_dec:,.2f})."
+                            )
+                    if stop_loss_dec > ceilings["max_fleet_daily_stop_loss"]:
+                        step_violations.append(
+                            f"stop_loss ₦{stop_loss_dec:.2f} exceeds hard ceiling ₦{ceilings['max_fleet_daily_stop_loss']:.2f}"
                         )
+                        updates["stop_loss_ngn"] = float(ceilings["max_fleet_daily_stop_loss"])
+                        adjusted = True
+                        reasons.append(step_violations[-1])
                 if not getattr(step, "days", None):
                     updates["days"] = 1
                 if not (getattr(step, "game_id", None) or "").strip():
                     updates["game_id"] = "AVIATOR"
 
-            # Clamp strategy parameter overrides safely
-            if cmd in ("CONFIGURE_STRATEGY", "ADJUST_PARAMS"):
+            # Clamp strategy parameter overrides safely against both wallet caps & user hard ceilings
+            if cmd in ("CONFIGURE_STRATEGY", "ADJUST_PARAMS", "UPDATE_TAB_STRATEGY_OVERRIDE"):
                 raw_stake = getattr(step, "base_stake_ngn", None)
                 if raw_stake is not None:
-                    clamped_stake = round(max(10.0, min(50000.0, float(raw_stake))), 2)
-                    if total_wallet_ngn > 0:
-                        max_base = round(max(10.0, total_wallet_ngn * 0.10), 2)
-                        clamped_stake = min(clamped_stake, max_base)
-                    if clamped_stake != raw_stake:
+                    stake_dec = _to_decimal(raw_stake)
+                    clamped_dec = max(Decimal("10.00"), min(Decimal("50000.00"), stake_dec))
+                    if total_wallet_dec > Decimal("0.00"):
+                        wallet_base_cap = max(
+                            Decimal("10.00"),
+                            (total_wallet_dec * Decimal("0.10")).quantize(DECIMAL_2DP, rounding=ROUND_HALF_UP),
+                        )
+                        clamped_dec = min(clamped_dec, wallet_base_cap)
+                    if stake_dec > ceilings["max_base_stake"]:
+                        step_violations.append(
+                            f"base_stake ₦{stake_dec:.2f} exceeds hard ceiling ₦{ceilings['max_base_stake']:.2f}"
+                        )
+                        clamped_dec = min(clamped_dec, ceilings["max_base_stake"])
+                    clamped_stake = float(clamped_dec)
+                    if clamped_stake != float(raw_stake):
                         updates["base_stake_ngn"] = clamped_stake
                         adjusted = True
-                        reasons.append(f"Clamped base_stake to ₦{clamped_stake:,.2f}.")
+                        reasons.append(f"Clamped base_stake to ₦{clamped_dec:,.2f}.")
 
-                raw_odds = getattr(step, "target_odds", None)
+                raw_odds = getattr(step, "target_odds", None) or getattr(step, "auto_cashout_odds", None)
                 if raw_odds is not None:
-                    clamped_odds = round(max(1.05, min(10.0, float(raw_odds))), 2)
-                    if clamped_odds != raw_odds:
+                    odds_dec = max(Decimal("1.05"), min(Decimal("10.00"), _to_decimal(raw_odds)))
+                    clamped_odds = float(odds_dec)
+                    if getattr(step, "target_odds", None) is not None and clamped_odds != step.target_odds:
                         updates["target_odds"] = clamped_odds
+                        adjusted = True
+                    if getattr(step, "auto_cashout_odds", None) is not None and clamped_odds != step.auto_cashout_odds:
+                        updates["auto_cashout_odds"] = clamped_odds
                         adjusted = True
 
                 raw_steps = getattr(step, "max_steps", None)
                 if raw_steps is not None:
                     clamped_steps = max(1, min(10, int(raw_steps)))
+                    if int(raw_steps) > ceilings["max_steps_ceiling"]:
+                        step_violations.append(
+                            f"max_steps {int(raw_steps)} exceeds hard ceiling {ceilings['max_steps_ceiling']}"
+                        )
+                        clamped_steps = min(clamped_steps, ceilings["max_steps_ceiling"])
                     if clamped_steps != raw_steps:
                         updates["max_steps"] = clamped_steps
                         adjusted = True
+                        reasons.append(f"Clamped max_steps to {clamped_steps}.")
 
                 raw_mult = getattr(step, "loss_multiplier", None)
                 if raw_mult is not None:
-                    clamped_mult = round(max(1.0, min(3.5, float(raw_mult))), 2)
+                    mult_dec = max(Decimal("1.00"), min(Decimal("3.50"), _to_decimal(raw_mult)))
+                    clamped_mult = float(mult_dec)
                     if clamped_mult != raw_mult:
                         updates["loss_multiplier"] = clamped_mult
                         adjusted = True
+
+            if cmd == "UPDATE_ORCHESTRATOR_CONFIG":
+                raw_fleet_sl = getattr(step, "fleet_daily_stop_loss_ngn", None)
+                if raw_fleet_sl is not None:
+                    fleet_sl_dec = _to_decimal(raw_fleet_sl)
+                    if fleet_sl_dec > ceilings["max_fleet_daily_stop_loss"]:
+                        step_violations.append(
+                            f"fleet_daily_stop_loss ₦{fleet_sl_dec:.2f} exceeds hard ceiling ₦{ceilings['max_fleet_daily_stop_loss']:.2f}"
+                        )
+                        updates["fleet_daily_stop_loss_ngn"] = float(ceilings["max_fleet_daily_stop_loss"])
+                        adjusted = True
+                        reasons.append(step_violations[-1])
+
+            if cmd == "UPDATE_ACCOUNT_SLICE":
+                raw_acc_sl = getattr(step, "account_daily_stop_loss_ngn", None)
+                if raw_acc_sl is not None:
+                    acc_sl_dec = _to_decimal(raw_acc_sl)
+                    if acc_sl_dec > ceilings["max_account_daily_stop_loss"]:
+                        step_violations.append(
+                            f"account_daily_stop_loss ₦{acc_sl_dec:.2f} exceeds hard ceiling ₦{ceilings['max_account_daily_stop_loss']:.2f}"
+                        )
+                        updates["account_daily_stop_loss_ngn"] = float(ceilings["max_account_daily_stop_loss"])
+                        adjusted = True
+                        reasons.append(step_violations[-1])
 
             if cmd == "LAUNCH_GAME_VISION":
                 tg = (getattr(step, "target_game", None) or getattr(step, "game_id", None) or "").strip()
                 if not tg:
                     updates["target_game"] = "AVIATOR"
+
+            if step_violations:
+                updates["requires_copilot_confirmation"] = True
+                updates["ceiling_violations"] = step_violations
 
             sanitized.append(step.model_copy(update=updates) if updates else step)
 

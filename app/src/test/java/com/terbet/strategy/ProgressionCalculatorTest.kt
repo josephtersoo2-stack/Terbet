@@ -47,7 +47,13 @@ class ProgressionCalculatorTest {
 
     @Test
     fun martingale_scalesBy2_2xOnLosses_andResetsOnWin() {
-        val strat = baseEntity("MARTINGALE", baseStake = MoneyMath.ngn(100), lossMultiplier = MoneyMath.ngn("2.20"), maxSteps = 4)
+        val strat = baseEntity(
+            type = "MARTINGALE",
+            baseStake = MoneyMath.ngn(100),
+            lossMultiplier = MoneyMath.ngn("2.20"),
+            maxSteps = 4,
+            extraConfigJson = calculator.encodeExtra(ExtraStrategyConfig(stakeRoundingIncrement = "0.00"))
+        )
 
         val step2 = calculator.advanceAfterOutcome(strat, 1, MoneyMath.ngn(100), 0, roundWon = false)
         assertEquals(2, step2.nextStep)

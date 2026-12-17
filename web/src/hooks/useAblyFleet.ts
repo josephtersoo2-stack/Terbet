@@ -167,11 +167,19 @@ export function useAblyFleet(enabled: boolean) {
         let nextSessions: BotLiveSession[];
 
         if (idx >= 0) {
+          const prev = old.sessions[idx];
           const updated: BotLiveSession = {
-            ...old.sessions[idx],
+            ...prev,
             ...incoming,
             device_uuid: deviceUuid,
-            effective_status: (incoming.status || old.sessions[idx].status) as BotStatus,
+            arbitration_mode: incoming.arbitration_mode ?? prev.arbitration_mode,
+            fleet_pnl: incoming.fleet_pnl ?? prev.fleet_pnl,
+            fleet_stop_loss_remaining:
+              incoming.fleet_stop_loss_remaining ?? prev.fleet_stop_loss_remaining,
+            tab_summaries: Array.isArray(incoming.tab_summaries)
+              ? incoming.tab_summaries
+              : prev.tab_summaries,
+            effective_status: (incoming.status || prev.status) as BotStatus,
             is_stale: false,
             last_heartbeat_at: nowIso,
           };
@@ -201,6 +209,10 @@ export function useAblyFleet(enabled: boolean) {
             live_balance: incoming.live_balance || '0.00',
             session_profit: incoming.session_profit || '0.00',
             open_tabs_count: incoming.open_tabs_count ?? 1,
+            arbitration_mode: incoming.arbitration_mode || 'PARALLEL_PER_WALLET',
+            fleet_pnl: incoming.fleet_pnl || incoming.session_profit || '0.00',
+            fleet_stop_loss_remaining: incoming.fleet_stop_loss_remaining || '37000.00',
+            tab_summaries: Array.isArray(incoming.tab_summaries) ? incoming.tab_summaries : [],
             last_event_text: incoming.last_event_text || incoming.message || '',
             last_heartbeat_at: nowIso,
           };

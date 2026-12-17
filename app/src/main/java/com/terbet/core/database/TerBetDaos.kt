@@ -143,13 +143,20 @@ interface TargetDao {
     @Query("SELECT * FROM targets WHERE status = 'ACTIVE'")
     suspend fun getActiveTargets(): List<TargetEntity>
 
+    @Query("UPDATE target_splits SET is_slice_locked = :locked, status = :status, updated_at = :nowMs WHERE id = :splitId")
+    suspend fun setSliceLockState(splitId: String, locked: Int, status: String, nowMs: Long)
+
+    @Query("UPDATE target_splits SET allocated_amount = :allocatedAmount, is_slice_locked = 0, status = 'RUNNING', updated_at = :nowMs WHERE id = :splitId")
+    suspend fun updateSliceAllocationAndUnlock(splitId: String, allocatedAmount: BigDecimal, nowMs: Long)
+
     @Transaction
     suspend fun addProfitToSplitAndParent(splitId: String?, delta: BigDecimal, nowMs: Long) {
         if (splitId != null) {
             val split = getSplitById(splitId)
             if (split != null) {
                 val newSplitAmount = split.currentAmount.add(delta)
-                val newSplitStatus = if (split.autoLockOnHit == 1 && newSplitAmount >= split.allocatedAmount) {
+                val shouldLock = split.autoLockOnHit == 1 && newSplitAmount >= split.allocatedAmount
+                val newSplitStatus = if (shouldLock) {
                     "COMPLETED"
                 } else if (split.status == "WAITING") {
                     "RUNNING"
@@ -160,6 +167,7 @@ interface TargetDao {
                     split.copy(
                         currentAmount = newSplitAmount,
                         status = newSplitStatus,
+                        isSliceLocked = if (shouldLock) 1 else split.isSliceLocked,
                         updatedAt = nowMs
                     )
                 )
@@ -237,10 +245,43 @@ interface WorkspaceDao {
     @Query("UPDATE bot_runtime_state SET is_running = 1, needs_resume_confirmation = 0, updated_at = :nowMs WHERE tab_id = :tabId")
     suspend fun armTabBot(tabId: String, nowMs: Long)
 
+    @Query("UPDATE bot_runtime_state SET tab_state = :tabState, updated_at = :nowMs WHERE tab_id = :tabId")
+    suspend fun updateTabExecutionState(tabId: String, tabState: String, nowMs: Long)
+
+    @Query("UPDATE bot_runtime_state SET pending_config_edits_json = :pendingJson, updated_at = :nowMs WHERE tab_id = :tabId")
+    suspend fun updatePendingConfigEdits(tabId: String, pendingJson: String?, nowMs: Long)
+
+    @Transaction
+    suspend fun transitionTabState(
+        tabId: String,
+        newTabState: String,
+        isRunning: Int? = null,
+        currentStep: Int? = null,
+        currentStake: BigDecimal? = null,
+        cooloffRoundsRemaining: Int? = null,
+        cooloffUntilMs: Long? = null,
+        consecutiveClears: Int? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val current = getRuntimeState(tabId) ?: return
+        upsertRuntimeState(
+            current.copy(
+                tabState = newTabState,
+                isRunning = isRunning ?: current.isRunning,
+                currentStep = currentStep ?: current.currentStep,
+                currentStake = currentStake ?: current.currentStake,
+                cooloffRoundsRemaining = cooloffRoundsRemaining ?: current.cooloffRoundsRemaining,
+                cooloffUntilMs = cooloffUntilMs ?: current.cooloffUntilMs,
+                consecutiveClears = consecutiveClears ?: current.consecutiveClears,
+                updatedAt = nowMs
+            )
+        )
+    }
+
     @Query("UPDATE bot_runtime_state SET target_split_id = :splitId, strategy_id = :strategyId, updated_at = :nowMs WHERE tab_id = :tabId")
     suspend fun linkTabToSplit(tabId: String, splitId: String, strategyId: String, nowMs: Long)
 
-    @Query("UPDATE bot_runtime_state SET is_running = 0, updated_at = :nowMs WHERE is_running = 1")
+    @Query("UPDATE bot_runtime_state SET is_running = 0, tab_state = 'IDLE', updated_at = :nowMs WHERE is_running = 1")
     suspend fun pauseAllBots(nowMs: Long)
 
     @Query(
@@ -396,4 +437,20 @@ interface SavedLoginDao {
     @Query("DELETE FROM saved_logins WHERE id = :id")
     suspend fun deleteById(id: String)
 }
+
+@Dao
+interface OrchestratorConfigDao {
+    @Query("SELECT * FROM orchestrator_config WHERE id = 'default' LIMIT 1")
+    fun observeConfig(): Flow<OrchestratorConfigEntity?>
+
+    @Query("SELECT * FROM orchestrator_config WHERE id = 'default' LIMIT 1")
+    suspend fun getConfig(): OrchestratorConfigEntity?
+
+    @Upsert
+    suspend fun upsert(config: OrchestratorConfigEntity)
+
+    @Query("UPDATE orchestrator_config SET synced_to_cloud = 1 WHERE id = 'default'")
+    suspend fun markSynced()
+}
+
 

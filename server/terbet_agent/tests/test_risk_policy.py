@@ -302,3 +302,86 @@ def test_build_terbet_model_routes_to_tokenrouter_and_prefers_free_when_enabled(
     )
     assert primary_label == "tokenrouter:z-ai/glm-5.3-free"
     assert fallback_model is not None
+
+
+def test_evaluate_hard_ceilings_checks_max_base_stake_steps_and_stop_losses():
+    cfg = SimpleNamespace(
+        max_steps_ceiling=6,
+        max_base_stake=Decimal("200.00"),
+        max_account_daily_stop_loss=Decimal("18500.00"),
+        max_fleet_daily_stop_loss=Decimal("37000.00"),
+        max_single_bet_cap=Decimal("15000.00"),
+    )
+
+    clean = HardRiskValidator.evaluate_hard_ceilings(
+        base_stake="200.00",
+        max_steps=6,
+        account_daily_stop_loss="18500.00",
+        fleet_daily_stop_loss="37000.00",
+        orchestrator_config=cfg,
+    )
+    assert clean == []
+
+    violations = HardRiskValidator.evaluate_hard_ceilings(
+        base_stake="250.00",
+        max_steps=8,
+        account_daily_stop_loss="25000.00",
+        fleet_daily_stop_loss="50000.00",
+        orchestrator_config=cfg,
+    )
+    assert len(violations) == 4
+    assert any("base_stake" in v and "200.00" in v for v in violations)
+    assert any("max_steps" in v and "6" in v for v in violations)
+    assert any("account_daily_stop_loss" in v for v in violations)
+    assert any("fleet_daily_stop_loss" in v for v in violations)
+
+
+def test_sanitize_execution_plan_clamps_ceiling_breaches_and_flags_copilot_gate():
+    from terbet_agent.schemas import AutonomousStep
+
+    cfg = SimpleNamespace(
+        max_steps_ceiling=5,
+        max_base_stake=Decimal("200.00"),
+        max_account_daily_stop_loss=Decimal("15000.00"),
+        max_fleet_daily_stop_loss=Decimal("30000.00"),
+        max_single_bet_cap=Decimal("10000.00"),
+    )
+    steps = [
+        AutonomousStep(
+            command="UPDATE_TAB_STRATEGY_OVERRIDE",
+            tab_id="tab_bc",
+            base_stake_ngn=350.0,
+            max_steps=7,
+            auto_cashout_odds=1.5,
+            reason="Scale up",
+        ),
+        AutonomousStep(
+            command="UPDATE_ACCOUNT_SLICE",
+            provider_id="BC_GAME",
+            account_daily_stop_loss_ngn=22000.0,
+            reason="Increase slice stop-loss",
+        ),
+        AutonomousStep(
+            command="UPDATE_ORCHESTRATOR_CONFIG",
+            fleet_daily_stop_loss_ngn=45000.0,
+            reason="Raise fleet stop-loss",
+        ),
+    ]
+
+    sanitized, adjusted, _ = HardRiskValidator.sanitize_execution_plan(
+        steps,
+        available_strategy_ids=["strat_default"],
+        wallet_balances={"BC_GAME": 50000.0},
+        orchestrator_config=cfg,
+    )
+    requires_confirm, all_violations = HardRiskValidator.collect_plan_ceiling_summary(sanitized)
+
+    assert adjusted is True
+    assert requires_confirm is True
+    assert len(all_violations) == 4
+    assert sanitized[0].base_stake_ngn == 200.0
+    assert sanitized[0].max_steps == 5
+    assert sanitized[0].requires_copilot_confirmation is True
+    assert sanitized[1].account_daily_stop_loss_ngn == 15000.0
+    assert sanitized[2].fleet_daily_stop_loss_ngn == 30000.0
+

@@ -17,6 +17,7 @@ import com.terbet.core.database.TerBetDatabase
 import com.terbet.core.datastore.AppPreferencesRepository
 import com.terbet.core.model.ExecutionMode
 import com.terbet.core.model.MoneyMath
+import com.terbet.core.model.TabExecutionState
 import com.terbet.core.model.TargetTimeframe
 import com.terbet.core.model.browser.GameCommand
 import com.terbet.core.model.browser.GameEvent
@@ -44,6 +45,7 @@ import com.terbet.strategy.target.PortfolioEvaluation
 import com.terbet.strategy.target.TargetPortfolioManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -113,7 +115,8 @@ class StrategyEngineManager(
     private val gameTemperatureScorer: GameTemperatureScorer = GameTemperatureScorer(),
     private val agentDecisionScheduler: AgentDecisionScheduler = AgentDecisionScheduler(),
     private val localHardRiskValidator: LocalHardRiskValidator = LocalHardRiskValidator(),
-    private val calibratedGameUiFallback: CalibratedGameUiFallback? = null
+    private val calibratedGameUiFallback: CalibratedGameUiFallback? = null,
+    private val multiTabOrchestrator: MultiTabOrchestrator = MultiTabOrchestrator(database, progressionCalculator)
 ) {
     private val tabMutexes = ConcurrentHashMap<String, Mutex>()
     private val lastPhaseByTab = ConcurrentHashMap<String, String>()
@@ -562,14 +565,73 @@ class StrategyEngineManager(
 
         val prevPhase = lastPhaseByTab.put(tabId, event.phase)
 
-        // 1. WAITING EDGE -> Evaluate pre-bet guards, triggers, and dispatch wager(s)
+        // 1. WAITING EDGE -> Increment round counter, flush safe Step-1 edits, evaluate guards & dispatch
         if (event.phase == "WAITING" && prevPhase != "WAITING") {
-            if (latestRuntime.isRunning == 1 && latestRuntime.needsResumeConfirmation == 0) {
+            multiTabOrchestrator.incrementRoundCounter(tabId)
+            var activeRuntime = latestRuntime
+            var activeStrategy = strategy
+            var activeExtra = extra
+
+            if (activeRuntime.isRunning == 1 && activeRuntime.needsResumeConfirmation == 0) {
+                val flushed = multiTabOrchestrator.flushPendingEditsOnStep1Boundary(tabId)
+                if (flushed) {
+                    activeRuntime = database.workspaceDao().getRuntimeState(tabId) ?: activeRuntime
+                    activeStrategy = database.strategyDao().getById(activeRuntime.strategyId) ?: activeStrategy
+                    activeExtra = progressionCalculator.parseExtra(activeStrategy.extraConfigJson)
+                    autoConfiguredOnReadyTabs.remove(tabId)
+                    autoCashoutVerifiedByTab.remove(tabId)
+                    configuredStakeByTab.remove(tabId)
+                    configuredAutoCashoutByTab.remove(tabId)
+                    logEvent(tabId, nowMs, "Applied queued mid-cycle edits at Step 1 boundary", isError = false)
+                }
+
+                // Check time-based COOLDOWN_MINUTES cold-wave resume cleanly on WAITING
+                if (activeRuntime.tabState == TabExecutionState.PARKED_COOLOFF.name &&
+                    activeExtra.coldResumeMode.equals("COOLDOWN_MINUTES", ignoreCase = true)
+                ) {
+                    val resumeEval = triggerEvaluator.evaluateColdWaveResume(
+                        strategy = activeStrategy,
+                        extra = activeExtra,
+                        latestCrash = lastCrashByTab[tabId],
+                        currentConsecutiveClears = activeRuntime.consecutiveClears,
+                        cooloffRoundsRemaining = activeRuntime.cooloffRoundsRemaining,
+                        cooloffUntilMs = activeRuntime.cooloffUntilMs,
+                        nowMs = nowMs
+                    )
+                    if (resumeEval.isReadyToResume) {
+                        val resetStep = activeExtra.coldResumeStepPolicy.equals("RESET_TO_STEP_1", ignoreCase = true)
+                        val resumedStep = if (resetStep) 1 else activeRuntime.currentStep
+                        val resumedStake = if (resetStep) MoneyMath.clampStake(activeStrategy.baseStake) else activeRuntime.currentStake
+                        val resumedState = if (resetStep) TabExecutionState.SCOUTING.name else TabExecutionState.READY_TO_RESUME.name
+                        database.workspaceDao().transitionTabState(
+                            tabId = tabId,
+                            newTabState = resumedState,
+                            currentStep = resumedStep,
+                            currentStake = resumedStake,
+                            cooloffRoundsRemaining = 0,
+                            cooloffUntilMs = 0L,
+                            consecutiveClears = 0,
+                            nowMs = nowMs
+                        )
+                        activeRuntime = database.workspaceDao().getRuntimeState(tabId) ?: activeRuntime
+                        logEvent(tabId, nowMs, "Cold-Wave cooldown elapsed — resuming at Step $resumedStep", isError = false)
+                        realtimeManager?.emitStateEvent(
+                            eventType = "COLD_WAVE_RESUMED",
+                            status = "RUNNING",
+                            providerId = activeRuntime.providerId,
+                            gameId = activeRuntime.gameId,
+                            strategyName = activeStrategy.name,
+                            executionMode = mode.name,
+                            message = "Cold-Wave cooldown elapsed — Step $resumedStep ready"
+                        )
+                    }
+                }
+
                 evaluateAndExecuteWaitingEntry(
                     tabId = tabId,
-                    runtime = latestRuntime,
-                    strategy = strategy,
-                    extra = extra,
+                    runtime = activeRuntime,
+                    strategy = activeStrategy,
+                    extra = activeExtra,
                     mode = mode,
                     domBalance = domBalance,
                     activeBalance = activeBalance,
@@ -579,14 +641,14 @@ class StrategyEngineManager(
             } else {
                 publishSnapshot(
                     tabId = tabId,
-                    runtime = latestRuntime,
-                    strategy = strategy,
-                    extra = extra,
+                    runtime = activeRuntime,
+                    strategy = activeStrategy,
+                    extra = activeExtra,
                     mode = mode,
                     phase = event.phase,
                     liveMult = liveMult,
                     activeBalance = activeBalance,
-                    statusLog = if (latestRuntime.needsResumeConfirmation == 1) {
+                    statusLog = if (activeRuntime.needsResumeConfirmation == 1) {
                         "Paused — Confirm resume after desync/interruption"
                     } else {
                         "Standby — Tap Arm to start automation"
@@ -763,6 +825,38 @@ class StrategyEngineManager(
             return
         }
 
+        // Guard 5a: Multi-Tab Arbitration, Deep-Ladder Valve, 1-Round Expiry & Jitter Spacing
+        val orchConfig = multiTabOrchestrator.getOrSeedConfig()
+        val allRunningStates = database.workspaceDao().getRunningStates()
+        when (val permit = multiTabOrchestrator.evaluateDispatchPermit(tabId, runtime, allRunningStates, orchConfig)) {
+            is DispatchPermit.Denied -> {
+                dispatchedThisRound.remove(tabId)
+                var updatedRuntime = runtime
+                if (permit.expired) {
+                    updatedRuntime = runtime.copy(
+                        triggerStreakCount = 0,
+                        signalValidUntilRound = 0L,
+                        tabState = TabExecutionState.SCOUTING.name,
+                        updatedAt = nowMs
+                    )
+                    database.workspaceDao().upsertRuntimeState(updatedRuntime)
+                    logEvent(tabId, nowMs, permit.reason, isError = false)
+                    realtimeManager?.emitStateEvent(
+                        eventType = "TRIGGER_EXPIRED",
+                        status = "RUNNING",
+                        providerId = runtime.providerId,
+                        gameId = runtime.gameId,
+                        strategyName = strategy.name,
+                        executionMode = mode.name,
+                        message = permit.reason
+                    )
+                }
+                publishSnapshot(tabId, updatedRuntime, strategy, extra, mode, "WAITING", MoneyMath.ONE, activeBalance, permit.reason, nowMs)
+                return
+            }
+            is DispatchPermit.Allowed -> Unit
+        }
+
         // Build concrete panel wager(s)
         val plannedBets = progressionCalculator.buildPlannedBets(
             strategy = strategy,
@@ -817,7 +911,7 @@ class StrategyEngineManager(
             return
         }
 
-        // CRITICAL: Write PENDING journal rows BEFORE dispatching real DOM click!
+        // CRITICAL: Write PENDING journal rows & transition to ACTIVE_CYCLE BEFORE dispatching DOM click!
         val journalRows = plannedBets.map { bet ->
             InFlightBetJournalEntity(
                 betId = "bet_${UUID.randomUUID().toString().take(12)}",
@@ -833,6 +927,12 @@ class StrategyEngineManager(
             )
         }
         database.workspaceDao().upsertPendingBets(journalRows)
+        val activeRuntime = runtime.copy(
+            tabState = TabExecutionState.ACTIVE_CYCLE.name,
+            signalValidUntilRound = 0L,
+            updatedAt = nowMs
+        )
+        database.workspaceDao().upsertRuntimeState(activeRuntime)
 
         if (mode == ExecutionMode.REAL) {
             val tab = database.workspaceDao().getTabById(tabId)
@@ -968,9 +1068,76 @@ class StrategyEngineManager(
                 ExecutionMode.PAPER -> paperBalanceByTab.computeIfAbsent(tabId) { DEFAULT_PAPER_BALANCE }
                 ExecutionMode.REAL -> domBalance ?: runtime.lastKnownBalance
             }
+            val orchConfig = multiTabOrchestrator.getOrSeedConfig()
+
+            if (runtime.tabState == TabExecutionState.PARKED_COOLOFF.name && runtime.isRunning == 1) {
+                val resumeEval = triggerEvaluator.evaluateColdWaveResume(
+                    strategy = strategy,
+                    extra = extra,
+                    latestCrash = crashOdds,
+                    currentConsecutiveClears = runtime.consecutiveClears,
+                    cooloffRoundsRemaining = runtime.cooloffRoundsRemaining,
+                    cooloffUntilMs = runtime.cooloffUntilMs,
+                    nowMs = nowMs
+                )
+                val updatedRuntime = if (resumeEval.isReadyToResume) {
+                    val resetStep = extra.coldResumeStepPolicy.equals("RESET_TO_STEP_1", ignoreCase = true)
+                    val resumedStep = if (resetStep) 1 else runtime.currentStep
+                    val resumedStake = if (resetStep) MoneyMath.clampStake(strategy.baseStake) else runtime.currentStake
+                    val resumedState = if (resetStep) TabExecutionState.SCOUTING.name else TabExecutionState.READY_TO_RESUME.name
+                    runtime.copy(
+                        tabState = resumedState,
+                        currentStep = resumedStep,
+                        currentStake = resumedStake,
+                        cooloffRoundsRemaining = 0,
+                        cooloffUntilMs = 0L,
+                        consecutiveClears = 0,
+                        recentMultipliersJson = persistedHistoryJson,
+                        lastKnownBalance = if (mode == ExecutionMode.REAL) activeBalance else runtime.lastKnownBalance,
+                        updatedAt = nowMs
+                    )
+                } else {
+                    runtime.copy(
+                        consecutiveClears = resumeEval.consecutiveClears,
+                        cooloffRoundsRemaining = resumeEval.cooloffRoundsRemaining,
+                        recentMultipliersJson = persistedHistoryJson,
+                        lastKnownBalance = if (mode == ExecutionMode.REAL) activeBalance else runtime.lastKnownBalance,
+                        updatedAt = nowMs
+                    )
+                }
+                database.workspaceDao().upsertRuntimeState(updatedRuntime)
+                val msg = "Crash @ ${MoneyMath.formatMultiplier(crashOdds)} • ${resumeEval.statusSummary}"
+                logEvent(tabId, nowMs, msg, isError = false)
+                if (resumeEval.isReadyToResume) {
+                    realtimeManager?.emitStateEvent(
+                        eventType = "COLD_WAVE_RESUMED",
+                        status = "RUNNING",
+                        providerId = runtime.providerId,
+                        gameId = runtime.gameId,
+                        strategyName = strategy.name,
+                        executionMode = mode.name,
+                        message = msg
+                    )
+                }
+                publishSnapshot(tabId, updatedRuntime, strategy, extra, mode, "CRASHED", crashOdds, activeBalance, msg, nowMs)
+                return
+            }
+
+            val stampExpiryRound = if (runtime.isRunning == 1 &&
+                runtime.currentStep <= 1 &&
+                strategy.consecutiveRounds > 0 &&
+                observedStreak >= strategy.consecutiveRounds &&
+                runtime.signalValidUntilRound == 0L
+            ) {
+                multiTabOrchestrator.currentRoundIndex(tabId) + orchConfig.signalExpiryRounds.coerceIn(1, 3)
+            } else {
+                runtime.signalValidUntilRound
+            }
+
             val updatedRuntime = runtime.copy(
                 triggerStreakCount = observedStreak,
                 cooldownRemaining = decrementedCooldown,
+                signalValidUntilRound = stampExpiryRound,
                 recentMultipliersJson = persistedHistoryJson,
                 lastKnownBalance = if (mode == ExecutionMode.REAL) activeBalance else runtime.lastKnownBalance,
                 updatedAt = nowMs
@@ -1061,6 +1228,33 @@ class StrategyEngineManager(
         val keepRunning = if (hitTakeProfit || hitStopLoss || hitMaxStepsAbort) 0 else runtime.isRunning
         val finalBalanceForDb = if (mode == ExecutionMode.REAL) runningBalance else runtime.lastKnownBalance
 
+        val enterColdPause = !roundNetWon &&
+            keepRunning == 1 &&
+            triggerEvaluator.shouldEnterColdWavePause(
+                strategy = strategy,
+                extra = extra,
+                stepJustLost = runtime.currentStep,
+                recentMultipliersOldestFirst = historyBuffer
+            )
+
+        val nextTabState = when {
+            keepRunning == 0 && hitStopLoss -> TabExecutionState.STOP_LOSS_HALTED.name
+            keepRunning == 0 -> TabExecutionState.IDLE.name
+            enterColdPause -> TabExecutionState.PARKED_COOLOFF.name
+            progression.nextStep > 1 -> TabExecutionState.ACTIVE_CYCLE.name
+            else -> TabExecutionState.SCOUTING.name
+        }
+        val nextCooloffRounds = if (enterColdPause && extra.coldResumeMode.equals("COOLDOWN_ROUNDS", true)) {
+            extra.coldCooldownRounds.coerceAtLeast(1)
+        } else {
+            0
+        }
+        val nextCooloffUntilMs = if (enterColdPause && extra.coldResumeMode.equals("COOLDOWN_MINUTES", true)) {
+            nowMs + (extra.coldCooldownMinutes.coerceAtLeast(1) * 60_000L)
+        } else {
+            0L
+        }
+
         val updatedRuntime = runtime.copy(
             currentStep = progression.nextStep,
             currentStake = progression.nextStake,
@@ -1071,6 +1265,11 @@ class StrategyEngineManager(
             sessionMaxDrawdown = newDrawdown,
             deepestStepReached = maxOf(runtime.deepestStepReached, runtime.currentStep),
             isRunning = keepRunning,
+            tabState = nextTabState,
+            cooloffRoundsRemaining = nextCooloffRounds,
+            cooloffUntilMs = nextCooloffUntilMs,
+            consecutiveClears = 0,
+            signalValidUntilRound = 0L,
             lastKnownBalance = finalBalanceForDb,
             updatedAt = nowMs
         )
@@ -1084,6 +1283,17 @@ class StrategyEngineManager(
             splitProfitDelta = if (mode == ExecutionMode.REAL) roundNetPnl else null,
             nowMs = nowMs
         )
+
+        if (enterColdPause) {
+            multiTabOrchestrator.onTabParkedCooloff(tabId)
+        } else if (progression.nextStep <= 1 || keepRunning == 0) {
+            multiTabOrchestrator.onTabCycleClosed(tabId)
+        }
+
+        // Flush any queued mid-cycle edits cleanly right after returning to Step 1
+        if (progression.nextStep <= 1) {
+            multiTabOrchestrator.flushPendingEditsOnStep1Boundary(tabId)
+        }
 
         // Phase 5 Natural Break Rule: track played rounds and schedule 2-4 min organic pause every N rounds
         // Never interrupt an active recovery sequence (nextStep > 1)
@@ -1102,8 +1312,20 @@ class StrategyEngineManager(
             logEvent(tabId, nowMs, "Natural Break triggered after $updatedRoundCount rounds • Pausing ${breakMins}m", isError = false)
         }
 
-        // Phase 4: Evaluate Global Daily Stop-Loss, Parent Target Completion, and Split Auto-Rotation (REAL mode only)
-        val portfolioEval = if (mode == ExecutionMode.REAL) {
+        val orchConfig = multiTabOrchestrator.getOrSeedConfig()
+        val fleetVerdict = if (mode == ExecutionMode.REAL) {
+            multiTabOrchestrator.evaluateFleetAndSliceGuards(
+                tabId = tabId,
+                splitId = runtime.targetSplitId,
+                runtime = updatedRuntime,
+                config = orchConfig,
+                nowMs = nowMs
+            )
+        } else {
+            FleetRiskVerdict.Continue
+        }
+
+        val portfolioEval = if (mode == ExecutionMode.REAL && fleetVerdict is FleetRiskVerdict.Continue) {
             targetPortfolioManager.evaluateAfterRealSettlement(
                 tabId = tabId,
                 splitId = runtime.targetSplitId,
@@ -1113,16 +1335,31 @@ class StrategyEngineManager(
             PortfolioEvaluation.Continue
         }
 
-        val finalRuntimeAfterPortfolio = when (portfolioEval) {
-            is PortfolioEvaluation.GlobalStopLossTripped -> {
-                onAllBotsPaused(_snapshots.value.keys.toList())
-                updatedRuntime.copy(isRunning = 0)
+        val finalRuntimeAfterPortfolio = when {
+            fleetVerdict is FleetRiskVerdict.FleetStopLossEmergencyStop -> {
+                tabManager.broadcastEmergencyCashout()
+                onEmergencyStop(_snapshots.value.keys.toList(), "FLEET STOP-LOSS HIT (${MoneyMath.formatNaira(fleetVerdict.fleetPnl)})")
+                updatedRuntime.copy(isRunning = 0, tabState = TabExecutionState.STOP_LOSS_HALTED.name)
             }
-            is PortfolioEvaluation.GlobalDailyTargetHit -> {
+            fleetVerdict is FleetRiskVerdict.FleetTargetHit -> {
                 onAllBotsPaused(_snapshots.value.keys.toList())
-                updatedRuntime.copy(isRunning = 0)
+                updatedRuntime.copy(isRunning = 0, tabState = TabExecutionState.IDLE.name)
             }
-            is PortfolioEvaluation.SplitTargetHit -> {
+            fleetVerdict is FleetRiskVerdict.AccountStopLossHalted -> {
+                updatedRuntime.copy(isRunning = 0, tabState = TabExecutionState.STOP_LOSS_HALTED.name)
+            }
+            fleetVerdict is FleetRiskVerdict.AccountSliceLocked -> {
+                updatedRuntime.copy(isRunning = 0, tabState = TabExecutionState.SLICE_LOCKED.name)
+            }
+            portfolioEval is PortfolioEvaluation.GlobalStopLossTripped -> {
+                onAllBotsPaused(_snapshots.value.keys.toList())
+                updatedRuntime.copy(isRunning = 0, tabState = TabExecutionState.STOP_LOSS_HALTED.name)
+            }
+            portfolioEval is PortfolioEvaluation.GlobalDailyTargetHit -> {
+                onAllBotsPaused(_snapshots.value.keys.toList())
+                updatedRuntime.copy(isRunning = 0, tabState = TabExecutionState.IDLE.name)
+            }
+            portfolioEval is PortfolioEvaluation.SplitTargetHit -> {
                 if (portfolioEval.rotatedToTabId != null) {
                     pushActiveOtaSelectorsToTab(portfolioEval.rotatedToTabId)
                     refreshSnapshotFromDb(
@@ -1130,33 +1367,44 @@ class StrategyEngineManager(
                         statusOverride = "Auto-rotated from ${portfolioEval.splitGameId} • Armed"
                     )
                 }
-                updatedRuntime.copy(isRunning = 0)
+                updatedRuntime.copy(isRunning = 0, tabState = TabExecutionState.SLICE_LOCKED.name)
             }
-            PortfolioEvaluation.Continue -> updatedRuntime
+            else -> database.workspaceDao().getRuntimeState(tabId) ?: updatedRuntime
         }
 
-        val summaryMsg = when (portfolioEval) {
-            is PortfolioEvaluation.GlobalStopLossTripped ->
+        val summaryMsg = when {
+            fleetVerdict is FleetRiskVerdict.FleetStopLossEmergencyStop ->
+                "FLEET DAILY STOP-LOSS HIT (${MoneyMath.formatNaira(fleetVerdict.fleetPnl, true)}) • Fleet emergency stopped"
+            fleetVerdict is FleetRiskVerdict.FleetTargetHit ->
+                "FLEET DAILY TARGET HIT (${MoneyMath.formatNaira(fleetVerdict.fleetPnl, true)}) • All tabs locked"
+            fleetVerdict is FleetRiskVerdict.AccountStopLossHalted ->
+                "ACCOUNT STOP-LOSS HIT (${fleetVerdict.providerId}) • Tab halted" +
+                    if (fleetVerdict.rebalancedRemainingSlices > 0) " (rebalanced ${fleetVerdict.rebalancedRemainingSlices} sibling slices)" else ""
+            fleetVerdict is FleetRiskVerdict.AccountSliceLocked ->
+                "PROFIT SLICE LOCKED (${fleetVerdict.providerId}) • Account parked cleanly"
+            portfolioEval is PortfolioEvaluation.GlobalStopLossTripped ->
                 "GLOBAL DAILY STOP-LOSS HIT (${MoneyMath.formatNaira(portfolioEval.drawdownAmount)}) • All bots halted safely"
-            is PortfolioEvaluation.GlobalDailyTargetHit ->
+            portfolioEval is PortfolioEvaluation.GlobalDailyTargetHit ->
                 "DAILY TARGET COMPLETED (${MoneyMath.formatNaira(portfolioEval.currentAmount, true)}) • All bots locked"
-            is PortfolioEvaluation.SplitTargetHit -> if (portfolioEval.rotatedToGameId != null) {
+            portfolioEval is PortfolioEvaluation.SplitTargetHit -> if (portfolioEval.rotatedToGameId != null) {
                 "SPLIT TARGET HIT (${portfolioEval.splitGameId}) • Auto-locked & rotated → ${portfolioEval.rotatedToGameId}"
             } else {
                 "SPLIT TARGET HIT (${portfolioEval.splitGameId}) • Auto-locked safely"
             }
-            PortfolioEvaluation.Continue -> when {
-                hitTakeProfit -> "TAKE PROFIT HIT (${MoneyMath.formatNaira(newSessionProfit, true)}) • Session completed"
-                hitStopLoss -> "ABORTED • STOP LOSS HIT (${MoneyMath.formatNaira(newSessionProfit, true)}) • Bot halted"
-                hitMaxStepsAbort -> "ABORTED • Max recovery steps (${runtime.currentStep}/${strategy.maxSteps}) exhausted — Bot halted safely"
-                roundNetWon -> "${mode.label} WIN @ ${MoneyMath.formatMultiplier(crashOdds)} (${MoneyMath.formatNaira(roundNetPnl, true)}) • Reset to Step 1 (${MoneyMath.formatNaira(progression.nextStake)})"
-                progression.nextStep > 1 -> "${mode.label} LOSS @ ${MoneyMath.formatMultiplier(crashOdds)} (${MoneyMath.formatNaira(roundNetPnl)}) • Next-round Recovery Step ${progression.nextStep}/${strategy.maxSteps} (${MoneyMath.formatNaira(progression.nextStake)})"
-                else -> "${mode.label} LOSS @ ${MoneyMath.formatMultiplier(crashOdds)} (${MoneyMath.formatNaira(roundNetPnl)}) • Next Step ${progression.nextStep}/${strategy.maxSteps} (${MoneyMath.formatNaira(progression.nextStake)})"
-            }
+            enterColdPause ->
+                "COLD-WAVE PAUSE • Parked Step ${progression.nextStep} (${MoneyMath.formatNaira(progression.nextStake)}) until cooloff clears"
+            hitTakeProfit -> "TAKE PROFIT HIT (${MoneyMath.formatNaira(newSessionProfit, true)}) • Session completed"
+            hitStopLoss -> "ABORTED • STOP LOSS HIT (${MoneyMath.formatNaira(newSessionProfit, true)}) • Bot halted"
+            hitMaxStepsAbort -> "ABORTED • Max recovery steps (${runtime.currentStep}/${strategy.maxSteps}) exhausted — Bot halted safely"
+            roundNetWon -> "${mode.label} WIN @ ${MoneyMath.formatMultiplier(crashOdds)} (${MoneyMath.formatNaira(roundNetPnl, true)}) • Reset to Step 1 (${MoneyMath.formatNaira(progression.nextStake)})"
+            progression.nextStep > 1 -> "${mode.label} LOSS @ ${MoneyMath.formatMultiplier(crashOdds)} (${MoneyMath.formatNaira(roundNetPnl)}) • Next-round Recovery Step ${progression.nextStep}/${strategy.maxSteps} (${MoneyMath.formatNaira(progression.nextStake)})"
+            else -> "${mode.label} LOSS @ ${MoneyMath.formatMultiplier(crashOdds)} (${MoneyMath.formatNaira(roundNetPnl)}) • Next Step ${progression.nextStep}/${strategy.maxSteps} (${MoneyMath.formatNaira(progression.nextStake)})"
         }
 
-        val isErrLog = portfolioEval is PortfolioEvaluation.GlobalStopLossTripped ||
-            (!roundNetWon && portfolioEval is PortfolioEvaluation.Continue) ||
+        val isErrLog = fleetVerdict is FleetRiskVerdict.FleetStopLossEmergencyStop ||
+            fleetVerdict is FleetRiskVerdict.AccountStopLossHalted ||
+            portfolioEval is PortfolioEvaluation.GlobalStopLossTripped ||
+            (!roundNetWon && portfolioEval is PortfolioEvaluation.Continue && !enterColdPause) ||
             hitStopLoss ||
             hitMaxStepsAbort
 
@@ -1180,11 +1428,17 @@ class StrategyEngineManager(
         updateLocalTabTemperature(tabId, historyBuffer, finalRuntimeAfterPortfolio.triggerStreakCount, strategy)
         agentDecisionScheduler.recordRoundCompleted()
 
-        val discreteEventType = when (portfolioEval) {
-            is PortfolioEvaluation.GlobalStopLossTripped -> "STOP_LOSS_HIT"
-            is PortfolioEvaluation.GlobalDailyTargetHit -> "TARGET_HIT"
-            is PortfolioEvaluation.SplitTargetHit -> "TARGET_HIT"
-            PortfolioEvaluation.Continue -> if (hitStopLoss || hitMaxStepsAbort) "STOP_LOSS_HIT" else "BET_SETTLED"
+        val discreteEventType = when {
+            fleetVerdict is FleetRiskVerdict.FleetStopLossEmergencyStop -> "EMERGENCY_STOP"
+            fleetVerdict is FleetRiskVerdict.AccountStopLossHalted -> "STOP_LOSS_HIT"
+            fleetVerdict is FleetRiskVerdict.FleetTargetHit -> "TARGET_HIT"
+            fleetVerdict is FleetRiskVerdict.AccountSliceLocked -> "SLICE_LOCKED"
+            enterColdPause -> "COLD_WAVE_PARKED"
+            portfolioEval is PortfolioEvaluation.GlobalStopLossTripped -> "STOP_LOSS_HIT"
+            portfolioEval is PortfolioEvaluation.GlobalDailyTargetHit -> "TARGET_HIT"
+            portfolioEval is PortfolioEvaluation.SplitTargetHit -> "TARGET_HIT"
+            hitStopLoss || hitMaxStepsAbort -> "STOP_LOSS_HIT"
+            else -> "BET_SETTLED"
         }
         realtimeManager?.emitStateEvent(
             eventType = discreteEventType,
@@ -1199,7 +1453,8 @@ class StrategyEngineManager(
         )
 
         // Event-driven AI Agent wake-up check (runs asynchronously; never blocks local crash engine)
-        val activeSplitCompleted = portfolioEval is PortfolioEvaluation.SplitTargetHit
+        val activeSplitCompleted = portfolioEval is PortfolioEvaluation.SplitTargetHit ||
+            fleetVerdict is FleetRiskVerdict.AccountSliceLocked
         maybeEvaluateAgentWakeUp(
             activeTabId = tabId,
             consecutiveLosses = consecutiveLosses,
@@ -1901,24 +2156,94 @@ class StrategyEngineManager(
                 val runtime = database.workspaceDao().getRuntimeState(tabId) ?: return@withLock
                 if (runtime.strategyId != strategyId) return@withLock
                 val tab = database.workspaceDao().getTabById(tabId)
-                if (runtime.currentStep <= 1 && runtime.currentStake.compareTo(clampedStake) != 0) {
-                    database.workspaceDao().upsertRuntimeState(
-                        runtime.copy(currentStake = clampedStake, updatedAt = now)
+                val hasPending = database.workspaceDao().getPendingBetsForTab(tabId).isNotEmpty()
+                if (runtime.currentStep <= 1 && !hasPending) {
+                    if (runtime.currentStake.compareTo(clampedStake) != 0) {
+                        database.workspaceDao().upsertRuntimeState(
+                            runtime.copy(currentStake = clampedStake, pendingConfigEditsJson = null, updatedAt = now)
+                        )
+                    }
+                    autoConfiguredOnReadyTabs.remove(tabId)
+                    autoCashoutVerifiedByTab.remove(tabId)
+                    configuredStakeByTab.remove(tabId)
+                    configuredAutoCashoutByTab.remove(tabId)
+                    refreshSnapshotFromDb(
+                        tabId,
+                        statusOverride = "Strategy updated • Base stake ${MoneyMath.formatNaira(clampedStake)}"
+                    )
+                    shouldConfigureUi = runtime.isRunning == 1 && tab?.executionMode == ExecutionMode.REAL.name
+                } else {
+                    refreshSnapshotFromDb(
+                        tabId,
+                        statusOverride = "Strategy edit queued until Step 1 cycle reset"
                     )
                 }
-                autoConfiguredOnReadyTabs.remove(tabId)
-                autoCashoutVerifiedByTab.remove(tabId)
-                configuredStakeByTab.remove(tabId)
-                configuredAutoCashoutByTab.remove(tabId)
-                refreshSnapshotFromDb(
-                    tabId,
-                    statusOverride = "Strategy updated • Base stake ${MoneyMath.formatNaira(clampedStake)}"
-                )
-                shouldConfigureUi = runtime.isRunning == 1 && tab?.executionMode == ExecutionMode.REAL.name
             }
             if (shouldConfigureUi) {
                 configureGameUiForTab(tabId)
             }
+        }
+    }
+
+    suspend fun pauseSingleTabRemote(tabId: String, reason: String) {
+        val now = System.currentTimeMillis()
+        database.workspaceDao().transitionTabState(
+            tabId = tabId,
+            newTabState = TabExecutionState.IDLE.name,
+            isRunning = 0,
+            nowMs = now
+        )
+        multiTabOrchestrator.onTabCycleClosed(tabId)
+        onBotPaused(tabId, reason)
+        realtimeManager?.emitStateEvent(
+            eventType = "TAB_PAUSED",
+            status = "PAUSED",
+            message = reason,
+            metadata = mapOf("tab_id" to tabId)
+        )
+    }
+
+    suspend fun resetTabStepRemote(tabId: String, reason: String) {
+        val now = System.currentTimeMillis()
+        val runtime = database.workspaceDao().getRuntimeState(tabId) ?: return
+        val strategy = database.strategyDao().getById(runtime.strategyId)
+        val baseStake = MoneyMath.clampStake(strategy?.baseStake ?: MoneyMath.ngn(100))
+        database.workspaceDao().transitionTabState(
+            tabId = tabId,
+            newTabState = if (runtime.isRunning == 1) TabExecutionState.SCOUTING.name else TabExecutionState.IDLE.name,
+            currentStep = 1,
+            currentStake = baseStake,
+            cooloffRoundsRemaining = 0,
+            cooloffUntilMs = 0L,
+            consecutiveClears = 0,
+            nowMs = now
+        )
+        multiTabOrchestrator.onTabCycleClosed(tabId)
+        logEvent(tabId, now, reason, isError = false)
+        refreshSnapshotFromDb(tabId, statusOverride = reason)
+        realtimeManager?.emitStateEvent(
+            eventType = "TAB_STEP_RESET",
+            status = if (runtime.isRunning == 1) "RUNNING" else "PAUSED",
+            providerId = runtime.providerId,
+            gameId = runtime.gameId,
+            message = reason,
+            metadata = mapOf("tab_id" to tabId)
+        )
+    }
+
+    fun onGeckoCrashRecovery(tabId: String, reloadUrl: String) {
+        val now = System.currentTimeMillis()
+        reconciledTabs.remove(tabId)
+        dispatchedThisRound.remove(tabId)
+        domBetSubmittedThisRound.remove(tabId)
+        watchdogPausedTabs.remove(tabId)
+        autoCashoutVerifiedByTab.remove(tabId)
+        autoConfiguredOnReadyTabs.remove(tabId)
+        pendingGameUiSetup.remove(tabId)?.cancel()
+        val msg = "Content process recovered — reloading ${reloadUrl.take(40)} & reconciling journal"
+        logEvent(tabId, now, msg, isError = false)
+        externalScope.launch {
+            refreshSnapshotFromDb(tabId, statusOverride = msg)
         }
     }
 
@@ -1930,7 +2255,9 @@ class StrategyEngineManager(
         heartbeatWatchdog.unregisterTab(tabId)
         logEvent(tabId, now, message, isError = false)
         externalScope.launch {
+            multiTabOrchestrator.onTabCycleClosed(tabId)
             database.workspaceDao().cancelPendingBetsForTab(tabId, now)
+            database.workspaceDao().updateTabExecutionState(tabId, TabExecutionState.IDLE.name, now)
             refreshSnapshotFromDb(tabId, statusOverride = message)
         }
     }
@@ -1945,7 +2272,7 @@ class StrategyEngineManager(
             logEvent(tabId, now, "Paused • All active sessions held safely", isError = false)
             _snapshots.update { current ->
                 val prev = current[tabId] ?: return@update current
-                current + (tabId to prev.copy(isRunning = false, statusLog = "Paused", updatedAtMs = now))
+                current + (tabId to prev.copy(isRunning = false, tabState = TabExecutionState.IDLE.name, statusLog = "Paused", updatedAtMs = now))
             }
         }
     }
@@ -2067,6 +2394,224 @@ class StrategyEngineManager(
         }
     }
 
+    fun observeOrchestratorConfig(): Flow<com.terbet.core.database.OrchestratorConfigEntity?> =
+        database.orchestratorConfigDao().observeConfig()
+
+    suspend fun getOrInitOrchestratorConfig(): com.terbet.core.database.OrchestratorConfigEntity =
+        multiTabOrchestrator.getOrSeedConfig()
+
+    suspend fun updateOrchestratorConfig(config: com.terbet.core.database.OrchestratorConfigEntity) {
+        val sanitized = config.copy(
+            maxConcurrentActiveTabs = config.maxConcurrentActiveTabs.coerceIn(1, 6),
+            maxConcurrentDeepLadders = config.maxConcurrentDeepLadders.coerceIn(1, 6),
+            deepLadderStepThreshold = config.deepLadderStepThreshold.coerceIn(2, 10),
+            dispatchJitterMinMs = config.dispatchJitterMinMs.coerceIn(0, 500),
+            dispatchJitterMaxMs = config.dispatchJitterMaxMs.coerceIn(config.dispatchJitterMinMs.coerceAtLeast(50), 1500),
+            signalExpiryRounds = config.signalExpiryRounds.coerceIn(1, 3),
+            maxStepsCeiling = config.maxStepsCeiling.coerceIn(1, 10),
+            maxBaseStake = MoneyMath.clampStake(config.maxBaseStake),
+            syncedToCloud = 0,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        database.orchestratorConfigDao().upsert(sanitized)
+        realtimeManager?.emitStateEvent(
+            eventType = "ORCHESTRATOR_CONFIG_UPDATED",
+            status = sanitized.arbitrationMode,
+            message = "Arbitration=${sanitized.arbitrationMode} • DeepValve=${sanitized.deepLadderSafetyEnabled == 1}",
+            metadata = mapOf("arbitration_mode" to sanitized.arbitrationMode)
+        )
+    }
+
+    suspend fun applyLiveTabStrategyEdit(
+        tabId: String,
+        baseStake: BigDecimal? = null,
+        progressionMode: com.terbet.core.model.ProgressionMode? = null,
+        targetOdds: BigDecimal? = null,
+        maxSteps: Int? = null,
+        coldPauseEnabled: Boolean? = null,
+        sliceTarget: BigDecimal? = null,
+        betPanelIndex: Int? = null
+    ): com.terbet.strategy.engine.LiveEditOutcome {
+        val now = System.currentTimeMillis()
+        val rt = database.workspaceDao().getRuntimeState(tabId)
+        if (betPanelIndex != null && rt != null) {
+            val strat = database.strategyDao().getById(rt.strategyId)
+            if (strat != null && strat.betPanelIndex != betPanelIndex.coerceIn(1, 3)) {
+                val panelIdx = betPanelIndex.coerceIn(1, 3)
+                database.strategyDao().upsert(
+                    strat.copy(
+                        betPanelIndex = panelIdx,
+                        panelAssignment = "PANEL_$panelIdx",
+                        syncedToCloud = 0,
+                        updatedAt = now
+                    )
+                )
+            }
+        }
+        val outcome = multiTabOrchestrator.queueOrApplyLiveStrategyEdit(
+            tabId = tabId,
+            newBaseStake = baseStake,
+            newProgressionMode = progressionMode,
+            newTargetOdds = targetOdds,
+            newMaxSteps = maxSteps,
+            newColdPauseEnabled = coldPauseEnabled,
+            newSliceTarget = sliceTarget
+        )
+        val note = when (outcome) {
+            is com.terbet.strategy.engine.LiveEditOutcome.AppliedImmediately -> outcome.summary
+            is com.terbet.strategy.engine.LiveEditOutcome.QueuedForNextCycle -> outcome.summary
+            is com.terbet.strategy.engine.LiveEditOutcome.DeferredUntilRoundSettles -> outcome.summary
+        }
+        logEvent(tabId, now, note, isError = false)
+        refreshSnapshotFromDb(tabId, statusOverride = note)
+        if (outcome is com.terbet.strategy.engine.LiveEditOutcome.AppliedImmediately) {
+            val latestRt = database.workspaceDao().getRuntimeState(tabId)
+            if (latestRt?.isRunning == 1) {
+                configureGameUiForTab(tabId)
+            }
+        }
+        return outcome
+    }
+
+    suspend fun controlTabLifecycle(tabId: String, action: String): String {
+        val now = System.currentTimeMillis()
+        val rt = database.workspaceDao().getRuntimeState(tabId) ?: return "Tab not initialized"
+        val strat = database.strategyDao().getById(rt.strategyId)
+        val msg = when (action.trim().uppercase()) {
+            "PAUSE" -> {
+                database.workspaceDao().disarmTabBot(tabId, now)
+                onBotPaused(tabId, "Paused by user")
+                "Paused tab"
+            }
+            "RESUME" -> {
+                val tab = database.workspaceDao().getTabById(tabId)
+                val targetState = if (rt.currentStep > 1) TabExecutionState.READY_TO_RESUME.name else TabExecutionState.SCOUTING.name
+                database.workspaceDao().upsertRuntimeState(
+                    rt.copy(
+                        isRunning = 1,
+                        tabState = targetState,
+                        cooloffRoundsRemaining = 0,
+                        cooloffUntilMs = 0L,
+                        needsResumeConfirmation = 0,
+                        updatedAt = now
+                    )
+                )
+                onBotArmed(tabId, "Resumed live (${tab?.title ?: rt.gameId})")
+                "Resumed tab"
+            }
+            "RESET_STEP_1" -> {
+                resetTabStepRemote(tabId, "Manual Step 1 reset")
+                "Reset to Step 1"
+            }
+            "STEP_INC" -> {
+                val maxS = strat?.maxSteps ?: 6
+                val nextStep = (rt.currentStep + 1).coerceAtMost(maxS)
+                val extra = strat?.let { progressionCalculator.parseExtra(it.extraConfigJson) } ?: ExtraStrategyConfig()
+                val nextStake = if (strat != null) {
+                    computeStakeForTargetStep(strat, extra, nextStep)
+                } else rt.currentStake
+                database.workspaceDao().upsertRuntimeState(
+                    rt.copy(currentStep = nextStep, currentStake = nextStake, updatedAt = now)
+                )
+                refreshSnapshotFromDb(tabId, statusOverride = "Manual step -> $nextStep")
+                "Step -> $nextStep"
+            }
+            "STEP_DEC" -> {
+                val nextStep = (rt.currentStep - 1).coerceAtLeast(1)
+                val extra = strat?.let { progressionCalculator.parseExtra(it.extraConfigJson) } ?: ExtraStrategyConfig()
+                val nextStake = if (strat != null) {
+                    computeStakeForTargetStep(strat, extra, nextStep)
+                } else rt.currentStake
+                database.workspaceDao().upsertRuntimeState(
+                    rt.copy(currentStep = nextStep, currentStake = nextStake, updatedAt = now)
+                )
+                refreshSnapshotFromDb(tabId, statusOverride = "Manual step -> $nextStep")
+                "Step -> $nextStep"
+            }
+            "UNLOCK_SLICE" -> {
+                rt.targetSplitId?.let { splitId ->
+                    val split = database.targetDao().getSplitById(splitId)
+                    if (split != null) {
+                        database.targetDao().updateSliceAllocationAndUnlock(splitId, split.allocatedAmount, now)
+                    }
+                }
+                database.workspaceDao().updateTabExecutionState(tabId, TabExecutionState.SCOUTING.name, now)
+                refreshSnapshotFromDb(tabId, statusOverride = "Unlocked profit slice")
+                "Unlocked profit slice"
+            }
+            else -> "No action"
+        }
+        logEvent(tabId, now, msg, isError = false)
+        return msg
+    }
+
+    suspend fun updateAccountSlice(
+        tabId: String,
+        splitId: String? = null,
+        sliceTarget: BigDecimal? = null,
+        accountDailyStopLoss: BigDecimal? = null,
+        unlockSlice: Boolean = false
+    ): String {
+        val now = System.currentTimeMillis()
+        val rt = database.workspaceDao().getRuntimeState(tabId)
+        val resolvedSplitId = splitId ?: rt?.targetSplitId
+        if (resolvedSplitId != null) {
+            val split = database.targetDao().getSplitById(resolvedSplitId)
+            if (split != null) {
+                val nextAlloc = sliceTarget?.max(MoneyMath.ngn(50)) ?: split.allocatedAmount
+                val nextSl = accountDailyStopLoss?.max(MoneyMath.ngn(100)) ?: split.accountDailyStopLoss
+                val nextLocked = if (unlockSlice || sliceTarget != null) 0 else split.isSliceLocked
+                val nextStatus = if (unlockSlice || sliceTarget != null) "RUNNING" else split.status
+                database.targetDao().updateSplit(
+                    split.copy(
+                        allocatedAmount = nextAlloc,
+                        accountDailyStopLoss = nextSl,
+                        isSliceLocked = nextLocked,
+                        status = nextStatus,
+                        updatedAt = now
+                    )
+                )
+            }
+        }
+        if (rt != null && unlockSlice && rt.tabState == com.terbet.core.model.TabExecutionState.SLICE_LOCKED.name) {
+            database.workspaceDao().upsertRuntimeState(
+                rt.copy(
+                    tabState = com.terbet.core.model.TabExecutionState.SCOUTING.name,
+                    updatedAt = now
+                )
+            )
+        }
+        val msg = "Updated account slice controls"
+        logEvent(tabId, now, msg, isError = false)
+        refreshSnapshotFromDb(tabId, statusOverride = msg)
+        return msg
+    }
+
+    suspend fun getCompactTabSummaries(): List<com.terbet.core.network.TabSummaryDto> =
+        multiTabOrchestrator.buildCompactTabSummaries(_snapshots.value)
+
+    private fun computeStakeForTargetStep(
+        strategy: StrategyEntity,
+        extra: ExtraStrategyConfig,
+        targetStep: Int
+    ): BigDecimal {
+        val safeTarget = targetStep.coerceAtLeast(1)
+        var prev = progressionCalculator.roundAndCapStake(strategy.baseStake, strategy, extra)
+        var cumul = MoneyMath.ZERO
+        for (step in 1..safeTarget) {
+            val stake = progressionCalculator.computeStakeForStep(
+                strategy = strategy,
+                extra = extra,
+                step = step,
+                previousStake = prev,
+                cumulativeSpentBeforeStep = cumul
+            )
+            cumul = cumul.add(stake).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING)
+            prev = stake
+        }
+        return prev
+    }
+
     private suspend fun refreshSnapshotFromDb(tabId: String, statusOverride: String? = null) {
         val tab = database.workspaceDao().getTabById(tabId) ?: return
         val runtime = database.workspaceDao().getRuntimeState(tabId) ?: return
@@ -2114,10 +2659,16 @@ class StrategyEngineManager(
             current + (
                 tabId to TabRuntimeSnapshot(
                     tabId = tabId,
+                    providerId = runtime.providerId,
+                    gameId = runtime.gameId,
+                    strategyId = strategy.id,
                     strategyName = strategy.name,
                     strategyType = strategy.type,
+                    progressionMode = strategy.progressionMode,
+                    betPanelIndex = strategy.betPanelIndex,
                     executionMode = mode,
                     phase = phase,
+                    tabState = runtime.tabState,
                     currentMultiplier = liveMult,
                     currentStep = runtime.currentStep,
                     maxSteps = effectiveMaxSteps,
@@ -2127,10 +2678,16 @@ class StrategyEngineManager(
                     waitBelowOdds = strategy.waitBelowOdds,
                     triggerDirection = extra.triggerDirection,
                     cooldownRemaining = runtime.cooldownRemaining,
+                    cooloffRoundsRemaining = runtime.cooloffRoundsRemaining,
+                    cooloffUntilMs = runtime.cooloffUntilMs,
+                    consecutiveClears = runtime.consecutiveClears,
+                    coldClearsRequired = extra.coldConsecutiveClearsRequired,
                     sessionProfit = runtime.sessionProfit,
+                    sliceLocked = runtime.tabState == TabExecutionState.SLICE_LOCKED.name,
                     activeBalance = activeBalance,
                     isRunning = runtime.isRunning == 1,
                     isPausedForDesync = runtime.needsResumeConfirmation == 1,
+                    hasQueuedEdits = !runtime.pendingConfigEditsJson.isNullOrBlank(),
                     statusLog = statusLog,
                     updatedAtMs = nowMs,
                     gameUiProfileLabel = gameUiProfileByTab[tabId] ?: _liveTelemetry.value[tabId]?.gameUiProfileLabel,

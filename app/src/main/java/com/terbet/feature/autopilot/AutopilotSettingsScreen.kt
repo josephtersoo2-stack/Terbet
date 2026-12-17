@@ -130,6 +130,7 @@ fun AutopilotSettingsScreen(
         mutableStateOf(openAntiKillDialogInitially)
     }
     var showPinSetupDialog by remember { mutableStateOf(false) }
+    var pendingEnableBiometricAfterPin by remember { mutableStateOf(false) }
     var showStopLossDialog by remember { mutableStateOf(false) }
     var showCloudConfigDialog by remember { mutableStateOf(false) }
     var showCrashRosterDialog by remember { mutableStateOf(false) }
@@ -638,12 +639,21 @@ fun AutopilotSettingsScreen(
                 SettingToggleRow(
                     title = "Face ID & Fingerprint Unlock",
                     subtitle = when (state.biometricAvailability) {
-                        BiometricAvailability.Available -> "Face ID & fingerprint ready for quick unlock"
+                        BiometricAvailability.Available ->
+                            if (!prefs.pinEnabled) "Tap to set a backup PIN & enable Face ID / Fingerprint"
+                            else "Face ID & fingerprint ready for quick unlock"
                         BiometricAvailability.NotEnrolled -> "Enroll Face ID or fingerprint in Android Settings first"
                         BiometricAvailability.Unavailable -> "Biometric unlock hardware not detected on device"
                     },
                     checked = prefs.biometricEnabled,
-                    onCheckedChange = onSetBiometricEnabled,
+                    onCheckedChange = { enabled ->
+                        if (enabled && !prefs.pinEnabled) {
+                            pendingEnableBiometricAfterPin = true
+                            showPinSetupDialog = true
+                        } else {
+                            onSetBiometricEnabled(enabled)
+                        }
+                    },
                     testTag = "toggle_biometric"
                 )
 
@@ -981,11 +991,20 @@ fun AutopilotSettingsScreen(
 
     if (showPinSetupDialog) {
         PinSetupDialog(
-            onDismiss = { showPinSetupDialog = false },
+            onDismiss = {
+                pendingEnableBiometricAfterPin = false
+                showPinSetupDialog = false
+            },
             onConfirm = { newPin ->
                 scope.launch {
                     val res = onSetPin(newPin)
-                    if (res.isSuccess) showPinSetupDialog = false
+                    if (res.isSuccess) {
+                        if (pendingEnableBiometricAfterPin) {
+                            onSetBiometricEnabled(true)
+                            pendingEnableBiometricAfterPin = false
+                        }
+                        showPinSetupDialog = false
+                    }
                 }
             }
         )
