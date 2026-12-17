@@ -261,7 +261,7 @@ def test_sync_batch_and_restore_persist_orchestrator_and_split_risk_fields(
                 "id": "strat-custom-1",
                 "name": "Per-Step Ladder",
                 "strategy_type": "MARTINGALE",
-                "progression_mode": "PER_STEP_EXPLICIT",
+                "progression_mode": "CUSTOM_STEP_TABLE",
                 "bet_panel_index": 2,
                 "cold_pause_enabled": True,
                 "cold_pause_after_step": 4,
@@ -320,7 +320,7 @@ def test_sync_batch_and_restore_persist_orchestrator_and_split_risk_fields(
     restore_resp = api_client.get("/terbet-api/v1/sync/restore/?since=0")
     assert restore_resp.status_code == 200
     restored = restore_resp.json()
-    assert restored["strategies"][0]["progression_mode"] == "PER_STEP_EXPLICIT"
+    assert restored["strategies"][0]["progression_mode"] == "CUSTOM_STEP_TABLE"
     assert restored["strategies"][0]["bet_panel_index"] == 2
     assert restored["strategies"][0]["cold_pause_after_step"] == 4
     assert restored["targets"][0]["title"] == "3-Wallet Fleet Daily"

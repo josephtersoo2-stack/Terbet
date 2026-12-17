@@ -274,6 +274,7 @@ def test_agent_chat_endpoint_returns_reply_and_logs_decision(api_client, make_su
     api_client.force_authenticate(user=user)
 
     chat_model = TestModel(
+        call_tools=[],
         custom_output_args={
             "reply": "Understood — I will pause Super Hero for 10 rounds and keep Aviator conservative.",
             "steering_note": "Pause Super Hero and stay conservative today.",
@@ -345,6 +346,7 @@ def test_agent_chat_returns_sanitized_autonomous_execution_plan(api_client, make
     api_client.force_authenticate(user=user)
 
     chat_model = TestModel(
+        call_tools=[],
         custom_output_args={
             "reply": "Launching your ₦500 daily profit mission on Football.com now.",
             "steering_note": "Target ₦500 today on Football.com",
@@ -477,6 +479,7 @@ def test_agent_chat_guarantees_create_target_and_auto_real_mode_when_funded(
 
     # Simulate a lite/free LLM that forgot CREATE_TARGET and omitted execution_mode
     chat_model = TestModel(
+        call_tools=[],
         custom_output_args={
             "reply": "Opening Football.com and launching Aviator now.",
             "steering_note": "Make 500 profit today",
