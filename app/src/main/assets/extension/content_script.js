@@ -12,6 +12,10 @@
   let otaSelectors = null;
   let reconnectTimer = null;
   let lastDomMutationTs = Date.now();
+  let lastRealUserTouchTs = Date.now();
+  let lastKeepAliveTs = Date.now();
+  let nextKeepAliveDelayMs = 19500 + Math.floor(Math.random() * 5000);
+  let lastUniversalHistorySet = new Set();
 
   if (!isIframe && typeof MutationObserver !== "undefined") {
     try {
@@ -425,10 +429,34 @@
         if (rect.top < -10 || rect.top > 135 || rect.height > 58) continue;
         const txt = (node.textContent || "").replace(/\s+/g, " ").trim();
         if (!txt || txt.length > 34) continue;
-        if (/bonus|free|jackpot|bet\s+\d|stake|cash\s*out/i.test(txt)) continue;
+        if (/bonus|free|jackpot|bet\s+\d|stake|cash\s*out|\bwon\b/i.test(txt)) continue;
         const m = txt.match(currencyRegex);
         if (m) {
           const val = parseNumericText(m[1] || m[2]);
+          if (val !== null && val >= 0 && val < 50000000) return val;
+        }
+      }
+      // Universal fallback: top-strip "Balance: 0.91 NGN" or "₦0.91" even without header/nav tags
+      const maxTopY = Math.min(140, Math.max(90, Math.round(window.innerHeight * 0.14)));
+      const allShortNodes = document.querySelectorAll("div, span, p");
+      let universalChecked = 0;
+      for (const node of allShortNodes) {
+        if (universalChecked++ > 650) break;
+        if (node.children && node.children.length > 2) continue;
+        if (!isElementVisible(node) || isInsideBetOrInputControl(node)) continue;
+        const rect = node.getBoundingClientRect();
+        if (rect.top < -8 || rect.top > maxTopY || rect.height > 44) continue;
+        const txt = (node.textContent || "").replace(/\s+/g, " ").trim();
+        if (!txt || txt.length > 38) continue;
+        if (/bonus|free|jackpot|bet\s+\d|stake|cash\s*out|\bwon\b/i.test(txt)) continue;
+        const labeled = txt.match(/(?:balance|bal)[:\s]+(?:₦|ngn|usd|\$|€|£)?\s*([\d,]+(?:\.\d{1,2})?)/i);
+        if (labeled) {
+          const val = parseNumericText(labeled[1]);
+          if (val !== null && val >= 0 && val < 50000000) return val;
+        }
+        const rawCur = txt.match(/^([\d,]+\.\d{2})\s*(?:ngn|usd)$/i);
+        if (rawCur) {
+          const val = parseNumericText(rawCur[1]);
           if (val !== null && val >= 0 && val < 50000000) return val;
         }
       }
@@ -437,15 +465,48 @@
   }
 
   /**
-   * Detects the human-readable crash game title from the live frame URL or header title bar
-   * so manual lobby launches (e.g. tapping Aviator inside Football.com) automatically update
-   * the browser tab from "Football.com Lobby" to "Aviator".
+   * Detects the human-readable crash game title from the live frame URL or header title bar.
+   * Checks specific compound titles (e.g. "Best Aviator") BEFORE generic tokens like "aviator" / "spribe".
    */
   function detectActiveGameTitle() {
     const href = (window.location.href || "").toLowerCase();
     const urlHints = [
-      ["aviator", "Aviator"],
-      ["spribe", "Aviator"],
+      ["best-aviator", "Best Aviator"],
+      ["best_aviator", "Best Aviator"],
+      ["bestaviator", "Best Aviator"],
+      ["best aviator", "Best Aviator"],
+      ["skyrocket-crash", "Skyrocket Crash"],
+      ["skyrocket_crash", "Skyrocket Crash"],
+      ["skyrocketcrash", "Skyrocket Crash"],
+      ["penalty-from-the-streets", "Penalty from the Streets"],
+      ["pilot-chicken", "Pilot Chicken"],
+      ["pilot_chicken", "Pilot Chicken"],
+      ["pilotchicken", "Pilot Chicken"],
+      ["chicken-runner", "Chicken Runner"],
+      ["chickenrunner", "Chicken Runner"],
+      ["cash-bandits", "Cash Bandits"],
+      ["cashbandits", "Cash Bandits"],
+      ["cash-rabbit", "Cash Rabbit"],
+      ["cashrabbit", "Cash Rabbit"],
+      ["cash-galaxy", "Cash Galaxy"],
+      ["cashgalaxy", "Cash Galaxy"],
+      ["cash-goal", "Cash Goal"],
+      ["cashgoal", "Cash Goal"],
+      ["afro-hero", "Afro Hero"],
+      ["afrohero", "Afro Hero"],
+      ["iron-front", "Iron Front CRX"],
+      ["ironfront", "Iron Front CRX"],
+      ["beat-bank", "Beat Bank"],
+      ["beatbank", "Beat Bank"],
+      ["quackinator", "Quackinator"],
+      ["unhooked", "Unhooked!"],
+      ["ascot-gold", "Ascot Gold"],
+      ["ascotgold", "Ascot Gold"],
+      ["gold-craft", "Gold Craft"],
+      ["goldcraft", "Gold Craft"],
+      ["best-stocks", "Best Stocks"],
+      ["beststocks", "Best Stocks"],
+      ["navigator", "Navigator"],
       ["aviatrix", "Aviatrix"],
       ["superhero", "Super Hero"],
       ["super-hero", "Super Hero"],
@@ -465,30 +526,32 @@
       ["high-flyer", "High Flyer"],
       ["bigbasscrash", "Big Bass Crash"],
       ["big-bass-crash", "Big Bass Crash"],
-      ["aero", "Aero"]
+      ["aero", "Aero"],
+      ["aviator", "Aviator"],
+      ["spribe", "Aviator"]
     ];
     for (const [needle, label] of urlHints) {
       if (href.includes(needle)) return label;
     }
 
-    // Check top-bar title or game logo text (e.g. Football.com header bar displaying "Aviator")
+    // Check top-bar title or game logo text (checking specific compound names first)
     try {
-      const genericTitles = /^(football\.com|sportybet|bet9ja|games|lobby|home|casino|crash|all games|login|deposit|menu)$/i;
+      const genericTitles = /^(football\.com|sportybet|bet9ja|ilotbet|games|lobby|home|casino|crash|all games|login|deposit|menu)$/i;
       const titleNodes = document.querySelectorAll(
         "app-header [class*='logo'], [class*='game-title'], [class*='game-name'], [class*='header-title'], " +
-        "header h1, header h2, [class*='nav-title'], [class*='top-bar'] span, [class*='topbar'] span"
+        "header h1, header h2, [class*='nav-title'], [class*='top-bar'] span, [class*='topbar'] span, [class*='logo']"
       );
       for (const el of titleNodes) {
         if (!isElementVisible(el)) continue;
         const rect = el.getBoundingClientRect();
-        if (rect.top < -5 || rect.top > 120 || rect.height > 60) continue;
+        if (rect.top < -5 || rect.top > 120 || rect.height > 64) continue;
         const raw = (el.textContent || el.getAttribute("alt") || "").replace(/\s+/g, " ").trim();
-        if (raw.length >= 3 && raw.length <= 28 && !/\d{2,}|NGN|₦|USD|x$/i.test(raw) && !genericTitles.test(raw)) {
+        if (raw.length >= 3 && raw.length <= 32 && !/\d{2,}|NGN|₦|USD|x$/i.test(raw) && !genericTitles.test(raw)) {
           return raw;
         }
       }
       const docTitle = (document.title || "").split(/[|\-–—]/)[0].trim();
-      if (docTitle.length >= 3 && docTitle.length <= 28 && !genericTitles.test(docTitle) && !/football\.com|sportybet|bet9ja/i.test(docTitle)) {
+      if (docTitle.length >= 3 && docTitle.length <= 32 && !genericTitles.test(docTitle) && !/football\.com|sportybet|bet9ja|ilotbet/i.test(docTitle)) {
         return docTitle;
       }
     } catch (_) {}
@@ -578,17 +641,21 @@
     if (isTinyHiddenFrame) return false;
 
     const dedicatedGameSignals = [
-      "spribe", "aviator", "superhero", "super-hero", "super_hero",
-      "superjet", "super-jet", "spacexy", "space-xy", "bgaming",
-      "jetx", "smartsoft", "crash-game", "crashgame", "turbo-games",
-      "spribegaming", "launch.spribe", "evoplay"
+      "spribe", "aviator", "bestaviator", "best-aviator", "best_aviator",
+      "superhero", "super-hero", "super_hero", "skyrocket", "cashbandits",
+      "cashgoal", "pilotchicken", "chickenrunner", "ironfront", "quackinator",
+      "superjet", "super-jet", "spacexy", "space-xy", "spaceman", "crashx",
+      "crash-x", "bgaming", "jetx", "smartsoft", "crash-game", "crashgame",
+      "turbo-games", "spribegaming", "launch.spribe", "evoplay", "unhooked",
+      "beatbank", "ascotgold", "goldcraft", "beststocks", "cashrabbit",
+      "cashgalaxy", "afrohero", "navigator"
     ];
 
     const hasDedicatedGameUrl = dedicatedGameSignals.some((s) => href.includes(s));
     const hasCanvas = !!document.querySelector("canvas");
-    const hasMultiplier = !!queryFirst("multiplier");
+    const hasMultiplier = !!findLiveStageMultiplierEl();
     const hasBetBtn = !!findBetButtonHeuristic(1);
-    const hasHistory = queryAll("historyItems").length >= 2;
+    const hasHistory = queryAll("historyItems").length >= 2 || scanUniversalHistoryStrip().length >= 3;
 
     if (isIframe) {
       if (hasDedicatedGameUrl) return true;
@@ -598,10 +665,10 @@
       return false;
     }
 
-    // Top-level document: only counts as a crash game if NOT a lobby (must have canvas + bet/multiplier)
-    const looksLikeLobbyUrl = /\/games\/?(?:\?|$|#)|\/lobby\/?(?:\?|$|#)/i.test(href);
-    if (looksLikeLobbyUrl && !hasBetBtn) return false;
-    return hasCanvas && (hasMultiplier || hasBetBtn);
+    // Top-level document: only counts as a crash game if NOT a lobby (must have canvas + bet/multiplier/history)
+    const looksLikeLobbyUrl = /\/games\/?(?:\?|$|#)|\/lobby\/?(?:\?|$|#)|\/casino\/?(?:\?|$|#)/i.test(href);
+    if (looksLikeLobbyUrl && !hasBetBtn && !hasHistory) return false;
+    return hasCanvas && (hasMultiplier || hasBetBtn || hasHistory);
   }
 
   function sendNative(payload) {
@@ -626,6 +693,7 @@
 
   function isInsideHistoryOrBetsList(el) {
     if (!el || !el.closest) return false;
+    if (lastUniversalHistorySet.has(el)) return true;
     try {
       return Boolean(
         el.closest(
@@ -637,6 +705,141 @@
     } catch (_) {
       return false;
     }
+  }
+
+  /**
+   * Universal structural scanner for horizontal recent-multiplier history strips
+   * (works on iLotBet Best Aviator and any crash game without Spribe CSS class names).
+   */
+  function scanUniversalHistoryStrip() {
+    try {
+      const vh = window.innerHeight || 720;
+      const vw = window.innerWidth || 360;
+      const maxTop = Math.min(280, Math.round(vh * 0.34));
+      const multRegex = /^\d{1,4}(?:\.\d{1,2})?x$/i;
+      const candidates = [];
+      const nodes = document.querySelectorAll("span, div, button, a, li");
+      let checked = 0;
+
+      for (const el of nodes) {
+        if (checked++ > 1100) break;
+        if (el.children && el.children.length > 1) continue;
+        if (!isElementVisible(el) || isInsideBetOrInputControl(el)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.top < -4 || rect.top > maxTop) continue;
+        if (rect.width < 22 || rect.width > 115 || rect.height < 12 || rect.height > 44) continue;
+        if (rect.right < 0 || rect.left > vw + 160) continue;
+        const txt = (el.textContent || "").replace(/\s+/g, "").trim();
+        if (!multRegex.test(txt)) continue;
+        const val = parseMultiplier(txt);
+        if (val === null || val < 1.0 || val > 50000) continue;
+        candidates.push({ el, rect, cy: rect.top + rect.height / 2, val });
+      }
+
+      if (candidates.length < 3) return [];
+
+      // Cluster elements sharing nearly the same horizontal baseline (within 14px Y)
+      let bestRow = [];
+      for (const seed of candidates) {
+        const row = candidates.filter((c) => Math.abs(c.cy - seed.cy) <= 14);
+        if (row.length >= 3 && row.length > bestRow.length) {
+          bestRow = row;
+        }
+      }
+      if (bestRow.length < 3) return [];
+
+      // Sort left-to-right (newest pill on left) and deduplicate nested identical boxes
+      bestRow.sort((a, b) => a.rect.left - b.rect.left);
+      const deduped = [];
+      for (const item of bestRow) {
+        const prev = deduped[deduped.length - 1];
+        if (prev && Math.abs(prev.rect.left - item.rect.left) < 10 && Math.abs(prev.rect.top - item.rect.top) < 8) {
+          continue;
+        }
+        deduped.push(item);
+      }
+      if (deduped.length < 3) return [];
+      lastUniversalHistorySet = new Set(deduped.map((d) => d.el));
+      return deduped.map((d) => d.el);
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /**
+   * Universal structural scanner for the big live flying multiplier readout centered over the game stage.
+   */
+  function scanUniversalLiveStageMultiplier() {
+    try {
+      const vh = window.innerHeight || 720;
+      const vw = window.innerWidth || 360;
+      const minTop = Math.round(vh * 0.10);
+      const maxTop = Math.round(vh * 0.68);
+      const multRegex = /^\d{1,4}(?:\.\d{1,2})?x$/i;
+      const nodes = document.querySelectorAll("div, span, p, h1, h2, h3, strong, b");
+      let bestEl = null;
+      let bestScore = 0;
+      let checked = 0;
+
+      for (const el of nodes) {
+        if (checked++ > 1100) break;
+        if (el.children && el.children.length > 1) continue;
+        if (!isElementVisible(el)) continue;
+        if (isInsideHistoryOrBetsList(el) || isInsideBetOrInputControl(el)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.top < minTop || rect.bottom > maxTop + 60) continue;
+        if (rect.width < 36 || rect.height < 18 || rect.left > vw * 0.9 || rect.right < vw * 0.1) continue;
+        const txt = (el.textContent || "").replace(/\s+/g, "").trim();
+        if (!multRegex.test(txt)) continue;
+        const val = parseMultiplier(txt);
+        if (val === null || val < 1.0 || val > 50000) continue;
+        const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+        const fontSize = cs ? parseFloat(cs.fontSize || "14") : rect.height;
+        if (fontSize < 18 && rect.height < 26) continue;
+        const centerDist = Math.abs((rect.left + rect.width / 2) - (vw / 2));
+        const score = fontSize * 3 + rect.height - centerDist * 0.12;
+        if (score > bestScore) {
+          bestScore = score;
+          bestEl = el;
+        }
+      }
+      return bestEl;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /**
+   * Detects centered "Connection..." / "Reconnecting..." disconnect overlays (e.g. iLotBet idle timeout).
+   */
+  function detectConnectionOverlay() {
+    try {
+      const vh = window.innerHeight || 720;
+      const nodes = document.querySelectorAll("div, span, p");
+      let checked = 0;
+      for (const el of nodes) {
+        if (checked++ > 500) break;
+        if (!isElementVisible(el)) continue;
+        if (el.children && el.children.length > 2) continue;
+        const txt = (el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+        if (!txt || txt.length > 36) continue;
+        if (
+          txt === "connection..." ||
+          txt === "connecting..." ||
+          txt === "reconnecting..." ||
+          txt === "reconnecting" ||
+          txt === "connection lost" ||
+          txt.includes("connection lost") ||
+          txt.includes("lost connection")
+        ) {
+          const rect = el.getBoundingClientRect();
+          if (rect.top >= vh * 0.12 && rect.bottom <= vh * 0.85) {
+            return true;
+          }
+        }
+      }
+    } catch (_) {}
+    return false;
   }
 
   /**
@@ -656,7 +859,7 @@
         }
       } catch (_) {}
     }
-    return null;
+    return scanUniversalLiveStageMultiplier();
   }
 
   function detectPhase(multEl, multVal) {
@@ -711,9 +914,15 @@
     if (!force && now - lastEmitTs < 80) return;
 
     const inGame = detectedGame || isCrashGameFrame();
+    let historyNodes = inGame ? queryAll("historyItems") : [];
+    if (inGame && historyNodes.length < 3) {
+      const universalHistory = scanUniversalHistoryStrip();
+      if (universalHistory.length >= historyNodes.length) {
+        historyNodes = universalHistory;
+      }
+    }
     const multEl = inGame ? findLiveStageMultiplierEl() : null;
     const balVal = findHeaderBalanceValue();
-    const historyNodes = inGame ? queryAll("historyItems") : [];
 
     const multVal = multEl ? parseMultiplier(multEl.textContent) : null;
     const history = [];
@@ -722,7 +931,7 @@
       if (m !== null) history.push(m);
     }
 
-    // Detect newly completed round from history strip head prepending (essential for Spribe Aviator canvas)
+    // Detect newly completed round from history strip head prepending (universal for ALL canvas crash games)
     if (inGame && history.length > 0) {
       const headNode = historyNodes[0] || null;
       const headSig = history.slice(0, 6).join(",");
@@ -757,6 +966,7 @@
       return;
     }
 
+    const isReconnecting = inGame ? detectConnectionOverlay() : false;
     const phase = inGame ? detectPhase(multEl, multVal) : "IDLE";
     const reportedMult =
       phase === "CRASHED" && syntheticCrashValue !== null
@@ -780,10 +990,11 @@
       detectedGame: inGame,
       betPanelReady: panelReady,
       detectedGameTitle: gameTitle,
+      isReconnecting: isReconnecting,
       timestamp: now
     };
 
-    const hash = `${snapshot.detectedGame}|${snapshot.betPanelReady}|${snapshot.detectedGameTitle || ""}|${snapshot.phase}|${snapshot.multiplier}|${snapshot.balance}|${history.slice(0, 5).join(",")}`;
+    const hash = `${snapshot.detectedGame}|${snapshot.betPanelReady}|${snapshot.isReconnecting}|${snapshot.detectedGameTitle || ""}|${snapshot.phase}|${snapshot.multiplier}|${snapshot.balance}|${history.slice(0, 5).join(",")}`;
     if (!force && hash === lastStateHash) return;
 
     lastStateHash = hash;
@@ -1847,18 +2058,54 @@
     const aria = (el.getAttribute && el.getAttribute("aria-checked")) || "";
     if (aria === "true") return true;
     if (aria === "false") return false;
+    const dataState = String((el.getAttribute && (el.getAttribute("data-state") || el.getAttribute("data-checked"))) || "").toLowerCase();
+    if (dataState === "checked" || dataState === "on" || dataState === "true") return true;
+    if (dataState === "unchecked" || dataState === "off" || dataState === "false") return false;
     const cls = String(el.className || "").toLowerCase();
     if (cls.includes("input-switch")) {
       return !cls.includes("off") && !cls.includes("disabled");
     }
-    if (cls.includes("checked") || cls.includes("active") || cls.includes("enabled") || cls.includes("switch-on") || /\bon\b/.test(cls)) {
+    if (cls.includes("unchecked") || cls.includes("switch-off") || cls.includes("toggle-off") || /\boff\b/.test(cls)) {
+      return false;
+    }
+    if (cls.includes("checked") || cls.includes("active") || cls.includes("enabled") || cls.includes("switch-on") || cls.includes("toggle-on") || /\bon\b/.test(cls)) {
       return true;
     }
+    // Visual color heuristic for custom green/emerald pill switches (e.g., iLotBet Best Aviator)
+    try {
+      const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (cs && cs.backgroundColor) {
+        const rgb = cs.backgroundColor.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
+        if (rgb) {
+          const r = parseInt(rgb[1], 10);
+          const g = parseInt(rgb[2], 10);
+          const b = parseInt(rgb[3], 10);
+          if (g > 110 && g > r + 28 && g > b + 20) return true;
+        }
+      }
+    } catch (_) {}
     const parentCls = String((el.parentElement && el.parentElement.className) || "").toLowerCase();
     if (parentCls.includes("input-switch")) {
       return !parentCls.includes("off") && !parentCls.includes("disabled");
     }
-    return parentCls.includes("checked") || parentCls.includes("active") || parentCls.includes("switch-on");
+    return parentCls.includes("checked") || parentCls.includes("active") || parentCls.includes("switch-on") || parentCls.includes("toggle-on");
+  }
+
+  function isSwitchPillCandidate(el, labelNode, excludePatterns) {
+    if (!el || !isElementVisible(el)) return false;
+    // Never accept the label text node itself or an ancestor wrapper that wraps the label text!
+    if (el === labelNode || (el.contains && el.contains(labelNode))) return false;
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "INPUT" && (el.type === "checkbox" || el.type === "radio")) return true;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 18 || rect.width > 98 || rect.height < 12 || rect.height > 48) return false;
+    // Reject text containers carrying the label or excluded words
+    const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+    if (txt.length > 6) return false;
+    if (txt.includes("auto") || txt.includes("cash") || txt.includes("bet")) return false;
+    if (excludePatterns && excludePatterns.some((p) => txt.includes(p))) return false;
+    // Prefer pill-shaped ratio (wider than tall or square knob/checkbox)
+    return rect.width >= rect.height * 0.85;
   }
 
   function findLabeledToggleInPanel(root, labelPatterns, excludePatterns) {
@@ -1883,16 +2130,54 @@
     }
     if (!labelNode) return null;
 
-    // Walk up 1-3 ancestors to find the toggle switch paired with this label
+    const labelRect = labelNode.getBoundingClientRect();
+    const labelCenterY = labelRect.top + labelRect.height / 2;
+    const candidates = [];
+
+    // Walk up 1-3 ancestors to collect ONLY true pill switches / checkboxes adjacent to this label
     let container = labelNode.parentElement;
     for (let depth = 0; depth < 3 && container && container !== scope; depth++) {
-      const switchEl = container.querySelector(
-        "input[type='checkbox'], [role='switch'], .input-switch, [class*='switch'], [class*='toggle']"
+      const switchEls = container.querySelectorAll(
+        "input[type='checkbox'], [role='switch'], .input-switch, [class*='switch'], [class*='toggle'], [class*='slider'], [class*='knob']"
       );
-      if (switchEl && isElementVisible(switchEl)) {
-        return switchEl;
+      for (const sw of switchEls) {
+        if (!isSwitchPillCandidate(sw, labelNode, excludePatterns)) continue;
+        const swRect = sw.getBoundingClientRect();
+        const swCenterY = swRect.top + swRect.height / 2;
+        const dy = Math.abs(swCenterY - labelCenterY);
+        if (dy > 32) continue;
+        const isNative = (sw.tagName === "INPUT" && sw.type === "checkbox") || sw.getAttribute("role") === "switch";
+        const isRightOfLabel = swRect.left >= labelRect.right - 14;
+        const dx = isRightOfLabel ? swRect.left - labelRect.right : labelRect.left - swRect.right;
+        if (Math.abs(dx) > 180) continue;
+        const score = (isNative ? 120 : 0) + (isRightOfLabel ? 40 : 0) + (swRect.width > swRect.height * 1.2 ? 30 : 0) - dy * 2 - Math.abs(dx) * 0.25 - depth * 12;
+        candidates.push({ el: sw, score });
+      }
+      // If we found valid candidates at this tight row depth, pick the best right away
+      if (candidates.length > 0) {
+        candidates.sort((a, b) => b.score - a.score);
+        return candidates[0].el;
       }
       container = container.parentElement;
+    }
+
+    // Visual fallback: small empty rounded pill sibling directly to the right of the label
+    let row = labelNode.parentElement;
+    for (let depth = 0; depth < 2 && row && row !== scope; depth++) {
+      const siblings = row.querySelectorAll("div, span, button, label");
+      for (const el of siblings) {
+        if (!isSwitchPillCandidate(el, labelNode, excludePatterns)) continue;
+        const r = el.getBoundingClientRect();
+        const dy = Math.abs((r.top + r.height / 2) - labelCenterY);
+        if (dy <= 22 && r.left >= labelRect.right - 6 && r.left - labelRect.right <= 95 && r.width >= 26 && r.width <= 76 && r.height >= 14 && r.height <= 36) {
+          const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+          const radius = cs ? parseFloat(cs.borderRadius || "0") : 0;
+          if (radius >= 6 || r.width >= r.height * 1.35) {
+            return el;
+          }
+        }
+      }
+      row = row.parentElement;
     }
     return null;
   }
@@ -2060,12 +2345,22 @@
         autoBetDisabled = !isToggleElementOn(controls.autoBetToggleEl);
       }
 
-      // 3. Turn ON "Auto Cash Out" toggle (only clicking if currently OFF!)
+      // 3. Turn ON "Auto Cash Out" toggle (click ONLY the actual pill switch, verify state, 1 safe fallback tap)
       let autoCashoutEnabled = false;
       if (controls.toggleEl) {
         if (!isToggleElementOn(controls.toggleEl)) {
           await dispatchHumanClickAsync(controls.toggleEl, "Auto Cashout ON", "#10B981");
           await sleepMs(gaussianDelayMs(260, 440));
+          // Safe single retry targeting the right half/child knob if custom switch didn't flip yet
+          if (!isToggleElementOn(controls.toggleEl) && !(controls.inputEl && !controls.inputEl.disabled)) {
+            const innerKnob = controls.toggleEl.querySelector && controls.toggleEl.querySelector("span, div, input");
+            if (innerKnob && innerKnob !== controls.toggleEl && isElementVisible(innerKnob)) {
+              await dispatchHumanClickAsync(innerKnob, "Auto Cashout Knob", "#10B981");
+            } else {
+              dispatchHumanClick(controls.toggleEl);
+            }
+            await sleepMs(gaussianDelayMs(220, 360));
+          }
         }
         autoCashoutEnabled = isToggleElementOn(controls.toggleEl) || Boolean(controls.inputEl && !controls.inputEl.disabled);
       } else if (controls.inputEl) {
@@ -3082,6 +3377,97 @@
     }, true);
   }
 
+  function isInteractiveKeepAliveTarget(el) {
+    if (!el || !el.closest) return true;
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "BUTTON" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "A") {
+      return true;
+    }
+    return Boolean(
+      el.closest("button, input, select, textarea, a, [role='button'], [role='switch'], [role='tab'], .bet-control, app-bet-control")
+    );
+  }
+
+  function installKeepAliveWatchers() {
+    const recordUserActivity = (ev) => {
+      if (ev && ev.isTrusted) {
+        lastRealUserTouchTs = Date.now();
+      }
+    };
+    document.addEventListener("pointerdown", recordUserActivity, { capture: true, passive: true });
+    document.addEventListener("touchstart", recordUserActivity, { capture: true, passive: true });
+    document.addEventListener("mousedown", recordUserActivity, { capture: true, passive: true });
+    document.addEventListener("keydown", recordUserActivity, { capture: true, passive: true });
+  }
+
+  function runUniversalKeepAliveIfIdle() {
+    if (document.hidden) return;
+    const inGame = detectedGame || isCrashGameFrame();
+    if (!inGame) return;
+    const now = Date.now();
+    // Pause keep-alive while the user is actively interacting or on a login screen
+    if (now - lastRealUserTouchTs < 15000) return;
+    if (now - lastKeepAliveTs < nextKeepAliveDelayMs) return;
+    try {
+      const loginFields = findVisibleLoginFields(null);
+      if (loginFields && loginFields.passwordInput) return;
+    } catch (_) {}
+
+    lastKeepAliveTs = now;
+    nextKeepAliveDelayMs = 18000 + Math.floor(Math.random() * 6500);
+
+    try {
+      const vw = window.innerWidth || 360;
+      const vh = window.innerHeight || 720;
+      // Pick a safe neutral stage/margin point away from headers, history pills, and bet buttons
+      const candidates = [
+        [Math.round(vw * 0.12), Math.round(vh * 0.30)],
+        [Math.round(vw * 0.88), Math.round(vh * 0.30)],
+        [Math.round(vw * 0.50), Math.round(vh * 0.24)]
+      ];
+      let target = null;
+      let cx = candidates[0][0];
+      let cy = candidates[0][1];
+      for (const [px, py] of candidates) {
+        const hit = document.elementFromPoint(px, py);
+        if (hit && !isInteractiveKeepAliveTarget(hit)) {
+          target = hit;
+          cx = px;
+          cy = py;
+          break;
+        }
+      }
+      if (!target) {
+        const canvas = document.querySelector("canvas");
+        if (canvas && !isInteractiveKeepAliveTarget(canvas)) {
+          const r = canvas.getBoundingClientRect();
+          cx = Math.round(r.left + Math.max(8, r.width * 0.15));
+          cy = Math.round(r.top + Math.max(8, r.height * 0.20));
+          target = canvas;
+        }
+      }
+      if (!target) return;
+
+      const jitterX = cx + Math.floor(Math.random() * 6) - 3;
+      const jitterY = cy + Math.floor(Math.random() * 6) - 3;
+      const moveOpts = { bubbles: true, cancelable: false, view: window, clientX: jitterX, clientY: jitterY };
+      target.dispatchEvent(new PointerEvent("pointermove", moveOpts));
+      target.dispatchEvent(new MouseEvent("mousemove", moveOpts));
+      if (typeof Touch === "function" && typeof TouchEvent === "function") {
+        const touch = new Touch({
+          identifier: now % 100000,
+          target: target,
+          clientX: jitterX,
+          clientY: jitterY,
+          pageX: jitterX,
+          pageY: jitterY
+        });
+        target.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, cancelable: true, touches: [touch], targetTouches: [touch], changedTouches: [touch] }));
+        target.dispatchEvent(new TouchEvent("touchend", { bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [touch] }));
+      }
+    } catch (_) {}
+  }
+
   function startDomObserver() {
     const target = document.documentElement || document.body;
     if (!target) {
@@ -3103,6 +3489,7 @@
     setInterval(() => {
       if (!detectedGame) checkGameFrameAndNotify();
       readTelemetryAndEmit(false);
+      runUniversalKeepAliveIfIdle();
       const now = Date.now();
       if (nativePort && now - lastHeartbeatTs >= 5000) {
         lastHeartbeatTs = now;
@@ -3119,5 +3506,6 @@
 
   connectNativeBridge();
   installLoginFormWatchers();
+  installKeepAliveWatchers();
   startDomObserver();
 })();

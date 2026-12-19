@@ -175,7 +175,7 @@ class TokenRefreshAuthenticatorTest {
     }
 
     @Test
-    fun refreshReturnsUnauthorized_clearsTokenVaultToUnauthenticated() {
+    fun refreshReturnsUnauthorized_keepsSessionSignedInAndFlagsCloudSyncReauth() {
         val vault = seededVault()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/terbet-api/v1/protected/") { exchange ->
@@ -199,9 +199,10 @@ class TokenRefreshAuthenticatorTest {
 
             val code = client.newCall(req).execute().use { it.code }
             assertEquals(401, code)
-            assertEquals(AuthState.Unauthenticated, vault.authState.value)
-            assertNull(vault.getAccessToken())
-            assertNull(vault.getRefreshToken())
+            assertTrue(vault.authState.value is AuthState.Authenticated)
+            assertTrue(vault.cloudSyncNeedsReauth.value)
+            assertEquals("old-access-token", vault.getAccessToken())
+            assertEquals("old-refresh-token", vault.getRefreshToken())
         } finally {
             server.stop(0)
         }

@@ -1236,12 +1236,27 @@ fun LiveSpatialCalibratorOverlay(
                 )
             }
             var searchQuery by remember { mutableStateOf("") }
+            var providerFilter by remember(providerId) {
+                mutableStateOf(
+                    when (providerId.trim().uppercase()) {
+                        "ILOTBET" -> "ILOTBET"
+                        "FOOTBALL_COM" -> "FOOTBALL_COM"
+                        else -> "ALL"
+                    }
+                )
+            }
+            var categoryFilter by remember { mutableStateOf("ALL") }
             var customGameName by remember { mutableStateOf("") }
-            val filteredGames = remember(providerGames, searchQuery) {
+            val filteredGames = remember(providerGames, searchQuery, providerFilter, categoryFilter) {
                 val q = searchQuery.trim().lowercase()
-                if (q.isEmpty()) providerGames
-                else providerGames.filter {
-                    it.displayName.lowercase().contains(q) || it.gameId.lowercase().contains(q)
+                providerGames.filter { entry ->
+                    val matchesProv = providerFilter == "ALL" || entry.belongsToProvider(providerFilter)
+                    val matchesCat = categoryFilter == "ALL" || entry.category.equals(categoryFilter, ignoreCase = true)
+                    val matchesSearch = q.isEmpty() ||
+                        entry.displayName.lowercase().contains(q) ||
+                        entry.category.lowercase().contains(q) ||
+                        entry.gameId.lowercase().contains(q)
+                    matchesProv && matchesCat && matchesSearch
                 }
             }
 
@@ -1271,12 +1286,64 @@ fun LiveSpatialCalibratorOverlay(
                         OutlinedTextField(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
-                            placeholder = { Text("Search $providerDisplayName games...") },
+                            placeholder = { Text("Search $providerDisplayName & crash games...") },
                             singleLine = true,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("calibrator_game_picker_search")
                         )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf("ALL" to "All", "ILOTBET" to "iLotBet (22)", "FOOTBALL_COM" to "Football.com").forEach { (key, label) ->
+                                val active = providerFilter == key
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (active) ext.profitEmerald else ext.surfaceInput,
+                                    border = BorderStroke(1.dp, if (active) ext.profitEmerald else ext.borderSubtle),
+                                    modifier = Modifier
+                                        .clickable { providerFilter = key }
+                                        .testTag("calibrator_provider_filter_${key.lowercase()}")
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (active) Color.White else ext.textPrimary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val catChips = listOf("ALL" to "All") +
+                                ProviderPlaybookRegistry.ALL_CATEGORIES.map { it to it.substringBefore(" ") }
+                            catChips.forEach { (key, label) ->
+                                val active = categoryFilter == key
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f) else ext.surfaceInput,
+                                    border = BorderStroke(1.dp, if (active) MaterialTheme.colorScheme.primary else ext.borderSubtle),
+                                    modifier = Modifier
+                                        .clickable { categoryFilter = key }
+                                        .testTag("calibrator_category_filter_${key.lowercase().replace(Regex("[^a-z0-9]+"), "_")}")
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (active) MaterialTheme.colorScheme.primary else ext.textSecondary,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1328,7 +1395,7 @@ fun LiveSpatialCalibratorOverlay(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
-                                                text = "${entry.group} • $savedCount/5 saved",
+                                                text = "${entry.category} • $savedCount/5 saved",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = if (savedCount > 0) ext.profitEmerald else ext.textSecondary
                                             )

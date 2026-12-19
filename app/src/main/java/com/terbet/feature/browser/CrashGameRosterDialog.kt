@@ -56,20 +56,29 @@ import com.terbet.core.designsystem.StatusPill
 import com.terbet.core.designsystem.TerBetThemeTokens
 
 /**
- * Searchable multi-select roster of all 66 Football.com Crash Games (plus custom titles).
- * Allows users to pick which crash games the bot should use across Auto-Find, Autopilot,
- * calibrated Search, and AI missions — with optional 1-tap Launch directly inside the Browser.
+ * Searchable, provider-filtered, categorized multi-select roster of all Football.com (66)
+ * and iLotBet (22) Crash Games, plus custom titles.
  */
 @Composable
 fun CrashGameRosterDialog(
     selectedGameIds: List<String>,
     onToggleGame: (String) -> Unit,
     onSetSelectedGames: (List<String>) -> Unit,
+    initialProviderFilter: String = "ALL",
     onLaunchGame: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val ext = TerBetThemeTokens.colors
     var searchQuery by remember { mutableStateOf("") }
+    var selectedProvider by remember(initialProviderFilter) {
+        mutableStateOf(
+            when (initialProviderFilter.trim().uppercase()) {
+                "FOOTBALL_COM" -> "FOOTBALL_COM"
+                "ILOTBET" -> "ILOTBET"
+                else -> "ALL"
+            }
+        )
+    }
     var selectedFilter by remember { mutableStateOf("All") }
     var customGameInput by remember { mutableStateOf("") }
     var showCustomRow by remember { mutableStateOf(false) }
@@ -79,7 +88,7 @@ fun CrashGameRosterDialog(
     }
 
     val fullRoster = remember(selectedGameIds) {
-        val knownIds = ProviderPlaybookRegistry.FOOTBALL_COM_CRASH_GAMES.map { it.gameId }.toSet()
+        val knownIds = ProviderPlaybookRegistry.ALL_KNOWN_CRASH_GAMES.map { it.gameId }.toSet()
         val customEntries = selectedGameIds
             .map { ProviderPlaybookRegistry.normalizeGameId(it) }
             .filterNot { it in knownIds }
@@ -89,35 +98,58 @@ fun CrashGameRosterDialog(
                     gameId = id,
                     displayName = ProviderPlaybookRegistry.resolveDisplayName(id),
                     exactSearchQuery = ProviderPlaybookRegistry.resolveExactSearchQuery(id),
-                    group = "Custom"
+                    group = "Custom",
+                    category = "Custom",
+                    providers = setOf("FOOTBALL_COM", "ILOTBET")
                 )
             }
-        customEntries + ProviderPlaybookRegistry.FOOTBALL_COM_CRASH_GAMES
+        customEntries + ProviderPlaybookRegistry.ALL_KNOWN_CRASH_GAMES
     }
 
-    val filteredGames = remember(fullRoster, searchQuery, selectedFilter, selectedSet) {
+    val providerScopedRoster = remember(fullRoster, selectedProvider) {
+        when (selectedProvider) {
+            "FOOTBALL_COM" -> fullRoster.filter { it.belongsToProvider("FOOTBALL_COM") }
+            "ILOTBET" -> fullRoster.filter { it.belongsToProvider("ILOTBET") }
+            else -> fullRoster
+        }
+    }
+
+    val filteredGames = remember(providerScopedRoster, searchQuery, selectedFilter, selectedSet) {
         val q = searchQuery.trim().lowercase()
-        fullRoster.filter { entry ->
+        providerScopedRoster.filter { entry ->
             val matchesGroup = when (selectedFilter) {
                 "All" -> true
                 "Selected" -> entry.gameId in selectedSet
-                else -> entry.group.equals(selectedFilter, ignoreCase = true)
+                else -> entry.category.equals(selectedFilter, ignoreCase = true) ||
+                    entry.group.equals(selectedFilter, ignoreCase = true)
             }
             val matchesQuery = q.isEmpty() ||
                 entry.displayName.lowercase().contains(q) ||
                 entry.exactSearchQuery.lowercase().contains(q) ||
+                entry.category.lowercase().contains(q) ||
                 entry.gameId.lowercase().contains(q)
             matchesGroup && matchesQuery
-        }
+        }.sortedWith(
+            compareBy<CrashGameEntry> {
+                val idx = ProviderPlaybookRegistry.ALL_CATEGORIES.indexOf(it.category)
+                if (idx >= 0) idx else 99
+            }.thenBy { it.displayName }
+        )
     }
 
+    val providerOptions = listOf(
+        "ALL" to "All (${fullRoster.size})",
+        "FOOTBALL_COM" to "Football.com (${ProviderPlaybookRegistry.FOOTBALL_COM_CRASH_GAMES.size})",
+        "ILOTBET" to "iLotBet (${ProviderPlaybookRegistry.ILOTBET_CRASH_GAMES.size})"
+    )
+
     val filterOptions = listOf(
-        "All" to "All (${fullRoster.size})",
-        "Selected" to "Selected (${selectedSet.size})",
-        "Featured" to "Featured",
-        "Classic" to "Classic",
-        "Deluxe" to "Deluxe",
-        "Action" to "Action"
+        "All" to "All (${providerScopedRoster.size})",
+        "Selected" to "Selected (${providerScopedRoster.count { it.gameId in selectedSet }})",
+        ProviderPlaybookRegistry.CATEGORY_AVIATION_SPACE to "Aviation",
+        ProviderPlaybookRegistry.CATEGORY_CHICKEN_ANIMAL to "Animal",
+        ProviderPlaybookRegistry.CATEGORY_ACTION_ROBBERY to "Action",
+        ProviderPlaybookRegistry.CATEGORY_SPORTS_SPECIALTY to "Sports"
     )
 
     AlertDialog(
@@ -146,7 +178,7 @@ fun CrashGameRosterDialog(
                             color = ext.textPrimary
                         )
                         Text(
-                            text = "Football.com • Exact search names (${selectedSet.size} active)",
+                            text = "Football.com & iLotBet • Categorized (${selectedSet.size} active)",
                             style = MaterialTheme.typography.labelSmall,
                             color = ext.textSecondary
                         )
@@ -166,7 +198,7 @@ fun CrashGameRosterDialog(
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search 66 Football.com crash games...") },
+                    placeholder = { Text("Search ${fullRoster.size} crash games...") },
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Filled.Search,
@@ -193,6 +225,36 @@ fun CrashGameRosterDialog(
                         .testTag("roster_search_input")
                 )
 
+                // Provider Filter Strip (All / Football.com / iLotBet)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    providerOptions.forEach { (key, label) ->
+                        val active = selectedProvider == key
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f) else ext.surfaceInput,
+                            border = BorderStroke(
+                                1.dp,
+                                if (active) MaterialTheme.colorScheme.primary else ext.borderSubtle
+                            ),
+                            modifier = Modifier
+                                .clickable { selectedProvider = key }
+                                .testTag("roster_provider_${key.lowercase()}")
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (active) MaterialTheme.colorScheme.primary else ext.textSecondary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+                }
+
                 // Category & Selected Filter Strip
                 Row(
                     modifier = Modifier
@@ -211,7 +273,7 @@ fun CrashGameRosterDialog(
                             ),
                             modifier = Modifier
                                 .clickable { selectedFilter = key }
-                                .testTag("roster_filter_${key.lowercase()}")
+                                .testTag("roster_filter_${key.lowercase().replace(Regex("[^a-z0-9]+"), "_")}")
                         ) {
                             Text(
                                 text = label,
@@ -238,6 +300,15 @@ fun CrashGameRosterDialog(
                         modifier = Modifier.height(34.dp).testTag("roster_preset_top3")
                     ) {
                         Text("Top 3", style = MaterialTheme.typography.labelSmall)
+                    }
+                    OutlinedButton(
+                        onClick = { onSetSelectedGames(listOf("BEST_AVIATOR", "AVIATOR", "AERO", "CRASH_X")) },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, ext.borderSubtle),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp).testTag("roster_preset_ilotbet_top")
+                    ) {
+                        Text("iLotBet Top", style = MaterialTheme.typography.labelSmall)
                     }
                     OutlinedButton(
                         onClick = { onSetSelectedGames(listOf("AVIATOR")) },
@@ -362,8 +433,12 @@ fun CrashGameRosterDialog(
                                             )
                                         }
                                     }
+                                    val providerBadge = buildList {
+                                        if ("FOOTBALL_COM" in game.providers) add("Football.com")
+                                        if ("ILOTBET" in game.providers) add("iLotBet")
+                                    }.joinToString(" • ").ifBlank { game.group }
                                     Text(
-                                        text = "${game.group} • Search: \"${game.exactSearchQuery}\"",
+                                        text = "${game.category} • $providerBadge",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = ext.textSecondary,
                                         maxLines = 1,

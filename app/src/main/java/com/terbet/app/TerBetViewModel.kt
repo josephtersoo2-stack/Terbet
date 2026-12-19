@@ -208,7 +208,8 @@ data class TerBetUiState(
     val hasActivatedBrowserThisRun: Boolean = false,
     val browserRetryNonce: Int = 0,
     val latestCrashReport: CrashReport? = null,
-    val showDiagnosticsScreen: Boolean = false
+    val showDiagnosticsScreen: Boolean = false,
+    val cloudSyncNeedsReauth: Boolean = false
 )
 
 class TerBetViewModel(application: Application) : AndroidViewModel(application) {
@@ -510,7 +511,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             hasActivatedBrowserThisRun = bridge.diagnostics.hasActivatedBrowserThisRun,
             browserRetryNonce = bridge.diagnostics.browserRetryNonce,
             latestCrashReport = bridge.diagnostics.latestCrashReport,
-            showDiagnosticsScreen = bridge.diagnostics.showDiagnosticsScreen
+            showDiagnosticsScreen = bridge.diagnostics.showDiagnosticsScreen,
+            cloudSyncNeedsReauth = container.tokenVault.cloudSyncNeedsReauth.value
         )
     }.catch {
         emit(
@@ -2167,6 +2169,12 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     fun setSelectedCrashGames(gameIds: List<String>) = viewModelScope.launch {
         container.preferencesRepository.setSelectedCrashGames(gameIds)
         _syncFeedback.value = "Updated bot crash roster (${gameIds.distinct().size.coerceAtLeast(1)} games)"
+    }
+
+    fun toggleAutoUiTargetPanel(panel: Int) = viewModelScope.launch {
+        val updated = container.preferencesRepository.toggleAutoUiTargetPanel(panel)
+        val summary = updated.joinToString(", ") { "Panel $it" }
+        _syncFeedback.value = "Auto UI Setup targets: $summary"
     }
 
     fun setProviderNavOrder(providerId: String, strategies: List<LobbyNavStrategy>) = viewModelScope.launch {

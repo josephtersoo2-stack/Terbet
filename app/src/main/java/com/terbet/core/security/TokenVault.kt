@@ -100,6 +100,9 @@ class TokenVault(
         encodeDefaults = true
     }
 
+    private val _cloudSyncNeedsReauth = MutableStateFlow(false)
+    val cloudSyncNeedsReauth: StateFlow<Boolean> = _cloudSyncNeedsReauth.asStateFlow()
+
     private val _authState = MutableStateFlow<AuthState>(loadInitialAuthState())
     val authState: StateFlow<AuthState> = _authState.asStateFlow()
 
@@ -153,6 +156,7 @@ class TokenVault(
             writeEncrypted(KEY_OFFLINE_TOKEN, offlineEntitlementToken)
         }
         storage.putString(KEY_SESSION_JSON, json.encodeToString(mergedSession))
+        _cloudSyncNeedsReauth.value = false
         _authState.value = resolveStateForSession(mergedSession)
     }
 
@@ -164,6 +168,7 @@ class TokenVault(
     ) {
         writeEncrypted(KEY_ACCESS_TOKEN, accessToken)
         writeEncrypted(KEY_REFRESH_TOKEN, refreshToken)
+        _cloudSyncNeedsReauth.value = false
         val currentSession = loadSessionSnapshot()
         if (!offlineEntitlementToken.isNullOrBlank()) {
             writeEncrypted(KEY_OFFLINE_TOKEN, offlineEntitlementToken)
@@ -237,6 +242,16 @@ class TokenVault(
     }
 
     @Synchronized
+    fun markCloudSyncNeedsReauth() {
+        _cloudSyncNeedsReauth.value = true
+    }
+
+    @Synchronized
+    fun clearCloudSyncNeedsReauth() {
+        _cloudSyncNeedsReauth.value = false
+    }
+
+    @Synchronized
     fun clearSession() {
         storage.clearKeys(
             listOf(
@@ -249,6 +264,7 @@ class TokenVault(
                 KEY_SESSION_JSON
             )
         )
+        _cloudSyncNeedsReauth.value = false
         _authState.value = AuthState.Unauthenticated
     }
 
@@ -279,11 +295,15 @@ class TokenVault(
         val access = getAccessToken()
         val refresh = getRefreshToken()
         val session = loadSessionSnapshot()
-        if (access.isNullOrBlank() && refresh.isNullOrBlank()) {
-            return AuthState.Unauthenticated
-        }
         if (session == null) {
             return AuthState.Unauthenticated
+        }
+        // Stay signed in as long as a saved session exists (only manual Sign Out or Admin FORCE_LOGOUT wipes KEY_SESSION_JSON).
+        if (access.isNullOrBlank() && refresh.isNullOrBlank()) {
+            if (session.userId <= 0L && session.userEmail.isBlank()) {
+                return AuthState.Unauthenticated
+            }
+            _cloudSyncNeedsReauth.value = true
         }
         return resolveStateForSession(session)
     }

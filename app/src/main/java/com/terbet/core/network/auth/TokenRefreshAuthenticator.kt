@@ -74,6 +74,7 @@ class TokenRefreshAuthenticator(
                             refreshToken = outcome.refreshToken ?: currentRefresh,
                             offlineEntitlementToken = outcome.offlineEntitlementToken
                         )
+                        tokenVault.clearCloudSyncNeedsReauth()
                         response.request.newBuilder()
                             .header("Authorization", "Bearer ${outcome.accessToken}")
                             .build()
@@ -83,7 +84,9 @@ class TokenRefreshAuthenticator(
                         null
                     }
                     is TokenRefreshOutcome.Unauthorized -> {
-                        tokenVault.clearSession()
+                        // Never silently log out the user on refresh 401/expiry; keep session intact behind PIN/Biometric lock.
+                        // Session is cleared strictly on manual Sign Out or explicit Admin FORCE_LOGOUT.
+                        tokenVault.markCloudSyncNeedsReauth()
                         null
                     }
                     TokenRefreshOutcome.TransientFailure, null -> {

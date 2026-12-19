@@ -506,6 +506,14 @@ class StrategyEngineManager(
                 liveBalance = activeBalance,
                 realWalletBalance = resolvedRealWallet,
                 recentMultipliers = displayHistory,
+                isReconnecting = event.isReconnecting,
+                lastEventMessage = if (event.isReconnecting) {
+                    "Game connection interrupted — sending keep-alive…"
+                } else if (event.detectedGame && prev.lastEventMessage.contains("iframe attached", ignoreCase = true) && displayHistory.isNotEmpty()) {
+                    "Live telemetry active • ${displayHistory.size} rounds captured"
+                } else {
+                    prev.lastEventMessage
+                },
                 lastTelemetryAtMs = nowMs
             )
         }
@@ -1836,8 +1844,20 @@ class StrategyEngineManager(
         val deferred = CompletableDeferred<GameEvent.GameUiConfigured>()
         pendingGameUiSetup.put(tabId, deferred)?.cancel()
 
+        val configuredPanels = preferencesRepository.getSnapshot().autoUiTargetPanels
+            .filter { it in 1..3 }
+            .distinct()
+            .sorted()
+            .ifEmpty { listOf(1) }
+        val setupCommands = if (plannedBets.size == 1) {
+            val single = plannedBets.first()
+            configuredPanels.map { p -> single.copy(panel = p) }
+        } else {
+            plannedBets
+        }
+
         var domSent = false
-        plannedBets.forEach { bet ->
+        setupCommands.forEach { bet ->
             val ok = tabManager.executeAutomation(
                 GameCommand(
                     tabId = tabId,

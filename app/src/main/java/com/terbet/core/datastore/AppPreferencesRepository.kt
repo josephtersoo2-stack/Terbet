@@ -63,7 +63,8 @@ data class AppPreferences(
     val homepageHeadline: String = "Precision Autonomous Trading Desk",
     val homepageAnnouncement: String = "",
     val selectedCrashGames: List<String> = ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES,
-    val providerNavOrderOverrides: Map<String, List<LobbyNavStrategy>> = emptyMap()
+    val providerNavOrderOverrides: Map<String, List<LobbyNavStrategy>> = emptyMap(),
+    val autoUiTargetPanels: List<Int> = listOf(1)
 )
 
 data class EncryptedSecretBlob(
@@ -120,6 +121,7 @@ class AppPreferencesRepository(private val context: Context) {
         val HOMEPAGE_ANNOUNCEMENT = stringPreferencesKey("homepage_announcement")
         val SELECTED_CRASH_GAMES = stringPreferencesKey("selected_crash_games_csv")
         val PROVIDER_NAV_ORDER_OVERRIDES = stringPreferencesKey("provider_nav_order_overrides")
+        val AUTO_UI_TARGET_PANELS = stringPreferencesKey("auto_ui_target_panels_csv")
         val CALIBRATION_V2_PURGED = booleanPreferencesKey("calibration_v2_legacy_purged")
 
         // Keystore-wrapped secrets & PBKDF2 PIN storage
@@ -189,7 +191,8 @@ class AppPreferencesRepository(private val context: Context) {
             selectedCrashGames = parseSelectedCrashGames(prefs[Keys.SELECTED_CRASH_GAMES]),
             providerNavOrderOverrides = ProviderPlaybookRegistry.decodeNavOrderOverrides(
                 prefs[Keys.PROVIDER_NAV_ORDER_OVERRIDES]
-            )
+            ),
+            autoUiTargetPanels = parseAutoUiTargetPanels(prefs[Keys.AUTO_UI_TARGET_PANELS])
         )
     }
 
@@ -323,6 +326,43 @@ class AppPreferencesRepository(private val context: Context) {
             prefs[Keys.SELECTED_CRASH_GAMES] = updated.joinToString(",")
         }
         return updated
+    }
+
+    suspend fun setAutoUiTargetPanels(panels: List<Int>) {
+        val cleaned = panels
+            .filter { it in 1..3 }
+            .distinct()
+            .sorted()
+            .ifEmpty { listOf(1) }
+        context.terBetDataStore.edit {
+            it[Keys.AUTO_UI_TARGET_PANELS] = cleaned.joinToString(",")
+        }
+    }
+
+    suspend fun toggleAutoUiTargetPanel(panel: Int): List<Int> {
+        if (panel !in 1..3) return getSnapshot().autoUiTargetPanels
+        var updated = listOf(1)
+        context.terBetDataStore.edit { prefs ->
+            val current = parseAutoUiTargetPanels(prefs[Keys.AUTO_UI_TARGET_PANELS]).toMutableSet()
+            if (panel in current) {
+                if (current.size > 1) current.remove(panel)
+            } else {
+                current.add(panel)
+            }
+            updated = current.toList().sorted().ifEmpty { listOf(1) }
+            prefs[Keys.AUTO_UI_TARGET_PANELS] = updated.joinToString(",")
+        }
+        return updated
+    }
+
+    private fun parseAutoUiTargetPanels(rawCsv: String?): List<Int> {
+        if (rawCsv.isNullOrBlank()) return listOf(1)
+        val parsed = rawCsv.split(",")
+            .mapNotNull { it.trim().toIntOrNull() }
+            .filter { it in 1..3 }
+            .distinct()
+            .sorted()
+        return parsed.ifEmpty { listOf(1) }
     }
 
     private fun parseSelectedCrashGames(rawCsv: String?): List<String> {

@@ -685,6 +685,7 @@ private fun TerBetRootHost(
                         onCheckAppUpdate = viewModel::checkAppUpdateNow,
                         onToggleCrashGame = viewModel::toggleCrashGameSelection,
                         onSetSelectedCrashGames = viewModel::setSelectedCrashGames,
+                        onToggleAutoUiPanel = viewModel::toggleAutoUiTargetPanel,
                         onSaveProviderNavOrder = viewModel::setProviderNavOrder,
                         onResetProviderNavOrder = viewModel::resetProviderNavOrder,
                         onSaveCloudConfig = viewModel::saveCloudSettings,

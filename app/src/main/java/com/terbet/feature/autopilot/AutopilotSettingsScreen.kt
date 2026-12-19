@@ -116,6 +116,7 @@ fun AutopilotSettingsScreen(
     onCheckAppUpdate: () -> Unit = {},
     onToggleCrashGame: (String) -> Unit = {},
     onSetSelectedCrashGames: (List<String>) -> Unit = {},
+    onToggleAutoUiPanel: (Int) -> Unit = {},
     onSaveProviderNavOrder: (String, List<LobbyNavStrategy>) -> Unit = { _, _ -> },
     onResetProviderNavOrder: (String) -> Unit = {},
     onSaveCloudConfig: (String, String) -> Unit,
@@ -300,9 +301,10 @@ fun AutopilotSettingsScreen(
             }
         }
 
-        // 2b. Football.com Crash Games Roster (66 Exact Search Titles)
+        // 2b. Crash Games Roster (Football.com + iLotBet Categorized Catalog)
         item {
             val activeGames = prefs.selectedCrashGames
+            val totalCatalogSize = ProviderPlaybookRegistry.ALL_KNOWN_CRASH_GAMES.size
             TerBetCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -310,18 +312,18 @@ fun AutopilotSettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "FOOTBALL.COM CRASH GAMES ROSTER",
+                        text = "CRASH GAMES ROSTER",
                         style = MaterialTheme.typography.labelMedium,
                         color = ext.textSecondary
                     )
                     StatusPill(
-                        text = "${activeGames.size} / ${ProviderPlaybookRegistry.FOOTBALL_COM_CRASH_GAMES.size}",
+                        text = "${activeGames.size} / $totalCatalogSize",
                         tone = PillTone.EMERALD
                     )
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Choose which Football.com crash games Autopilot and calibrated Search should target in priority order.",
+                    text = "Choose Football.com (66) and iLotBet (22) crash games organized by category for Autopilot and calibrated Search.",
                     style = MaterialTheme.typography.bodySmall,
                     color = ext.textSecondary
                 )
@@ -365,9 +367,49 @@ fun AutopilotSettingsScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Select Football.com Crash Games (${activeGames.size} Active)",
+                        text = "Browse Crash Games (${activeGames.size} Active)",
                         color = ext.profitEmerald
                     )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = "AUTO UI SETUP PANELS (3-PANEL GAMES)",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = ext.textSecondary
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Default is Panel 1. Enable extra panels for games like iLotBet Best Aviator that show 3 bet panels.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ext.textSecondary
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(1, 2, 3).forEach { panelNum ->
+                        val active = panelNum in prefs.autoUiTargetPanels
+                        OutlinedButton(
+                            onClick = { onToggleAutoUiPanel(panelNum) },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (active) ext.profitEmerald else ext.borderSubtle
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("settings_auto_ui_panel_$panelNum")
+                        ) {
+                            Text(
+                                text = if (active) "Panel $panelNum ✓" else "Panel $panelNum",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (active) ext.profitEmerald else ext.textSecondary
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -378,6 +420,7 @@ fun AutopilotSettingsScreen(
                 val base = state.sportsbooks.map { it.providerId.uppercase() to it.displayName }
                 val defaults = listOf(
                     "FOOTBALL_COM" to "Football.com",
+                    "ILOTBET" to "iLotBet",
                     "SPORTYBET" to "SportyBet",
                     "BET9JA" to "Bet9ja"
                 )
@@ -790,6 +833,25 @@ fun AutopilotSettingsScreen(
                         text = if (state.unsyncedCount == 0) "Synced" else "${state.unsyncedCount} Pending",
                         tone = if (state.unsyncedCount == 0) PillTone.EMERALD else PillTone.AMBER
                     )
+                }
+
+                if (state.cloudSyncNeedsReauth) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = ext.warningAmber.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, ext.warningAmber.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_cloud_sync_reauth_notice")
+                    ) {
+                        Text(
+                            text = "Cloud sync paused — your session stays signed in behind PIN/Biometric lock. Tap Sign Out & back in whenever you want to reconnect cloud sync.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.textPrimary,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))

@@ -292,9 +292,66 @@ fun BrowserScreen(
         statusLogText.contains("STOP-LOSS", ignoreCase = true)
 
     val geckoViewHolder = remember { mutableStateOf<GeckoView?>(null) }
+    val lastRealUserTouchAtMs = remember { mutableStateOf(System.currentTimeMillis()) }
     val viewportBgArgb = MaterialTheme.colorScheme.background.toArgb()
     var localBrowserError by remember(activeTab?.tabId, state.browserRetryNonce) { mutableStateOf<String?>(null) }
     val activeBrowserError = state.browserRuntimeError ?: localBrowserError
+
+    // Universal subtle non-bet keep-alive tap on neutral edge margin so sites like iLotBet don't disconnect on idle
+    LaunchedEffect(
+        isBrowserVisible,
+        activeTab?.tabId,
+        iframeAttached,
+        telemetry.isReconnecting,
+        showSpatialCalibrator,
+        state.showSavedLoginsPicker,
+        state.pendingSaveLogin,
+        state.lockState,
+        activeBrowserError
+    ) {
+        if (!isBrowserVisible || !iframeAttached || activeTab == null || activeBrowserError != null) {
+            return@LaunchedEffect
+        }
+        if (showSpatialCalibrator || state.showSavedLoginsPicker || state.pendingSaveLogin != null || state.lockState != com.terbet.core.security.LockState.UNLOCKED) {
+            return@LaunchedEffect
+        }
+        var toggleSide = false
+        while (true) {
+            val waitMs = if (telemetry.isReconnecting) 6_000L else (26_000L + (kotlin.random.Random.nextLong(0, 7_000L)))
+            kotlinx.coroutines.delay(waitMs)
+            val now = System.currentTimeMillis()
+            if (!telemetry.isReconnecting && now - lastRealUserTouchAtMs.value < 22_000L) continue
+            val view = geckoViewHolder.value ?: continue
+            if (view.width < 120 || view.height < 200 || !view.isShown) continue
+            // Neutral left/right upper margin away from wallet header, history pills, dialogs, and bet panels
+            val tapX = if (toggleSide) view.width * 0.94f else view.width * 0.06f
+            val tapY = view.height * 0.30f
+            toggleSide = !toggleSide
+            runCatching {
+                val downTime = android.os.SystemClock.uptimeMillis()
+                val down = android.view.MotionEvent.obtain(
+                    downTime,
+                    downTime,
+                    android.view.MotionEvent.ACTION_DOWN,
+                    tapX,
+                    tapY,
+                    0
+                )
+                val up = android.view.MotionEvent.obtain(
+                    downTime,
+                    downTime + 45L,
+                    android.view.MotionEvent.ACTION_UP,
+                    tapX,
+                    tapY,
+                    0
+                )
+                view.dispatchTouchEvent(down)
+                view.dispatchTouchEvent(up)
+                down.recycle()
+                up.recycle()
+            }
+        }
+    }
 
     LaunchedEffect(isBrowserVisible, activeTab?.tabId, state.browserRetryNonce, activeBrowserError) {
         val tab = activeTab ?: return@LaunchedEffect
@@ -359,8 +416,14 @@ fun BrowserScreen(
                 modifier = Modifier.testTag("browser_active_provider_badge")
             )
             StatusPill(
-                text = if (iframeAttached) "IFRAME OK" else if (state.extensionConnected) "BRIDGE OK" else "LOADING",
+                text = when {
+                    telemetry.isReconnecting -> "RECONNECTING"
+                    iframeAttached -> "IFRAME OK"
+                    state.extensionConnected -> "BRIDGE OK"
+                    else -> "LOADING"
+                },
                 tone = when {
+                    telemetry.isReconnecting -> PillTone.AMBER
                     iframeAttached -> PillTone.EMERALD
                     state.extensionConnected -> PillTone.AMBER
                     else -> PillTone.NEUTRAL
@@ -975,6 +1038,12 @@ fun BrowserScreen(
                             GeckoView(context).also { view ->
                                 view.setBackgroundColor(viewportBgArgb)
                                 runCatching { view.coverUntilFirstPaint(viewportBgArgb) }
+                                view.setOnTouchListener { _, event ->
+                                    if (event != null && (event.actionMasked == android.view.MotionEvent.ACTION_DOWN || event.actionMasked == android.view.MotionEvent.ACTION_MOVE)) {
+                                        lastRealUserTouchAtMs.value = System.currentTimeMillis()
+                                    }
+                                    false
+                                }
                                 geckoViewHolder.value = view
                                 runCatching { frameCapturer?.attachView(view) }
                                 val session = tabManager.getOrCreateSessionSafe(activeTab.tabId, activeTab.currentUrl)
@@ -2618,6 +2687,7 @@ fun BrowserScreen(
     if (showCrashRosterDialog) {
         CrashGameRosterDialog(
             selectedGameIds = state.preferences.selectedCrashGames,
+            initialProviderFilter = activeProviderId,
             onToggleGame = onToggleCrashGame,
             onSetSelectedGames = onSetSelectedCrashGames,
             onLaunchGame = { gameId ->

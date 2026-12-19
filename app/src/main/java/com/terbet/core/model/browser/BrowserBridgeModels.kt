@@ -33,6 +33,7 @@ sealed class GameEvent {
         val detectedGame: Boolean = false,
         val betPanelReady: Boolean = false,
         val detectedGameTitle: String? = null,
+        val isReconnecting: Boolean = false,
         val timestamp: Long = System.currentTimeMillis()
     ) : GameEvent()
 
@@ -305,5 +306,6 @@ data class LiveTabTelemetry(
     val autoCashoutVerified: Boolean = false,
     val configuredAutoCashoutOdds: BigDecimal? = null,
     val configuredStake: BigDecimal? = null,
-    val betPanelReady: Boolean = false
+    val betPanelReady: Boolean = false,
+    val isReconnecting: Boolean = false
 )

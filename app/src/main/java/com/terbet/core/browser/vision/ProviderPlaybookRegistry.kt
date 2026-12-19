@@ -42,8 +42,15 @@ data class CrashGameEntry(
     val gameId: String,
     val displayName: String,
     val exactSearchQuery: String = displayName,
-    val group: String = "Crash"
-)
+    val group: String = "Crash",
+    val category: String = "Aviation & Space",
+    val providers: Set<String> = setOf("FOOTBALL_COM")
+) {
+    fun belongsToProvider(providerId: String): Boolean {
+        val norm = providerId.trim().uppercase()
+        return norm.isBlank() || norm == "ALL" || norm in providers
+    }
+}
 
 /**
  * Environment-aware playbook describing how TerBet navigates a specific sportsbook website.
@@ -61,7 +68,7 @@ data class ProviderPlaybook(
 ) {
     /**
      * Returns true when [currentUrl] is already on this provider's Games lobby route
-     * (e.g. `football.com/ng/games`), false when sitting on Home or another section.
+     * (e.g. `football.com/ng/games` or `ilotbet.com/casino`), false when sitting on Home or another section.
      */
     fun isOnGamesLobbyUrl(currentUrl: String?): Boolean {
         val target = gamesLobbyUrl?.trim()?.lowercase() ?: return true
@@ -70,6 +77,8 @@ data class ProviderPlaybook(
         return when (providerId.uppercase()) {
             "FOOTBALL_COM" -> live.contains("football.com") && live.contains("/games")
             "SPORTYBET" -> live.contains("sportybet.com") && live.contains("/games")
+            "ILOTBET" -> (live.contains("ilotbet.com") || live.contains("ilot.ng")) &&
+                (live.contains("/casino") || live.contains("/games") || live.contains("/crash"))
             else -> live.startsWith(target.substringBefore("?"))
         }
     }
@@ -77,7 +86,7 @@ data class ProviderPlaybook(
 
 /**
  * Central registry of:
- * 1. All 66 Football.com Crash Games with their exact search names.
+ * 1. All Football.com Crash Games (66 exact search titles) and all 22 iLotBet Crash Games, categorized cleanly.
  * 2. Environment-aware per-provider navigation playbooks (resolved from live URL host + providerId).
  */
 object ProviderPlaybookRegistry {
@@ -85,6 +94,18 @@ object ProviderPlaybookRegistry {
     const val ANCHOR_SEARCH_BOX = "SEARCH_BOX"
     const val ANCHOR_SEARCH_FIRST_RESULT = "SEARCH_FIRST_RESULT"
     const val ANCHOR_CRASH_MENU = "CRASH_MENU"
+
+    const val CATEGORY_AVIATION_SPACE = "Aviation & Space"
+    const val CATEGORY_CHICKEN_ANIMAL = "Chicken & Animal"
+    const val CATEGORY_ACTION_ROBBERY = "Action & Robbery"
+    const val CATEGORY_SPORTS_SPECIALTY = "Sports & Specialty"
+
+    val ALL_CATEGORIES: List<String> = listOf(
+        CATEGORY_AVIATION_SPACE,
+        CATEGORY_CHICKEN_ANIMAL,
+        CATEGORY_ACTION_ROBBERY,
+        CATEGORY_SPORTS_SPECIALTY
+    )
 
     val DEFAULT_SELECTED_CRASH_GAMES: List<String> = listOf(
         "AVIATOR",
@@ -94,10 +115,11 @@ object ProviderPlaybookRegistry {
 
     /**
      * Complete 66-game Football.com Crash lobby catalog with exact search query strings.
+     * Shared titles carry multi-provider tags so iLotBet filters include all 22 games without duplicate IDs.
      */
     val FOOTBALL_COM_CRASH_GAMES: List<CrashGameEntry> = listOf(
         // Featured & Top Row
-        CrashGameEntry("AVIATOR", "Aviator", "Aviator", "Featured"),
+        CrashGameEntry("AVIATOR", "Aviator", "Aviator", "Featured", CATEGORY_AVIATION_SPACE, setOf("FOOTBALL_COM", "ILOTBET")),
         CrashGameEntry("SUPER_HERO", "Super Hero", "Super Hero", "Featured"),
         CrashGameEntry("SUPER_JET", "Super Jet", "Super Jet", "Featured"),
         CrashGameEntry("RUSH", "Rush", "Rush", "Featured"),
@@ -127,12 +149,12 @@ object ProviderPlaybookRegistry {
         CrashGameEntry("THE_SPECIAL_ONE", "The Special One", "The Special One", "Classic"),
         CrashGameEntry("HIGH_FLYER", "High Flyer", "High Flyer", "Classic"),
         CrashGameEntry("AVIATRIX", "Aviatrix", "Aviatrix", "Classic"),
-        CrashGameEntry("SPACEMAN", "Spaceman", "Spaceman", "Classic"),
-        CrashGameEntry("CRASH_X", "Crash X", "Crash X", "Classic"),
+        CrashGameEntry("SPACEMAN", "Spaceman", "Spaceman", "Classic", CATEGORY_AVIATION_SPACE, setOf("FOOTBALL_COM", "ILOTBET")),
+        CrashGameEntry("CRASH_X", "Crash X", "Crash X", "Classic", CATEGORY_AVIATION_SPACE, setOf("FOOTBALL_COM", "ILOTBET")),
 
         // Deluxe & Instant Crash
         CrashGameEntry("SKYWARD_DELUXE", "Skyward Deluxe", "Skyward Deluxe", "Deluxe"),
-        CrashGameEntry("AERO", "Aero", "Aero", "Deluxe"),
+        CrashGameEntry("AERO", "Aero", "Aero", "Deluxe", CATEGORY_AVIATION_SPACE, setOf("FOOTBALL_COM", "ILOTBET")),
         CrashGameEntry("BALLOON", "Balloon", "Balloon", "Deluxe"),
         CrashGameEntry("BIG_BASS_CRASH", "Big Bass Crash", "Big Bass Crash", "Deluxe"),
         CrashGameEntry("PIPA_CRASH", "Pipa Crash", "Pipa Crash", "Deluxe"),
@@ -156,7 +178,7 @@ object ProviderPlaybookRegistry {
         CrashGameEntry("CHICKEN_ROUTE", "Chicken Route", "Chicken Route", "Action"),
         CrashGameEntry("SUPER_BIRDS", "Super Birds", "Super Birds", "Action"),
         CrashGameEntry("SUPER_CARS", "Super Cars", "Super Cars", "Action"),
-        CrashGameEntry("PILOT_CHICKEN", "Pilot Chicken", "Pilot Chicken", "Action"),
+        CrashGameEntry("PILOT_CHICKEN", "Pilot Chicken", "Pilot Chicken", "Action", CATEGORY_CHICKEN_ANIMAL, setOf("FOOTBALL_COM", "ILOTBET")),
         CrashGameEntry("JOLLOF_KO", "Jollof KO", "Jollof KO", "Action"),
         CrashGameEntry("STREET_FOOTBALL", "Street Football", "Street Football", "Action"),
         CrashGameEntry("CHICKEN_GOAL", "Chicken Goal", "Chicken Goal", "Action"),
@@ -171,13 +193,52 @@ object ProviderPlaybookRegistry {
         CrashGameEntry("ZOMBIE_MANOR", "Zombie Manor", "Zombie Manor", "Action")
     )
 
-    private val UNIVERSAL_EXTRA_CRASH_GAMES: List<CrashGameEntry> = listOf(
-        CrashGameEntry("JETX", "JetX", "JetX", "Classic"),
-        CrashGameEntry("SPACE_XY", "Space XY", "Space XY", "Classic")
+    /**
+     * 17 iLotBet-exclusive Crash games (paired with the 5 shared titles above for all 22 games in iLotBet Casino > Crash).
+     */
+    val ILOTBET_EXCLUSIVE_CRASH_GAMES: List<CrashGameEntry> = listOf(
+        // Aviation & Space
+        CrashGameEntry("BEST_AVIATOR", "Best Aviator", "Best Aviator", "Featured", CATEGORY_AVIATION_SPACE, setOf("ILOTBET")),
+        CrashGameEntry("SKYROCKET_CRASH", "Skyrocket Crash", "Skyrocket Crash", "Featured", CATEGORY_AVIATION_SPACE, setOf("ILOTBET")),
+        CrashGameEntry("NAVIGATOR", "Navigator", "Navigator", "Classic", CATEGORY_AVIATION_SPACE, setOf("ILOTBET")),
+        CrashGameEntry("CASH_GALAXY", "Cash Galaxy", "Cash Galaxy", "Classic", CATEGORY_AVIATION_SPACE, setOf("ILOTBET")),
+
+        // Chicken & Animal
+        CrashGameEntry("CHICKEN_RUNNER", "Chicken Runner", "Chicken Runner", "Action", CATEGORY_CHICKEN_ANIMAL, setOf("ILOTBET")),
+        CrashGameEntry("CASH_RABBIT", "Cash Rabbit", "Cash Rabbit", "Action", CATEGORY_CHICKEN_ANIMAL, setOf("ILOTBET")),
+        CrashGameEntry("QUACKINATOR", "Quackinator", "Quackinator", "Deluxe", CATEGORY_CHICKEN_ANIMAL, setOf("ILOTBET")),
+        CrashGameEntry("UNHOOKED", "Unhooked!", "Unhooked!", "Deluxe", CATEGORY_CHICKEN_ANIMAL, setOf("ILOTBET")),
+
+        // Action & Robbery
+        CrashGameEntry("CASH_BANDITS", "Cash Bandits", "Cash Bandits", "Featured", CATEGORY_ACTION_ROBBERY, setOf("ILOTBET")),
+        CrashGameEntry("BEAT_BANK", "Beat Bank", "Beat Bank", "Deluxe", CATEGORY_ACTION_ROBBERY, setOf("ILOTBET")),
+        CrashGameEntry("IRON_FRONT_CRX", "Iron Front CRX", "Iron Front CRX", "Action", CATEGORY_ACTION_ROBBERY, setOf("ILOTBET")),
+        CrashGameEntry("AFRO_HERO", "Afro Hero", "Afro Hero", "Featured", CATEGORY_ACTION_ROBBERY, setOf("ILOTBET")),
+
+        // Sports & Specialty
+        CrashGameEntry("CASH_GOAL", "Cash Goal", "Cash Goal", "Featured", CATEGORY_SPORTS_SPECIALTY, setOf("ILOTBET")),
+        CrashGameEntry("PENALTY_FROM_THE_STREETS", "Penalty from the Streets", "Penalty from the Streets", "Action", CATEGORY_SPORTS_SPECIALTY, setOf("ILOTBET")),
+        CrashGameEntry("ASCOT_GOLD", "Ascot Gold", "Ascot Gold", "Classic", CATEGORY_SPORTS_SPECIALTY, setOf("ILOTBET")),
+        CrashGameEntry("GOLD_CRAFT", "Gold Craft", "Gold Craft", "Deluxe", CATEGORY_SPORTS_SPECIALTY, setOf("ILOTBET")),
+        CrashGameEntry("BEST_STOCKS", "Best Stocks", "Best Stocks", "Deluxe", CATEGORY_SPORTS_SPECIALTY, setOf("ILOTBET"))
     )
 
-    private val ALL_KNOWN_CRASH_GAMES: List<CrashGameEntry> =
-        FOOTBALL_COM_CRASH_GAMES + UNIVERSAL_EXTRA_CRASH_GAMES
+    private val UNIVERSAL_EXTRA_CRASH_GAMES: List<CrashGameEntry> = listOf(
+        CrashGameEntry("JETX", "JetX", "JetX", "Classic", CATEGORY_AVIATION_SPACE, setOf("SPORTYBET", "BET9JA", "BC_GAME")),
+        CrashGameEntry("SPACE_XY", "Space XY", "Space XY", "Classic", CATEGORY_AVIATION_SPACE, setOf("SPORTYBET", "BET9JA", "BC_GAME"))
+    )
+
+    /**
+     * All 22 iLotBet Casino > Crash games (shared + exclusive), ordered by category/popularity.
+     */
+    val ILOTBET_CRASH_GAMES: List<CrashGameEntry> =
+        (ILOTBET_EXCLUSIVE_CRASH_GAMES + FOOTBALL_COM_CRASH_GAMES.filter { "ILOTBET" in it.providers })
+            .distinctBy { it.gameId }
+            .sortedWith(compareBy({ ALL_CATEGORIES.indexOf(it.category).takeIf { i -> i >= 0 } ?: 99 }, { it.displayName }))
+
+    val ALL_KNOWN_CRASH_GAMES: List<CrashGameEntry> =
+        (FOOTBALL_COM_CRASH_GAMES + ILOTBET_EXCLUSIVE_CRASH_GAMES + UNIVERSAL_EXTRA_CRASH_GAMES)
+            .distinctBy { it.gameId }
 
     private val catalogById: Map<String, CrashGameEntry> =
         ALL_KNOWN_CRASH_GAMES.associateBy { it.gameId }
@@ -252,6 +313,30 @@ object ProviderPlaybookRegistry {
         gamesLobbyUrl = "https://casino.bet9ja.com/"
     )
 
+    private val ilotBetPlaybook = ProviderPlaybook(
+        providerId = "ILOTBET",
+        displayName = "iLotBet",
+        environmentBadge = "iLotBet • Casino / Crash Playbook",
+        supportsSearchFlow = true,
+        supportsCategoryMenu = true,
+        orderedStrategies = listOf(
+            LobbyNavStrategy.DOM_NAVIGATOR,
+            LobbyNavStrategy.CALIBRATED_DIRECT_SPOT,
+            LobbyNavStrategy.CALIBRATED_SEARCH_FIRST_RESULT,
+            LobbyNavStrategy.GEMINI_VISION
+        ),
+        recommendedCalibrationTargets = listOf(
+            "BEST_AVIATOR",
+            "AVIATOR",
+            "AERO",
+            "CRASH_X",
+            "SPACEMAN",
+            ANCHOR_CRASH_MENU
+        ),
+        gamesLobbyUrl = "https://www.ilotbet.com/casino",
+        searchSettleMs = 2_000L
+    )
+
     /**
      * Resolves the active navigation playbook using the live URL host first (so TerBet always
      * adapts to the actual site loaded in GeckoView), falling back to [providerId], and applying
@@ -269,9 +354,11 @@ object ProviderPlaybookRegistry {
             urlLower.contains("football.com") -> footballComPlaybook
             urlLower.contains("sportybet.com") -> sportyBetPlaybook
             urlLower.contains("bet9ja.com") -> bet9jaPlaybook
+            urlLower.contains("ilotbet.com") || urlLower.contains("ilot.ng") -> ilotBetPlaybook
             idUpper == "FOOTBALL_COM" -> footballComPlaybook
             idUpper == "SPORTYBET" -> sportyBetPlaybook
             idUpper == "BET9JA" -> bet9jaPlaybook
+            idUpper == "ILOTBET" -> ilotBetPlaybook
             else -> {
                 val cleanName = providerId
                     .removePrefix("CUSTOM_")
@@ -417,11 +504,17 @@ object ProviderPlaybookRegistry {
             catalogById[id] ?: CrashGameEntry(id, resolveDisplayName(id), resolveExactSearchQuery(id), "Featured")
         }
         val recommendedSet = recommendedEntries.map { it.gameId }.toSet()
-        return recommendedEntries + ALL_KNOWN_CRASH_GAMES.filterNot { it.gameId in recommendedSet }
+        val providerCatalog = when (playbook.providerId) {
+            "ILOTBET" -> ILOTBET_CRASH_GAMES + ALL_KNOWN_CRASH_GAMES.filterNot { "ILOTBET" in it.providers }
+            "FOOTBALL_COM" -> FOOTBALL_COM_CRASH_GAMES + ALL_KNOWN_CRASH_GAMES.filterNot { "FOOTBALL_COM" in it.providers }
+            else -> ALL_KNOWN_CRASH_GAMES
+        }
+        return recommendedEntries + providerCatalog.filterNot { it.gameId in recommendedSet }
     }
 
     /**
      * Automatically identifies a crash game from a live iframe URL, page URL, or DOM header title.
+     * Checks specific/longer names (e.g. "Best Aviator") BEFORE generic tokens like "aviator" or "spribe".
      * Returns null when the signals only describe a generic sportsbook lobby page.
      */
     fun detectCrashGameFromHints(
@@ -429,11 +522,11 @@ object ProviderPlaybookRegistry {
         pageUrl: String? = null,
         domTitle: String? = null
     ): CrashGameEntry? {
-        // 1. Direct DOM title match (e.g. header bar displaying "Aviator" or "Super Hero")
+        // 1. Direct DOM title match (e.g. header bar displaying "Best Aviator", "Aviator", or "Super Hero")
         val cleanTitle = domTitle?.trim().orEmpty()
         if (cleanTitle.isNotEmpty() && !isGenericLobbyTitle(cleanTitle)) {
             findGame(cleanTitle)?.let { return it }
-            // Check exact word containment against catalog names (longest names first to avoid "Rush" matching "Deep Rush")
+            // Check exact word containment against catalog names (longest names first to avoid "Aviator" matching "Best Aviator")
             val lowerTitle = cleanTitle.lowercase()
             sortedCatalogByNameLength.firstOrNull { entry ->
                 lowerTitle == entry.displayName.lowercase() ||
@@ -446,7 +539,28 @@ object ProviderPlaybookRegistry {
             .joinToString(" ")
             .lowercase()
         if (combinedUrl.isNotBlank()) {
-            // Spribe Aviator special host/path token
+            val normalizedUrl = combinedUrl.replace(Regex("[^a-z0-9]+"), " ")
+            val compactUrl = combinedUrl.replace(Regex("[^a-z0-9]+"), "")
+            // Check explicit specific compound game names first so "best-aviator" never collapses to "aviator"
+            if (compactUrl.contains("bestaviator") || normalizedUrl.contains("best aviator")) {
+                return catalogById["BEST_AVIATOR"]
+            }
+            if (compactUrl.contains("skyrocketcrash") || normalizedUrl.contains("skyrocket crash")) {
+                return catalogById["SKYROCKET_CRASH"]
+            }
+            if (compactUrl.contains("penaltyfromthestreets") || normalizedUrl.contains("penalty from the streets")) {
+                return catalogById["PENALTY_FROM_THE_STREETS"]
+            }
+            sortedCatalogByNameLength.firstOrNull { entry ->
+                val slugSpaces = entry.displayName.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+                val slugCompact = slugSpaces.replace(" ", "")
+                slugCompact.length >= 4 && (
+                    Regex("\\b${Regex.escape(slugSpaces)}\\b").containsMatchIn(normalizedUrl) ||
+                        compactUrl.contains(slugCompact)
+                    )
+            }?.let { return it }
+
+            // Generic engine/provider fallback tokens
             if (combinedUrl.contains("spribe") || combinedUrl.contains("aviator")) {
                 return catalogById["AVIATOR"]
             }
@@ -456,16 +570,6 @@ object ProviderPlaybookRegistry {
             if (combinedUrl.contains("spacexy") || combinedUrl.contains("space-xy") || combinedUrl.contains("bgaming")) {
                 return catalogById["SPACE_XY"]
             }
-            val normalizedUrl = combinedUrl.replace(Regex("[^a-z0-9]+"), " ")
-            val compactUrl = combinedUrl.replace(Regex("[^a-z0-9]+"), "")
-            sortedCatalogByNameLength.firstOrNull { entry ->
-                val slugSpaces = entry.displayName.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
-                val slugCompact = slugSpaces.replace(" ", "")
-                slugCompact.length >= 4 && (
-                    Regex("\\b${Regex.escape(slugSpaces)}\\b").containsMatchIn(normalizedUrl) ||
-                        compactUrl.contains(slugCompact)
-                    )
-            }?.let { return it }
         }
 
         return null
@@ -479,7 +583,8 @@ object ProviderPlaybookRegistry {
         val lower = raw.trim().lowercase()
         return lower in setOf(
             "football.com", "football.com lobby", "sportybet", "sportybet lobby",
-            "bet9ja", "bet9ja lobby", "lobby", "games", "all games", "crash", "casino", "home"
+            "bet9ja", "bet9ja lobby", "ilotbet", "ilotbet lobby",
+            "lobby", "games", "all games", "crash", "casino", "home"
         ) || lower.endsWith(" lobby")
     }
 
