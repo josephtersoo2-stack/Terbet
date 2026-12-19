@@ -470,7 +470,7 @@
    */
   function detectActiveGameTitle() {
     const href = (window.location.href || "").toLowerCase();
-    const urlHints = [
+    const specificUrlHints = [
       ["best-aviator", "Best Aviator"],
       ["best_aviator", "Best Aviator"],
       ["bestaviator", "Best Aviator"],
@@ -526,17 +526,41 @@
       ["high-flyer", "High Flyer"],
       ["bigbasscrash", "Big Bass Crash"],
       ["big-bass-crash", "Big Bass Crash"],
-      ["aero", "Aero"],
-      ["aviator", "Aviator"],
-      ["spribe", "Aviator"]
+      ["aero", "Aero"]
     ];
-    for (const [needle, label] of urlHints) {
+    for (const [needle, label] of specificUrlHints) {
       if (href.includes(needle)) return label;
     }
 
-    // Check top-bar title or game logo text (checking specific compound names first)
+    // Check visible DOM header/logo text BEFORE generic URL substrings like "aviator" / "spribe"
+    // so pages whose iframe URL contains "aviator" still display "Best Aviator" accurately.
+    let domFallbackTitle = null;
     try {
-      const genericTitles = /^(football\.com|sportybet|bet9ja|ilotbet|games|lobby|home|casino|crash|all games|login|deposit|menu)$/i;
+      const genericTitles = /^(football\.com|sportybet|bet9ja|ilotbet|bc\.game|games|lobby|home|casino|crash|all games|login|deposit|menu)$/i;
+      const domCompoundMatches = [
+        ["best aviator", "Best Aviator"],
+        ["skyrocket crash", "Skyrocket Crash"],
+        ["penalty from the streets", "Penalty from the Streets"],
+        ["pilot chicken", "Pilot Chicken"],
+        ["chicken runner", "Chicken Runner"],
+        ["cash bandits", "Cash Bandits"],
+        ["cash rabbit", "Cash Rabbit"],
+        ["cash galaxy", "Cash Galaxy"],
+        ["cash goal", "Cash Goal"],
+        ["afro hero", "Afro Hero"],
+        ["iron front", "Iron Front CRX"],
+        ["beat bank", "Beat Bank"],
+        ["best stocks", "Best Stocks"],
+        ["ascot gold", "Ascot Gold"],
+        ["gold craft", "Gold Craft"],
+        ["space xy", "Space XY"],
+        ["crash x", "Crash X"],
+        ["big bass crash", "Big Bass Crash"],
+        ["high flyer", "High Flyer"],
+        ["super hero", "Super Hero"],
+        ["super jet", "Super Jet"],
+        ["skyward deluxe", "Skyward Deluxe"]
+      ];
       const titleNodes = document.querySelectorAll(
         "app-header [class*='logo'], [class*='game-title'], [class*='game-name'], [class*='header-title'], " +
         "header h1, header h2, [class*='nav-title'], [class*='top-bar'] span, [class*='topbar'] span, [class*='logo']"
@@ -546,15 +570,29 @@
         const rect = el.getBoundingClientRect();
         if (rect.top < -5 || rect.top > 120 || rect.height > 64) continue;
         const raw = (el.textContent || el.getAttribute("alt") || "").replace(/\s+/g, " ").trim();
-        if (raw.length >= 3 && raw.length <= 32 && !/\d{2,}|NGN|₦|USD|x$/i.test(raw) && !genericTitles.test(raw)) {
-          return raw;
+        if (raw.length < 3 || raw.length > 40) continue;
+        const lower = raw.toLowerCase();
+        for (const [needle, label] of domCompoundMatches) {
+          if (lower.includes(needle)) return label;
+        }
+        if (!domFallbackTitle && raw.length <= 32 && !/\d{2,}|NGN|₦|USD|x$/i.test(raw) && !genericTitles.test(raw)) {
+          domFallbackTitle = raw;
         }
       }
       const docTitle = (document.title || "").split(/[|\-–—]/)[0].trim();
-      if (docTitle.length >= 3 && docTitle.length <= 32 && !genericTitles.test(docTitle) && !/football\.com|sportybet|bet9ja|ilotbet/i.test(docTitle)) {
-        return docTitle;
+      const docLower = docTitle.toLowerCase();
+      for (const [needle, label] of domCompoundMatches) {
+        if (docLower.includes(needle)) return label;
+      }
+      if (!domFallbackTitle && docTitle.length >= 3 && docTitle.length <= 32 && !genericTitles.test(docTitle) && !/football\.com|sportybet|bet9ja|ilotbet|bc\.game/i.test(docTitle)) {
+        domFallbackTitle = docTitle;
       }
     } catch (_) {}
+
+    if (domFallbackTitle) return domFallbackTitle;
+
+    // Generic fallback URL hints checked only after DOM compound title inspection
+    if (href.includes("aviator") || href.includes("spribe")) return "Aviator";
     return null;
   }
 
@@ -843,6 +881,34 @@
   }
 
   /**
+   * Detects anti-idle / abnormal game popups (e.g., iLotBet "The game appears abnormal, please click OK to exit the game!").
+   * Returns a concise alert string when visible, or null otherwise.
+   */
+  function detectAbnormalGameOverlay() {
+    try {
+      const nodes = document.querySelectorAll("div, p, span, h2, h3");
+      let checked = 0;
+      for (const el of nodes) {
+        if (checked++ > 450) break;
+        if (!isElementVisible(el)) continue;
+        if (el.children && el.children.length > 3) continue;
+        const raw = (el.textContent || "").replace(/\s+/g, " ").trim();
+        if (!raw || raw.length > 140) continue;
+        const lower = raw.toLowerCase();
+        if (
+          lower.includes("game appears abnormal") ||
+          lower.includes("please click ok to exit") ||
+          lower.includes("abnormal, please") ||
+          lower.includes("session has expired")
+        ) {
+          return raw;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /**
    * Finds ONLY the live stage/flying multiplier element — strictly excluding history strip pills
    * and bet tables so a static historical pill (e.g. 8.24x) can NEVER pin the phase to RUNNING!
    */
@@ -967,6 +1033,8 @@
     }
 
     const isReconnecting = inGame ? detectConnectionOverlay() : false;
+    const gameAlertMessage = inGame ? detectAbnormalGameOverlay() : null;
+    const isAbnormalGame = Boolean(gameAlertMessage);
     const phase = inGame ? detectPhase(multEl, multVal) : "IDLE";
     const reportedMult =
       phase === "CRASHED" && syntheticCrashValue !== null
@@ -991,10 +1059,12 @@
       betPanelReady: panelReady,
       detectedGameTitle: gameTitle,
       isReconnecting: isReconnecting,
+      isAbnormalGame: isAbnormalGame,
+      gameAlertMessage: gameAlertMessage,
       timestamp: now
     };
 
-    const hash = `${snapshot.detectedGame}|${snapshot.betPanelReady}|${snapshot.isReconnecting}|${snapshot.detectedGameTitle || ""}|${snapshot.phase}|${snapshot.multiplier}|${snapshot.balance}|${history.slice(0, 5).join(",")}`;
+    const hash = `${snapshot.detectedGame}|${snapshot.betPanelReady}|${snapshot.isReconnecting}|${snapshot.isAbnormalGame}|${snapshot.detectedGameTitle || ""}|${snapshot.phase}|${snapshot.multiplier}|${snapshot.balance}|${history.slice(0, 5).join(",")}`;
     if (!force && hash === lastStateHash) return;
 
     lastStateHash = hash;
@@ -1971,6 +2041,19 @@
     return { ok: false, actual: lastActual };
   }
 
+  function panelHasBetControls(el) {
+    if (!el || !el.querySelectorAll) return false;
+    if (el.querySelector("input")) return true;
+    const btns = el.querySelectorAll("button, [role='tab'], [role='button']");
+    for (const b of btns) {
+      const t = (b.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (t === "bet" || t === "auto" || t.startsWith("bet ") || t.includes("cash out")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function resolveBetPanelContainer(panel) {
     const selectors = [
       "app-bet-control",
@@ -1981,19 +2064,38 @@
       "[class*='bet-box']",
       "[class*='betting-panel']"
     ];
+    const uniqueCandidates = new Set();
     for (const sel of selectors) {
       try {
-        const nodes = Array.from(document.querySelectorAll(sel)).filter((n) => {
-          if (!isElementVisible(n)) return false;
+        const nodes = document.querySelectorAll(sel);
+        for (const n of nodes) {
+          if (!isElementVisible(n)) continue;
           const r = n.getBoundingClientRect();
-          return r.width >= 180 && r.height >= 90;
-        });
-        if (nodes.length > 0) {
-          const idx = Math.min(Math.max(0, (panel || 1) - 1), nodes.length - 1);
-          return nodes[idx];
+          if (r.width < 180 || r.height < 90) continue;
+          if (!panelHasBetControls(n)) continue;
+          uniqueCandidates.add(n);
         }
       } catch (_) {}
     }
+
+    if (uniqueCandidates.size > 0) {
+      const allList = Array.from(uniqueCandidates);
+      // Drop outer wrapper containers that contain another matching panel card
+      const innermost = allList.filter((node) =>
+        !allList.some((other) => other !== node && node.contains(other))
+      );
+      const chosenPool = innermost.length > 0 ? innermost : allList;
+      // Sort strictly by visual screen position: top-to-bottom, then left-to-right
+      chosenPool.sort((a, b) => {
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        if (Math.abs(ra.top - rb.top) > 12) return ra.top - rb.top;
+        return ra.left - rb.left;
+      });
+      const idx = Math.min(Math.max(0, (panel || 1) - 1), chosenPool.length - 1);
+      return chosenPool[idx];
+    }
+
     // Fallback: climb from the panel's bet button to a reasonable card container
     const betBtn = findBetButtonHeuristic(panel);
     if (betBtn) {
@@ -3400,26 +3502,78 @@
     document.addEventListener("keydown", recordUserActivity, { capture: true, passive: true });
   }
 
+  function findSafeScrollTarget() {
+    try {
+      const se = document.scrollingElement || document.documentElement;
+      if (se && se.scrollHeight > se.clientHeight + 24) {
+        return { kind: "window", el: window, initialTop: window.scrollY || se.scrollTop || 0, maxTop: se.scrollHeight - se.clientHeight };
+      }
+      const candidates = document.querySelectorAll("main, [class*='scroll'], [class*='content'], [class*='game-wrap'], [class*='container'], body");
+      let best = null;
+      for (const el of candidates) {
+        if (!isElementVisible(el)) continue;
+        if (el.scrollHeight <= el.clientHeight + 24) continue;
+        if (el.closest("input, select, textarea, [role='dialog']")) continue;
+        const r = el.getBoundingClientRect();
+        if (r.height < 180 || r.width < 180) continue;
+        if (!best || el.scrollHeight > best.scrollHeight) best = el;
+      }
+      if (best) {
+        return { kind: "element", el: best, initialTop: best.scrollTop || 0, maxTop: best.scrollHeight - best.clientHeight };
+      }
+    } catch (_) {}
+    return null;
+  }
+
   function runUniversalKeepAliveIfIdle() {
     if (document.hidden) return;
     const inGame = detectedGame || isCrashGameFrame();
     if (!inGame) return;
     const now = Date.now();
-    // Pause keep-alive while the user is actively interacting or on a login screen
-    if (now - lastRealUserTouchTs < 15000) return;
+    // Pause keep-alive while the user is actively interacting, on a login screen, or when an alert modal is shown
+    if (now - lastRealUserTouchTs < 18000) return;
     if (now - lastKeepAliveTs < nextKeepAliveDelayMs) return;
+    if (detectAbnormalGameOverlay() || detectConnectionOverlay()) return;
     try {
       const loginFields = findVisibleLoginFields(null);
       if (loginFields && loginFields.passwordInput) return;
     } catch (_) {}
 
     lastKeepAliveTs = now;
-    nextKeepAliveDelayMs = 18000 + Math.floor(Math.random() * 6500);
+    nextKeepAliveDelayMs = 22000 + Math.floor(Math.random() * 8000);
 
     try {
+      // 1. Safe gentle scroll-and-return (zero .focus(), zero input edits, zero keyboard popup)
+      const scrollTarget = findSafeScrollTarget();
+      if (scrollTarget) {
+        const delta = 18 + Math.floor(Math.random() * 9); // 18..26px
+        const initialTop = scrollTarget.initialTop;
+        const nextTop = initialTop + delta <= scrollTarget.maxTop
+          ? initialTop + delta
+          : Math.max(0, initialTop - delta);
+        if (Math.abs(nextTop - initialTop) >= 4) {
+          if (scrollTarget.kind === "window") {
+            window.scrollTo({ top: nextTop, behavior: "smooth" });
+            setTimeout(() => {
+              if (Date.now() - lastRealUserTouchTs >= 1000) {
+                window.scrollTo({ top: initialTop, behavior: "smooth" });
+              }
+            }, 520);
+          } else {
+            const container = scrollTarget.el;
+            container.scrollTo({ top: nextTop, behavior: "smooth" });
+            setTimeout(() => {
+              if (Date.now() - lastRealUserTouchTs >= 1000) {
+                container.scrollTo({ top: initialTop, behavior: "smooth" });
+              }
+            }, 520);
+          }
+        }
+      }
+
+      // 2. Subtle passive pointer/mouse move on a neutral non-interactive stage point (NO TouchEvent!)
       const vw = window.innerWidth || 360;
       const vh = window.innerHeight || 720;
-      // Pick a safe neutral stage/margin point away from headers, history pills, and bet buttons
       const candidates = [
         [Math.round(vw * 0.12), Math.round(vh * 0.30)],
         [Math.round(vw * 0.88), Math.round(vh * 0.30)],
@@ -3453,18 +3607,6 @@
       const moveOpts = { bubbles: true, cancelable: false, view: window, clientX: jitterX, clientY: jitterY };
       target.dispatchEvent(new PointerEvent("pointermove", moveOpts));
       target.dispatchEvent(new MouseEvent("mousemove", moveOpts));
-      if (typeof Touch === "function" && typeof TouchEvent === "function") {
-        const touch = new Touch({
-          identifier: now % 100000,
-          target: target,
-          clientX: jitterX,
-          clientY: jitterY,
-          pageX: jitterX,
-          pageY: jitterY
-        });
-        target.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, cancelable: true, touches: [touch], targetTouches: [touch], changedTouches: [touch] }));
-        target.dispatchEvent(new TouchEvent("touchend", { bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [touch] }));
-      }
     } catch (_) {}
   }
 

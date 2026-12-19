@@ -2177,6 +2177,36 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         _syncFeedback.value = "Auto UI Setup targets: $summary"
     }
 
+    fun clearBrowserCache() {
+        container.geckoRuntimeProvider.clearBrowserCache { ok ->
+            _syncFeedback.value = if (ok) {
+                "Browser cache cleared (logins preserved)"
+            } else {
+                "Could not clear browser cache — try reloading"
+            }
+        }
+    }
+
+    fun setAutoSwitchToActiveGameEnabled(enabled: Boolean) = viewModelScope.launch {
+        container.preferencesRepository.setAutoSwitchToActiveGameEnabled(enabled)
+        _syncFeedback.value = if (enabled) {
+            "Auto-switch to active game enabled"
+        } else {
+            "Auto-switch to active game disabled"
+        }
+    }
+
+    fun setAutoSwitchIdleSeconds(seconds: Int) = viewModelScope.launch {
+        container.preferencesRepository.setAutoSwitchIdleSeconds(seconds)
+        _syncFeedback.value = "Auto-switch idle timer set to ${seconds}s"
+    }
+
+    fun setAutoSwitchTargetTabId(tabId: String) = viewModelScope.launch {
+        container.preferencesRepository.setAutoSwitchTargetTabId(tabId)
+        val label = uiState.value.tabs.firstOrNull { it.tabId == tabId }?.title ?: "Active game"
+        _syncFeedback.value = "Auto-switch target set to $label"
+    }
+
     fun setProviderNavOrder(providerId: String, strategies: List<LobbyNavStrategy>) = viewModelScope.launch {
         container.preferencesRepository.setProviderNavOrder(providerId, strategies)
         val preview = strategies.joinToString(" → ") { it.shortLabel }

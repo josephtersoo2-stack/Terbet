@@ -79,6 +79,7 @@ data class ProviderPlaybook(
             "SPORTYBET" -> live.contains("sportybet.com") && live.contains("/games")
             "ILOTBET" -> (live.contains("ilotbet.com") || live.contains("ilot.ng")) &&
                 (live.contains("/casino") || live.contains("/games") || live.contains("/crash"))
+            "BC_GAME" -> live.contains("bc.game") && live.contains("/game/crash")
             else -> live.startsWith(target.substringBefore("?"))
         }
     }
@@ -337,6 +338,26 @@ object ProviderPlaybookRegistry {
         searchSettleMs = 2_000L
     )
 
+    private val bcGamePlaybook = ProviderPlaybook(
+        providerId = "BC_GAME",
+        displayName = "BC.Game",
+        environmentBadge = "BC.Game • Crash Direct Playbook",
+        supportsSearchFlow = false,
+        supportsCategoryMenu = false,
+        orderedStrategies = listOf(
+            LobbyNavStrategy.CALIBRATED_DIRECT_SPOT,
+            LobbyNavStrategy.DOM_NAVIGATOR,
+            LobbyNavStrategy.GEMINI_VISION
+        ),
+        recommendedCalibrationTargets = listOf(
+            "CRASH",
+            "AVIATOR",
+            "SPACE_XY"
+        ),
+        gamesLobbyUrl = "https://bc.game/game/crash",
+        searchSettleMs = 1_800L
+    )
+
     /**
      * Resolves the active navigation playbook using the live URL host first (so TerBet always
      * adapts to the actual site loaded in GeckoView), falling back to [providerId], and applying
@@ -355,10 +376,12 @@ object ProviderPlaybookRegistry {
             urlLower.contains("sportybet.com") -> sportyBetPlaybook
             urlLower.contains("bet9ja.com") -> bet9jaPlaybook
             urlLower.contains("ilotbet.com") || urlLower.contains("ilot.ng") -> ilotBetPlaybook
+            urlLower.contains("bc.game") -> bcGamePlaybook
             idUpper == "FOOTBALL_COM" -> footballComPlaybook
             idUpper == "SPORTYBET" -> sportyBetPlaybook
             idUpper == "BET9JA" -> bet9jaPlaybook
             idUpper == "ILOTBET" -> ilotBetPlaybook
+            idUpper == "BC_GAME" -> bcGamePlaybook
             else -> {
                 val cleanName = providerId
                     .removePrefix("CUSTOM_")

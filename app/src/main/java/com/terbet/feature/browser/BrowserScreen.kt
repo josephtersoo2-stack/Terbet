@@ -1,5 +1,6 @@
 package com.terbet.feature.browser
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -40,6 +41,8 @@ import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Key
@@ -59,16 +62,19 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -123,6 +129,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowserScreen(
     state: TerBetUiState,
@@ -174,6 +181,8 @@ fun BrowserScreen(
     onCancelMission: () -> Unit = {},
     onDismissMissionBanner: () -> Unit = {},
     isBrowserVisible: Boolean = true,
+    focusMode: Boolean = false,
+    onToggleFocusMode: () -> Unit = {},
     onRecoverLobby: () -> Unit = {},
     onOpenSavedLogins: () -> Unit = {},
     onDismissSavedLogins: () -> Unit = {},
@@ -230,9 +239,16 @@ fun BrowserScreen(
     var showCrashRosterDialog by remember { mutableStateOf(false) }
     var showNavOrderDialog by remember { mutableStateOf(false) }
     var showFleetSettingsSheet by remember { mutableStateOf(false) }
+    var showToolsSheet by remember { mutableStateOf(false) }
+    var showTabSwitcherMenu by remember { mutableStateOf(false) }
+    var dismissedAbnormalAlertForMsg by remember(activeTab?.tabId) { mutableStateOf<String?>(null) }
     var liveTabControlTargetId by remember { mutableStateOf<String?>(null) }
     val providerCalibrations = remember(state.calibratedFingerprints, activeProviderId) {
         state.calibratedFingerprints.filter { it.providerId.equals(activeProviderId, ignoreCase = true) }
+    }
+
+    BackHandler(enabled = focusMode && isBrowserVisible) {
+        onToggleFocusMode()
     }
 
     LaunchedEffect(displayUrl, isUrlEditing) {
@@ -297,61 +313,9 @@ fun BrowserScreen(
     var localBrowserError by remember(activeTab?.tabId, state.browserRetryNonce) { mutableStateOf<String?>(null) }
     val activeBrowserError = state.browserRuntimeError ?: localBrowserError
 
-    // Universal subtle non-bet keep-alive tap on neutral edge margin so sites like iLotBet don't disconnect on idle
-    LaunchedEffect(
-        isBrowserVisible,
-        activeTab?.tabId,
-        iframeAttached,
-        telemetry.isReconnecting,
-        showSpatialCalibrator,
-        state.showSavedLoginsPicker,
-        state.pendingSaveLogin,
-        state.lockState,
-        activeBrowserError
-    ) {
-        if (!isBrowserVisible || !iframeAttached || activeTab == null || activeBrowserError != null) {
-            return@LaunchedEffect
-        }
-        if (showSpatialCalibrator || state.showSavedLoginsPicker || state.pendingSaveLogin != null || state.lockState != com.terbet.core.security.LockState.UNLOCKED) {
-            return@LaunchedEffect
-        }
-        var toggleSide = false
-        while (true) {
-            val waitMs = if (telemetry.isReconnecting) 6_000L else (26_000L + (kotlin.random.Random.nextLong(0, 7_000L)))
-            kotlinx.coroutines.delay(waitMs)
-            val now = System.currentTimeMillis()
-            if (!telemetry.isReconnecting && now - lastRealUserTouchAtMs.value < 22_000L) continue
-            val view = geckoViewHolder.value ?: continue
-            if (view.width < 120 || view.height < 200 || !view.isShown) continue
-            // Neutral left/right upper margin away from wallet header, history pills, dialogs, and bet panels
-            val tapX = if (toggleSide) view.width * 0.94f else view.width * 0.06f
-            val tapY = view.height * 0.30f
-            toggleSide = !toggleSide
-            runCatching {
-                val downTime = android.os.SystemClock.uptimeMillis()
-                val down = android.view.MotionEvent.obtain(
-                    downTime,
-                    downTime,
-                    android.view.MotionEvent.ACTION_DOWN,
-                    tapX,
-                    tapY,
-                    0
-                )
-                val up = android.view.MotionEvent.obtain(
-                    downTime,
-                    downTime + 45L,
-                    android.view.MotionEvent.ACTION_UP,
-                    tapX,
-                    tapY,
-                    0
-                )
-                view.dispatchTouchEvent(down)
-                view.dispatchTouchEvent(up)
-                down.recycle()
-                up.recycle()
-            }
-        }
-    }
+    // Keep-alive is handled safely inside content_script.js using gentle scroll-and-return
+    // plus passive pointermove (no synthetic TouchEvent or native MotionEvent tapping) so
+    // anti-tamper overlays like iLotBet "The game appears abnormal" are never triggered.
 
     LaunchedEffect(isBrowserVisible, activeTab?.tabId, state.browserRetryNonce, activeBrowserError) {
         val tab = activeTab ?: return@LaunchedEffect
@@ -401,64 +365,37 @@ fun BrowserScreen(
             .background(MaterialTheme.colorScheme.background)
             .then(if (!isBrowserVisible) Modifier.clearAndSetSemantics {} else Modifier)
     ) {
-        // 1. Same-Provider Multi-Game Tab Strip (strictly scoped to the active sportsbook)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            StatusPill(
-                text = activeSite?.displayName ?: activeProviderId,
-                tone = PillTone.EMERALD,
-                modifier = Modifier.testTag("browser_active_provider_badge")
-            )
-            StatusPill(
-                text = when {
-                    telemetry.isReconnecting -> "RECONNECTING"
-                    iframeAttached -> "IFRAME OK"
-                    state.extensionConnected -> "BRIDGE OK"
-                    else -> "LOADING"
-                },
-                tone = when {
-                    telemetry.isReconnecting -> PillTone.AMBER
-                    iframeAttached -> PillTone.EMERALD
-                    state.extensionConnected -> PillTone.AMBER
-                    else -> PillTone.NEUTRAL
-                }
-            )
-
-            providerTabs.forEach { tab ->
-                val isSelected = tab.tabId == activeTab?.tabId
-                val rt = state.runtimeStates.firstOrNull { it.tabId == tab.tabId }
-                val tabTel = state.tabTelemetry[tab.tabId]
-                val dotColor = when {
-                    rt?.isRunning == 1 -> ext.profitEmerald
-                    tabTel?.iframeConnected == true || !tab.iframeUrl.isNullOrBlank() -> ext.warningAmber
-                    else -> ext.textSecondary
-                }
-                val isLobbyTab = tab.gameId.equals("LOBBY", ignoreCase = true)
+        // 1. Single Slim Compact Header Row (frees 75-85% of viewport for live gameplay!)
+        if (!focusMode) {
+            val statusDotColor = when {
+                telemetry.isAbnormalGame -> ext.dangerCrimson
+                telemetry.isReconnecting -> ext.warningAmber
+                iframeAttached -> ext.profitEmerald
+                state.extensionConnected -> ext.warningAmber
+                else -> ext.textSecondary
+            }
+            val activeIsLobby = activeTab?.gameId?.equals("LOBBY", ignoreCase = true) == true
+            val activeTitleLabel = when {
+                activeTab == null -> "No Tab"
+                activeIsLobby -> "${activeTab.title} • Pick"
+                else -> activeTab.title
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.background)
+                    .padding(start = 8.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = if (isSelected) MaterialTheme.colorScheme.surface else Color.Transparent,
-                    border = BorderStroke(
-                        1.dp,
-                        if (isSelected) ext.profitEmerald.copy(alpha = 0.6f) else ext.borderSubtle
-                    ),
-                    modifier = Modifier
-                        .clickable {
-                            if (isSelected) {
-                                showActiveGamePickerDialog = true
-                            } else {
-                                onSelectTab(tab.tabId)
-                            }
-                        }
-                        .testTag("browser_tab_${tab.tabId}")
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, statusDotColor.copy(alpha = 0.5f)),
+                    modifier = Modifier.testTag("browser_active_provider_badge")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
@@ -466,247 +403,11 @@ fun BrowserScreen(
                             modifier = Modifier
                                 .size(7.dp)
                                 .clip(CircleShape)
-                                .background(dotColor)
+                                .background(statusDotColor)
                         )
                         Text(
-                            text = if (isSelected && isLobbyTab) "${tab.title} • Pick Game" else tab.title,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (isSelected) ext.textPrimary else ext.textSecondary,
-                            maxLines = 1
-                        )
-                        if (isSelected) {
-                            Icon(
-                                imageVector = Icons.Filled.ExpandMore,
-                                contentDescription = "Pick active game for this tab",
-                                tint = if (isLobbyTab) ext.profitEmerald else ext.textSecondary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = "Close tab ${tab.title}",
-                            tint = ext.textSecondary,
-                            modifier = Modifier
-                                .size(16.dp)
-                                .clickable { onCloseTab(tab.tabId) }
-                        )
-                    }
-                }
-            }
-
-            IconButton(
-                onClick = { showAddGameTabDialog = true },
-                modifier = Modifier
-                    .size(40.dp)
-                    .testTag("browser_add_tab_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Add,
-                    contentDescription = "Open another game tab on ${activeSite?.displayName ?: activeProviderId}",
-                    tint = ext.textSecondary
-                )
-            }
-        }
-
-        // 2. Live HTTPS Address & Navigation Bar (expands full-width when editing so long URLs never clip)
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 2.dp),
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, if (isUrlEditing) ext.profitEmerald.copy(alpha = 0.75f) else ext.borderSubtle)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                if (!isUrlEditing) {
-                    IconButton(
-                        onClick = onGoBack,
-                        enabled = navSnapshot.canGoBack,
-                        modifier = Modifier.testTag("browser_back_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back",
-                            tint = if (navSnapshot.canGoBack) ext.textPrimary else ext.textSecondary.copy(alpha = 0.4f),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    if (navSnapshot.canGoForward) {
-                        IconButton(
-                            onClick = onGoForward,
-                            modifier = Modifier.testTag("browser_forward_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                                contentDescription = "Forward",
-                                tint = ext.textPrimary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                } else {
-                    Spacer(modifier = Modifier.width(6.dp))
-                }
-                Icon(
-                    imageVector = Icons.Filled.Lock,
-                    contentDescription = "HTTPS",
-                    tint = if (displayUrl.startsWith("https://")) ext.profitEmerald else ext.warningAmber,
-                    modifier = Modifier.size(14.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                BasicTextField(
-                    value = urlInput,
-                    onValueChange = { urlInput = it },
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = ext.textPrimary),
-                    cursorBrush = SolidColor(ext.profitEmerald),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Uri,
-                        imeAction = ImeAction.Go
-                    ),
-                    keyboardActions = KeyboardActions(
-                        onGo = {
-                            isUrlEditing = false
-                            wasUrlFocused = false
-                            focusManager.clearFocus()
-                            onNavigateUrl(urlInput.text)
-                        }
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(urlScrollState)
-                        .padding(vertical = 10.dp)
-                        .onFocusChanged { focusState ->
-                            if (focusState.isFocused && !wasUrlFocused) {
-                                urlInput = urlInput.copy(selection = TextRange(0, urlInput.text.length))
-                            }
-                            wasUrlFocused = focusState.isFocused
-                            isUrlEditing = focusState.isFocused
-                        }
-                        .testTag("browser_url_input")
-                )
-                if (isUrlEditing) {
-                    if (urlInput.text.isNotEmpty()) {
-                        IconButton(
-                            onClick = { urlInput = TextFieldValue("") },
-                            modifier = Modifier.testTag("browser_url_clear_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Clear,
-                                contentDescription = "Clear URL",
-                                tint = ext.textSecondary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                    IconButton(
-                        onClick = {
-                            urlInput = TextFieldValue(displayUrl)
-                            isUrlEditing = false
-                            wasUrlFocused = false
-                            focusManager.clearFocus()
-                        },
-                        modifier = Modifier.testTag("browser_url_cancel_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = "Cancel URL edit",
-                            tint = ext.textSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            isUrlEditing = false
-                            wasUrlFocused = false
-                            focusManager.clearFocus()
-                            onNavigateUrl(urlInput.text)
-                        },
-                        modifier = Modifier.testTag("browser_url_go_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                            contentDescription = "Open URL",
-                            tint = ext.profitEmerald,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                } else {
-                    val hasMatchingLogin = remember(state.savedLogins, displayUrl) {
-                        state.savedLogins.any { SavedLoginVault.domainsMatch(it.domain, displayUrl) }
-                    }
-                    IconButton(
-                        onClick = onOpenSavedLogins,
-                        modifier = Modifier.testTag("browser_saved_logins_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Key,
-                            contentDescription = "Saved sportsbook logins",
-                            tint = if (hasMatchingLogin) ext.profitEmerald else ext.textPrimary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            geckoViewHolder.value?.let { v -> runCatching { v.requestNewSurface() } }
-                            onReload()
-                        },
-                        modifier = Modifier.testTag("browser_reload_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Refresh,
-                            contentDescription = "Reload page",
-                            tint = ext.textPrimary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        // 2b. Dedicated Non-Wrapping Smart Tools Bar (Lobby Recovery, Auto-Find, Live Spatial Calibrator, Games)
-        if (activeTab != null) {
-            val calibratorOpen = showSpatialCalibrator
-            val savedCount = providerCalibrations.size
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(9.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, ext.borderSubtle),
-                    modifier = Modifier
-                        .clickable {
-                            geckoViewHolder.value?.let { v -> runCatching { v.requestNewSurface() } }
-                            onRecoverLobby()
-                        }
-                        .testTag("browser_recover_lobby_button")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Home,
-                            contentDescription = "Return to sportsbook games lobby",
-                            tint = ext.textPrimary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = "Lobby",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            text = activeSite?.displayName ?: activeProviderId,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                             color = ext.textPrimary,
                             maxLines = 1,
                             softWrap = false
@@ -714,176 +415,199 @@ fun BrowserScreen(
                     }
                 }
 
-                if (!iframeAttached) {
+                // Compact Tab Switcher Dropdown Pill
+                Box(modifier = Modifier.weight(1f)) {
                     Surface(
-                        shape = RoundedCornerShape(9.dp),
-                        color = ext.profitEmerald.copy(alpha = 0.16f),
-                        border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.55f)),
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, ext.borderSubtle),
                         modifier = Modifier
-                            .clickable(onClick = onLaunchVisionNavigator)
-                            .testTag("browser_vision_autofind_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.AutoAwesome,
-                                contentDescription = "Auto-Find Game Lobby",
-                                tint = ext.profitEmerald,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = "Auto-Find",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = ext.profitEmerald,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(9.dp),
-                    color = when {
-                        calibratorOpen -> ext.profitEmerald
-                        savedCount > 0 -> ext.profitEmerald.copy(alpha = 0.14f)
-                        else -> MaterialTheme.colorScheme.surface
-                    },
-                    border = BorderStroke(
-                        1.dp,
-                        when {
-                            calibratorOpen -> ext.profitEmerald
-                            savedCount > 0 -> ext.profitEmerald.copy(alpha = 0.6f)
-                            else -> ext.borderSubtle
-                        }
-                    ),
-                    modifier = Modifier
-                        .clickable {
-                            if (!showSpatialCalibrator) {
-                                calibratorOpenInGameControls = iframeAttached
-                                showSpatialCalibrator = true
-                            } else {
-                                showSpatialCalibrator = false
-                                onClearCalibrationFeedback()
+                            .fillMaxWidth()
+                            .heightIn(min = 40.dp)
+                            .minimumInteractiveComponentSize()
+                            .clickable {
+                                if (providerTabs.isNotEmpty()) {
+                                    showTabSwitcherMenu = true
+                                } else {
+                                    showAddGameTabDialog = true
+                                }
                             }
-                        }
-                        .testTag("browser_calibrate_button")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            .testTag("browser_tab_switcher_button")
                     ) {
-                        Icon(
-                            imageVector = if (savedCount > 0 && !calibratorOpen) Icons.Filled.CheckCircle else Icons.Filled.TrackChanges,
-                            contentDescription = if (calibratorOpen) "Close Spatial Calibrator" else "Open Spatial Calibrator",
-                            tint = when {
-                                calibratorOpen -> Color.White
-                                savedCount > 0 -> ext.profitEmerald
-                                else -> ext.textPrimary
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isBotRunning) ext.profitEmerald else statusDotColor)
+                                )
+                                Text(
+                                    text = activeTitleLabel,
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = ext.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Filled.ExpandMore,
+                                contentDescription = "Switch browser tab",
+                                tint = ext.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = showTabSwitcherMenu,
+                        onDismissRequest = { showTabSwitcherMenu = false }
+                    ) {
+                        providerTabs.forEach { tab ->
+                            val isSelected = tab.tabId == activeTab?.tabId
+                            val rt = state.runtimeStates.firstOrNull { it.tabId == tab.tabId }
+                            val dot = when {
+                                rt?.isRunning == 1 -> ext.profitEmerald
+                                !tab.iframeUrl.isNullOrBlank() -> ext.warningAmber
+                                else -> ext.textSecondary
+                            }
+                            DropdownMenuItem(
+                                text = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(dot)
+                                        )
+                                        Text(
+                                            text = tab.title,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (isSelected) ext.profitEmerald else ext.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                },
+                                trailingIcon = {
+                                    IconButton(
+                                        onClick = {
+                                            showTabSwitcherMenu = false
+                                            onCloseTab(tab.tabId)
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Close,
+                                            contentDescription = "Close tab ${tab.title}",
+                                            tint = ext.textSecondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    showTabSwitcherMenu = false
+                                    if (isSelected) {
+                                        showActiveGamePickerDialog = true
+                                    } else {
+                                        onSelectTab(tab.tabId)
+                                    }
+                                }
+                            )
+                        }
+                        if (activeTab != null) {
+                            DropdownMenuItem(
+                                text = { Text("Pick Active Game", color = ext.textPrimary) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.SportsEsports,
+                                        contentDescription = null,
+                                        tint = ext.profitEmerald,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                onClick = {
+                                    showTabSwitcherMenu = false
+                                    showActiveGamePickerDialog = true
+                                }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("New Tab on ${activeSite?.displayName ?: activeProviderId}", color = ext.profitEmerald) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.Add,
+                                    contentDescription = null,
+                                    tint = ext.profitEmerald,
+                                    modifier = Modifier.size(18.dp)
+                                )
                             },
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = when {
-                                calibratorOpen -> "Close Calibrator"
-                                savedCount > 0 -> "Calibrator ($savedCount)"
-                                else -> "Calibrator"
-                            },
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                            color = when {
-                                calibratorOpen -> Color.White
-                                savedCount > 0 -> ext.profitEmerald
-                                else -> ext.textPrimary
-                            },
-                            maxLines = 1,
-                            softWrap = false
+                            onClick = {
+                                showTabSwitcherMenu = false
+                                showAddGameTabDialog = true
+                            }
                         )
                     }
                 }
 
-                // Crash Games Roster Selector (66 Football.com exact titles + 1-tap Play)
-                if (!calibratorOpen) {
-                    val selectedCount = state.preferences.selectedCrashGames.size
-                    Surface(
-                        shape = RoundedCornerShape(9.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, ext.borderSubtle),
-                        modifier = Modifier
-                            .clickable { showCrashRosterDialog = true }
-                            .testTag("browser_crash_roster_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.SportsEsports,
-                                contentDescription = "Select Crash Games Roster",
-                                tint = ext.profitEmerald,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = "Games ($selectedCount)",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = ext.textPrimary,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-
-                    // Per-Provider Navigation Mode Priority & Fallback Configurator
-                    val activePlaybook = remember(activeProviderId, displayUrl, state.preferences.providerNavOrderOverrides) {
-                        ProviderPlaybookRegistry.resolvePlaybook(
-                            providerId = activeProviderId,
-                            currentUrl = displayUrl,
-                            customOrderOverrides = state.preferences.providerNavOrderOverrides
+                // Tools Sheet Button (URL bar, Back/Forward/Reload, Lobby, Calibrator, Games, Nav Order, Fleet)
+                IconButton(
+                    onClick = { showToolsSheet = true },
+                    modifier = Modifier.testTag("browser_tools_button")
+                ) {
+                    Box {
+                        Icon(
+                            imageVector = Icons.Filled.Tune,
+                            contentDescription = "Open browser tools",
+                            tint = ext.textPrimary,
+                            modifier = Modifier.size(20.dp)
                         )
-                    }
-                    val primaryNavLabel = activePlaybook.orderedStrategies.firstOrNull()?.shortLabel ?: "Search"
-                    Surface(
-                        shape = RoundedCornerShape(9.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, ext.borderSubtle),
-                        modifier = Modifier
-                            .clickable { showNavOrderDialog = true }
-                            .testTag("browser_nav_order_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Route,
-                                contentDescription = "Configure Navigation Order",
-                                tint = ext.profitEmerald,
-                                modifier = Modifier.size(14.dp)
+                        if (telemetry.isAbnormalGame) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(ext.dangerCrimson)
+                                    .align(Alignment.TopEnd)
                             )
-                            Text(
-                                text = "1st: $primaryNavLabel",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = ext.textPrimary,
-                                maxLines = 1,
-                                softWrap = false
+                        } else if (providerCalibrations.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(ext.profitEmerald)
+                                    .align(Alignment.TopEnd)
                             )
                         }
                     }
+                }
+
+                // Focus Mode Toggle (hides bottom nav & shrinks top bar for 80%+ live game view)
+                IconButton(
+                    onClick = onToggleFocusMode,
+                    modifier = Modifier.testTag("browser_focus_toggle_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Fullscreen,
+                        contentDescription = "Enter Focus Mode",
+                        tint = ext.profitEmerald,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
             }
         }
-
-        // 2c. Multi-Tab Fleet Status Strip (runtime arbitration, Fleet PnL/SL & live tab chips)
-        FleetStatusStrip(
-            state = state,
-            onOpenTabControl = { targetTabId -> liveTabControlTargetId = targetTabId },
-            onOpenFleetSettings = { showFleetSettingsSheet = true }
-        )
 
         // Real-time GeckoView page load progress bar
         if (navSnapshot.isLoading) {
@@ -1109,6 +833,99 @@ fun BrowserScreen(
                         .fillMaxSize()
                         .testTag("geckoview_host")
                 )
+
+                // Minimal floating Focus Mode exit pill so live gameplay owns 80%+ of screen height
+                if (focusMode) {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                        border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 8.dp, end = 8.dp)
+                            .minimumInteractiveComponentSize()
+                            .heightIn(min = 48.dp)
+                            .clickable { onToggleFocusMode() }
+                            .testTag("browser_focus_exit_pill")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (iframeAttached) ext.profitEmerald else ext.warningAmber)
+                            )
+                            Text(
+                                text = "${activeTab.title} • Exit",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = ext.textPrimary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            Icon(
+                                imageVector = Icons.Filled.FullscreenExit,
+                                contentDescription = "Exit Focus Mode",
+                                tint = ext.profitEmerald,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Calm non-blocking notice if the game displays an abnormal state modal (e.g. iLotBet anti-tamper popup)
+                if (telemetry.isAbnormalGame && telemetry.gameAlertMessage != dismissedAbnormalAlertForMsg) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                        border = BorderStroke(1.dp, ext.warningAmber.copy(alpha = 0.8f)),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = if (focusMode) 60.dp else 8.dp)
+                            .testTag("browser_abnormal_game_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Warning,
+                                contentDescription = null,
+                                tint = ext.warningAmber,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Game alert detected — keep-alive paused. Tap OK inside the game, then relaunch.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ext.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = {
+                                    dismissedAbnormalAlertForMsg = telemetry.gameAlertMessage
+                                    onRecoverLobby()
+                                }
+                            ) {
+                                Text("Lobby", color = ext.profitEmerald)
+                            }
+                            IconButton(
+                                onClick = { dismissedAbnormalAlertForMsg = telemetry.gameAlertMessage }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Dismiss game alert banner",
+                                    tint = ext.textSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
 
                 if (showSpatialCalibrator) {
                     LiveSpatialCalibratorOverlay(
@@ -2732,6 +2549,299 @@ fun BrowserScreen(
             onAssignStrategy = onAssignTabStrategy,
             onApplyLiveEdit = onApplyLiveTabStrategyEdit
         )
+    }
+
+    if (showToolsSheet) {
+        val toolsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val hasMatchingLogin = remember(state.savedLogins, displayUrl) {
+            state.savedLogins.any { SavedLoginVault.domainsMatch(it.domain, displayUrl) }
+        }
+        val activePlaybook = remember(activeProviderId, displayUrl, state.preferences.providerNavOrderOverrides) {
+            ProviderPlaybookRegistry.resolvePlaybook(
+                providerId = activeProviderId,
+                currentUrl = displayUrl,
+                customOrderOverrides = state.preferences.providerNavOrderOverrides
+            )
+        }
+        val primaryNavLabel = activePlaybook.orderedStrategies.firstOrNull()?.shortLabel ?: "Search"
+        ModalBottomSheet(
+            onDismissRequest = { showToolsSheet = false },
+            sheetState = toolsSheetState,
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Browser Tools",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = ext.textPrimary
+                    )
+                    StatusPill(
+                        text = when {
+                            telemetry.isAbnormalGame -> "GAME ALERT"
+                            telemetry.isReconnecting -> "RECONNECTING"
+                            iframeAttached -> "IFRAME OK"
+                            state.extensionConnected -> "BRIDGE OK"
+                            else -> "LOADING"
+                        },
+                        tone = when {
+                            telemetry.isAbnormalGame -> PillTone.CRIMSON
+                            telemetry.isReconnecting -> PillTone.AMBER
+                            iframeAttached -> PillTone.EMERALD
+                            state.extensionConnected -> PillTone.AMBER
+                            else -> PillTone.NEUTRAL
+                        }
+                    )
+                }
+
+                // Address bar & Navigation controls
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.background,
+                    border = BorderStroke(1.dp, if (isUrlEditing) ext.profitEmerald else ext.borderSubtle)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Lock,
+                            contentDescription = "HTTPS",
+                            tint = if (displayUrl.startsWith("https://")) ext.profitEmerald else ext.warningAmber,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        BasicTextField(
+                            value = urlInput,
+                            onValueChange = { urlInput = it },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = ext.textPrimary),
+                            cursorBrush = SolidColor(ext.profitEmerald),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+                            keyboardActions = KeyboardActions(
+                                onGo = {
+                                    isUrlEditing = false
+                                    wasUrlFocused = false
+                                    focusManager.clearFocus()
+                                    showToolsSheet = false
+                                    onNavigateUrl(urlInput.text)
+                                }
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(urlScrollState)
+                                .padding(vertical = 12.dp)
+                                .onFocusChanged { focusState ->
+                                    if (focusState.isFocused && !wasUrlFocused) {
+                                        urlInput = urlInput.copy(selection = TextRange(0, urlInput.text.length))
+                                    }
+                                    wasUrlFocused = focusState.isFocused
+                                    isUrlEditing = focusState.isFocused
+                                }
+                                .testTag("browser_url_input")
+                        )
+                        if (urlInput.text.isNotEmpty() && isUrlEditing) {
+                            IconButton(
+                                onClick = { urlInput = TextFieldValue("") },
+                                modifier = Modifier.testTag("browser_url_clear_button")
+                            ) {
+                                Icon(Icons.Filled.Clear, contentDescription = "Clear URL", tint = ext.textSecondary, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        IconButton(
+                            onClick = {
+                                isUrlEditing = false
+                                wasUrlFocused = false
+                                focusManager.clearFocus()
+                                showToolsSheet = false
+                                onNavigateUrl(urlInput.text)
+                            },
+                            modifier = Modifier.testTag("browser_url_go_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Open URL", tint = ext.profitEmerald, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+
+                // Back / Forward / Reload / Saved Logins row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onGoBack() },
+                        enabled = navSnapshot.canGoBack,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("browser_back_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", modifier = Modifier.size(18.dp))
+                    }
+                    OutlinedButton(
+                        onClick = { onGoForward() },
+                        enabled = navSnapshot.canGoForward,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("browser_forward_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Forward", modifier = Modifier.size(18.dp))
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showToolsSheet = false
+                            geckoViewHolder.value?.let { v -> runCatching { v.requestNewSurface() } }
+                            onReload()
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("browser_reload_button")
+                    ) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Reload page", modifier = Modifier.size(18.dp))
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showToolsSheet = false
+                            onOpenSavedLogins()
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        border = BorderStroke(1.dp, if (hasMatchingLogin) ext.profitEmerald else ext.borderSubtle),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("browser_saved_logins_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.Key,
+                            contentDescription = "Saved sportsbook logins",
+                            tint = if (hasMatchingLogin) ext.profitEmerald else ext.textPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                // Smart Tools actions
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            showToolsSheet = false
+                            geckoViewHolder.value?.let { v -> runCatching { v.requestNewSurface() } }
+                            onRecoverLobby()
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("browser_recover_lobby_button")
+                    ) {
+                        Icon(Icons.Filled.Home, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Lobby", maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showToolsSheet = false
+                            if (!showSpatialCalibrator) {
+                                calibratorOpenInGameControls = iframeAttached
+                                showSpatialCalibrator = true
+                            } else {
+                                showSpatialCalibrator = false
+                                onClearCalibrationFeedback()
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        border = BorderStroke(1.dp, if (providerCalibrations.isNotEmpty() || showSpatialCalibrator) ext.profitEmerald else ext.borderSubtle),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("browser_calibrate_button")
+                    ) {
+                        Icon(
+                            if (providerCalibrations.isNotEmpty()) Icons.Filled.CheckCircle else Icons.Filled.TrackChanges,
+                            contentDescription = null,
+                            tint = if (providerCalibrations.isNotEmpty()) ext.profitEmerald else ext.textPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            if (showSpatialCalibrator) "Close" else "Calibrate (${providerCalibrations.size})",
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            showToolsSheet = false
+                            showCrashRosterDialog = true
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("browser_crash_roster_button")
+                    ) {
+                        Icon(Icons.Filled.SportsEsports, contentDescription = null, tint = ext.profitEmerald, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Games (${state.preferences.selectedCrashGames.size})", maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showToolsSheet = false
+                            showNavOrderDialog = true
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("browser_nav_order_button")
+                    ) {
+                        Icon(Icons.Filled.Route, contentDescription = null, tint = ext.profitEmerald, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("1st: $primaryNavLabel", maxLines = 1, softWrap = false)
+                    }
+                }
+
+                if (!iframeAttached) {
+                    Button(
+                        onClick = {
+                            showToolsSheet = false
+                            onLaunchVisionNavigator()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = ext.profitEmerald, contentColor = Color.White),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("browser_vision_autofind_button")
+                    ) {
+                        Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Auto-Find Game Lobby")
+                    }
+                }
+
+                // Multi-Tab Fleet Status Strip inside Tools sheet so it never steals live game height
+                FleetStatusStrip(
+                    state = state,
+                    onOpenTabControl = { targetTabId ->
+                        showToolsSheet = false
+                        liveTabControlTargetId = targetTabId
+                    },
+                    onOpenFleetSettings = {
+                        showToolsSheet = false
+                        showFleetSettingsSheet = true
+                    }
+                )
+            }
+        }
     }
 
     if (showFleetSettingsSheet) {

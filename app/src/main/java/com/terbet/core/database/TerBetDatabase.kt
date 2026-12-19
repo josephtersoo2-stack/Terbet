@@ -263,7 +263,7 @@ abstract class TerBetDatabase : RoomDatabase() {
                     INSERT OR IGNORE INTO `sportsbook_sites` (`provider_id`, `display_name`, `base_url`, `logo_key`, `is_custom`, `sort_order`, `is_enabled`)
                     VALUES
                         ('BC_GAME', 'BC.Game', 'https://bc.game/game/crash', 'BC', 0, 0, 1),
-                        ('ILOTBET', 'iLotBet', 'https://www.ilotbet.com/', 'I', 0, 2, 1)
+                        ('ILOTBET', 'iLotBet', 'https://www.ilotbet.com/casino', 'I', 0, 2, 1)
                     """.trimIndent()
                 )
             }
@@ -427,6 +427,10 @@ abstract class TerBetDatabase : RoomDatabase() {
 
 object TerBetDatabaseSeeder {
     suspend fun seedIfEmpty(db: TerBetDatabase) {
+        // Idempotent direct-entry URL upgrade for existing installed v7 databases (no data wipe)
+        db.sportsbookDao().upgradeIlotBetBaseUrl()
+        db.sportsbookDao().upgradeBcGameBaseUrl()
+
         if (db.sportsbookDao().count() > 0) return
 
         val now = System.currentTimeMillis()
@@ -459,7 +463,7 @@ object TerBetDatabaseSeeder {
                     SportsbookSiteEntity(
                         providerId = "ILOTBET",
                         displayName = "iLotBet",
-                        baseUrl = "https://www.ilotbet.com/",
+                        baseUrl = "https://www.ilotbet.com/casino",
                         logoKey = "I",
                         isCustom = 0,
                         sortOrder = 2,

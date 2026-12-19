@@ -364,6 +364,24 @@ interface SportsbookDao {
 
     @Query("SELECT COUNT(*) FROM sportsbook_sites")
     suspend fun count(): Int
+
+    @Query(
+        "UPDATE sportsbook_sites SET base_url = 'https://www.ilotbet.com/casino' " +
+            "WHERE provider_id = 'ILOTBET' AND base_url IN (" +
+            "'https://www.ilotbet.com', 'https://www.ilotbet.com/', " +
+            "'https://ilotbet.com', 'https://ilotbet.com/', " +
+            "'http://www.ilotbet.com', 'http://www.ilotbet.com/')"
+    )
+    suspend fun upgradeIlotBetBaseUrl(): Int
+
+    @Query(
+        "UPDATE sportsbook_sites SET base_url = 'https://bc.game/game/crash' " +
+            "WHERE provider_id = 'BC_GAME' AND base_url IN (" +
+            "'https://bc.game', 'https://bc.game/', " +
+            "'https://www.bc.game', 'https://www.bc.game/', " +
+            "'http://bc.game', 'http://bc.game/')"
+    )
+    suspend fun upgradeBcGameBaseUrl(): Int
 }
 
 @Dao

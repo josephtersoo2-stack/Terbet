@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
+import org.mozilla.geckoview.StorageController
 import org.mozilla.geckoview.WebExtension
 
 /**
@@ -32,6 +33,32 @@ class GeckoRuntimeProvider(
 
     fun clearRuntimeError() {
         _runtimeError.value = null
+    }
+
+    /**
+     * Clears GeckoView HTTP/disk/image caches while preserving sportsbook login cookies
+     * and persistent site sessions so users stay signed in.
+     */
+    fun clearBrowserCache(onComplete: (Boolean) -> Unit) {
+        val activeRuntime = runtime
+        if (activeRuntime == null) {
+            onComplete(true)
+            return
+        }
+        runCatching {
+            activeRuntime.storageController
+                .clearData(StorageController.ClearFlags.ALL_CACHES)
+                .accept(
+                    { onComplete(true) },
+                    { err ->
+                        Log.w(TAG, "Failed clearing browser cache", err)
+                        onComplete(false)
+                    }
+                )
+        }.onFailure { err ->
+            Log.w(TAG, "Browser cache clear threw unexpectedly", err)
+            onComplete(false)
+        }
     }
 
     /**

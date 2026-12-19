@@ -507,12 +507,14 @@ class StrategyEngineManager(
                 realWalletBalance = resolvedRealWallet,
                 recentMultipliers = displayHistory,
                 isReconnecting = event.isReconnecting,
-                lastEventMessage = if (event.isReconnecting) {
-                    "Game connection interrupted — sending keep-alive…"
-                } else if (event.detectedGame && prev.lastEventMessage.contains("iframe attached", ignoreCase = true) && displayHistory.isNotEmpty()) {
-                    "Live telemetry active • ${displayHistory.size} rounds captured"
-                } else {
-                    prev.lastEventMessage
+                isAbnormalGame = event.isAbnormalGame,
+                gameAlertMessage = event.gameAlertMessage,
+                lastEventMessage = when {
+                    event.isAbnormalGame -> "Game alert: ${event.gameAlertMessage ?: "Abnormal game popup detected — tap OK & relaunch."}"
+                    event.isReconnecting -> "Game connection interrupted — keep-alive paused while reconnecting…"
+                    event.detectedGame && prev.lastEventMessage.contains("iframe attached", ignoreCase = true) && displayHistory.isNotEmpty() ->
+                        "Live telemetry active • ${displayHistory.size} rounds captured"
+                    else -> prev.lastEventMessage
                 },
                 lastTelemetryAtMs = nowMs
             )
@@ -1716,8 +1718,9 @@ class StrategyEngineManager(
             currentNorm == "LOBBY" ||
             currentNorm == "AUTO_DISCOVER" ||
             currentNorm == "PAPER_TEST"
+        val isSpecificUpgrade = currentNorm == "AVIATOR" && detected.gameId == "BEST_AVIATOR"
 
-        if (pinned != null && !isGenericTab) return
+        if (pinned != null && !isGenericTab && !isSpecificUpgrade) return
         if (currentNorm == detected.gameId && tab.title.equals(detected.displayName, ignoreCase = true)) return
 
         database.workspaceDao().upsertTab(

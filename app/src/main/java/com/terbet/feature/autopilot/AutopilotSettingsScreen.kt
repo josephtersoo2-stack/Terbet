@@ -27,12 +27,14 @@ import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.SportsEsports
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -117,6 +119,10 @@ fun AutopilotSettingsScreen(
     onToggleCrashGame: (String) -> Unit = {},
     onSetSelectedCrashGames: (List<String>) -> Unit = {},
     onToggleAutoUiPanel: (Int) -> Unit = {},
+    onClearBrowserCache: () -> Unit = {},
+    onSetAutoSwitchEnabled: (Boolean) -> Unit = {},
+    onSetAutoSwitchIdleSeconds: (Int) -> Unit = {},
+    onSetAutoSwitchTargetTabId: (String) -> Unit = {},
     onSaveProviderNavOrder: (String, List<LobbyNavStrategy>) -> Unit = { _, _ -> },
     onResetProviderNavOrder: (String) -> Unit = {},
     onSaveCloudConfig: (String, String) -> Unit,
@@ -394,6 +400,7 @@ fun AutopilotSettingsScreen(
                         OutlinedButton(
                             onClick = { onToggleAutoUiPanel(panelNum) },
                             shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                             border = BorderStroke(
                                 1.dp,
                                 if (active) ext.profitEmerald else ext.borderSubtle
@@ -406,10 +413,149 @@ fun AutopilotSettingsScreen(
                             Text(
                                 text = if (active) "Panel $panelNum ✓" else "Panel $panelNum",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (active) ext.profitEmerald else ext.textSecondary
+                                color = if (active) ext.profitEmerald else ext.textSecondary,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider(color = ext.borderSubtle)
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Auto-Switch Back to Active Game Tab
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SwapHoriz,
+                            contentDescription = null,
+                            tint = ext.profitEmerald,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "AUTO-SWITCH TO ACTIVE GAME",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = ext.textSecondary
+                        )
+                    }
+                    StatusPill(
+                        text = if (prefs.autoSwitchToActiveGameEnabled) "${prefs.autoSwitchIdleSeconds}s" else "OFF",
+                        tone = if (prefs.autoSwitchToActiveGameEnabled) PillTone.EMERALD else PillTone.NEUTRAL
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                SettingToggleRow(
+                    title = "Auto-Return After Idle",
+                    subtitle = "Shows a 10s countdown banner with Abort before switching back to your active game tab.",
+                    checked = prefs.autoSwitchToActiveGameEnabled,
+                    onCheckedChange = onSetAutoSwitchEnabled,
+                    testTag = "settings_auto_switch_toggle"
+                )
+                if (prefs.autoSwitchToActiveGameEnabled) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Idle timeout before countdown:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.textSecondary
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(30, 60, 120, 180).forEach { seconds ->
+                            val selected = prefs.autoSwitchIdleSeconds == seconds
+                            OutlinedButton(
+                                onClick = { onSetAutoSwitchIdleSeconds(seconds) },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                border = BorderStroke(1.dp, if (selected) ext.profitEmerald else ext.borderSubtle),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_auto_switch_timeout_$seconds")
+                            ) {
+                                Text(
+                                    text = "${seconds}s",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (selected) ext.profitEmerald else ext.textSecondary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                    if (state.tabs.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Target tab:",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.textSecondary
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            state.tabs.forEach { tab ->
+                                val selected = prefs.autoSwitchTargetTabId == tab.tabId ||
+                                    (prefs.autoSwitchTargetTabId.isBlank() && tab.isActiveTab == 1)
+                                OutlinedButton(
+                                    onClick = { onSetAutoSwitchTargetTabId(tab.tabId) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    border = BorderStroke(1.dp, if (selected) ext.profitEmerald else ext.borderSubtle),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("settings_auto_switch_tab_${tab.tabId}")
+                                ) {
+                                    Text(
+                                        text = tab.title.ifBlank { tab.gameId },
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (selected) ext.profitEmerald else ext.textSecondary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                OutlinedButton(
+                    onClick = onClearBrowserCache,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ext.borderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_clear_browser_cache_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DeleteSweep,
+                        contentDescription = null,
+                        tint = ext.textSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Clear Browser Cache (Keep Logins)",
+                        color = ext.textPrimary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         }

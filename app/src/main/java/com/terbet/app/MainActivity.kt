@@ -12,31 +12,53 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.TrackChanges
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
@@ -48,9 +70,11 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.R
+import com.terbet.core.browser.AutoSwitchPolicy
 import com.terbet.core.designsystem.BottomNavDestination
 import com.terbet.core.designsystem.TerBetBottomNavBar
 import com.terbet.core.designsystem.TerBetTheme
+import com.terbet.core.designsystem.TerBetThemeTokens
 import com.terbet.core.model.MoneyMath
 import com.terbet.core.model.TargetTimeframe
 import com.terbet.core.security.AuthState
@@ -456,12 +480,61 @@ private fun TerBetRootHost(
         state.lockState != LockState.LOCKED &&
         !state.oledDimActive
     val keepBrowserMounted = isBrowserSelected || (state.hasActivatedBrowserThisRun && state.tabs.isNotEmpty())
+    var browserFocusMode by remember { mutableStateOf(false) }
+
+    // Exit Focus Mode automatically if user navigates away or closes the last browser tab
+    LaunchedEffect(isBrowserVisible, state.tabs.isEmpty()) {
+        if (!isBrowserVisible || state.tabs.isEmpty()) {
+            browserFocusMode = false
+        }
+    }
+
+    // Optional Auto-Switch to Active Game tab with 10s floating countdown banner & Abort button
+    val runningTabIds = remember(state.runtimeStates) {
+        state.runtimeStates.filter { it.isRunning == 1 }.map { it.tabId }.toSet()
+    }
+    val activeBrowserTabId = state.tabs.firstOrNull { it.isActiveTab == 1 }?.tabId
+    val autoSwitchTarget = remember(state.preferences, state.tabs, runningTabIds) {
+        AutoSwitchPolicy.resolveTarget(state.preferences, state.tabs, runningTabIds)
+    }
+    val isAwayFromAutoSwitchTarget = autoSwitchTarget != null && AutoSwitchPolicy.isAwayFromTarget(
+        isBrowserVisible = isBrowserVisible,
+        activeTabId = activeBrowserTabId,
+        targetTabId = autoSwitchTarget.tabId,
+        isLocked = state.lockState == LockState.LOCKED,
+        isOledDim = state.oledDimActive
+    )
+    var autoSwitchCountdownSec by remember { mutableStateOf<Int?>(null) }
+    var autoSwitchAbortNonce by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(
+        isAwayFromAutoSwitchTarget,
+        autoSwitchTarget?.tabId,
+        state.preferences.autoSwitchIdleSeconds,
+        autoSwitchAbortNonce
+    ) {
+        autoSwitchCountdownSec = null
+        val target = autoSwitchTarget ?: return@LaunchedEffect
+        if (!isAwayFromAutoSwitchTarget) return@LaunchedEffect
+
+        kotlinx.coroutines.delay(state.preferences.autoSwitchIdleSeconds * 1000L)
+        for (remaining in AutoSwitchPolicy.COUNTDOWN_SECONDS downTo 1) {
+            autoSwitchCountdownSec = remaining
+            kotlinx.coroutines.delay(1000L)
+        }
+        autoSwitchCountdownSec = null
+        viewModel.selectTab(target.tabId)
+        navigateToTab("browser")
+    }
+
+    val ext = TerBetThemeTokens.colors
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
-                if (state.lockState != LockState.LOCKED && !state.oledDimActive && !isAgentChatRoute) {
+                val hideNavForFocus = browserFocusMode && isBrowserVisible
+                if (state.lockState != LockState.LOCKED && !state.oledDimActive && !isAgentChatRoute && !hideNavForFocus) {
                     TerBetBottomNavBar(
                         items = navItems,
                         selectedId = selectedTabId,
@@ -526,6 +599,8 @@ private fun TerBetRootHost(
                             onCancelMission = viewModel::cancelAutonomousMission,
                             onDismissMissionBanner = viewModel::dismissMissionBanner,
                             isBrowserVisible = isBrowserVisible,
+                            focusMode = browserFocusMode,
+                            onToggleFocusMode = { browserFocusMode = !browserFocusMode },
                             onRecoverLobby = viewModel::recoverActiveTabToLobby,
                             onOpenSavedLogins = viewModel::openSavedLoginsPicker,
                             onDismissSavedLogins = viewModel::dismissSavedLoginsPicker,
@@ -686,6 +761,10 @@ private fun TerBetRootHost(
                         onToggleCrashGame = viewModel::toggleCrashGameSelection,
                         onSetSelectedCrashGames = viewModel::setSelectedCrashGames,
                         onToggleAutoUiPanel = viewModel::toggleAutoUiTargetPanel,
+                        onClearBrowserCache = viewModel::clearBrowserCache,
+                        onSetAutoSwitchEnabled = viewModel::setAutoSwitchToActiveGameEnabled,
+                        onSetAutoSwitchIdleSeconds = viewModel::setAutoSwitchIdleSeconds,
+                        onSetAutoSwitchTargetTabId = viewModel::setAutoSwitchTargetTabId,
                         onSaveProviderNavOrder = viewModel::setProviderNavOrder,
                         onResetProviderNavOrder = viewModel::resetProviderNavOrder,
                         onSaveCloudConfig = viewModel::saveCloudSettings,
@@ -771,6 +850,77 @@ private fun TerBetRootHost(
                     onExitDimMode = { viewModel.setOledDimOverlayActive(false) },
                     onEmergencyStop = viewModel::triggerEmergencyStop
                 )
+            }
+        }
+
+        // Non-blocking floating countdown banner before optional Auto-Switch back to active game tab
+        val countdownSec = autoSwitchCountdownSec
+        val targetForBanner = autoSwitchTarget
+        if (countdownSec != null && targetForBanner != null && state.lockState != LockState.LOCKED && !state.oledDimActive) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(3.5f)
+                    .padding(horizontal = 14.dp, vertical = 18.dp)
+                    .statusBarsPadding(),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, ext.profitEmerald.copy(alpha = 0.75f)),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("auto_switch_countdown_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SwapHoriz,
+                            contentDescription = null,
+                            tint = ext.profitEmerald,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Switching to ${targetForBanner.tabTitle} in ${countdownSec}s…",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = ext.textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = {
+                                autoSwitchCountdownSec = null
+                                autoSwitchAbortNonce++
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("auto_switch_abort_button")
+                        ) {
+                            Text("Abort", color = ext.dangerCrimson, fontWeight = FontWeight.Bold)
+                        }
+                        Button(
+                            onClick = {
+                                autoSwitchCountdownSec = null
+                                viewModel.selectTab(targetForBanner.tabId)
+                                navigateToTab("browser")
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ext.profitEmerald,
+                                contentColor = Color.White
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("auto_switch_now_button")
+                        ) {
+                            Text("Switch", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
             }
         }
 

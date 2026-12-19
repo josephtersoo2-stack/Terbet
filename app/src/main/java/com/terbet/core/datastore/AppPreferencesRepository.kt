@@ -64,7 +64,10 @@ data class AppPreferences(
     val homepageAnnouncement: String = "",
     val selectedCrashGames: List<String> = ProviderPlaybookRegistry.DEFAULT_SELECTED_CRASH_GAMES,
     val providerNavOrderOverrides: Map<String, List<LobbyNavStrategy>> = emptyMap(),
-    val autoUiTargetPanels: List<Int> = listOf(1)
+    val autoUiTargetPanels: List<Int> = listOf(1),
+    val autoSwitchToActiveGameEnabled: Boolean = false,
+    val autoSwitchIdleSeconds: Int = 60,
+    val autoSwitchTargetTabId: String = ""
 )
 
 data class EncryptedSecretBlob(
@@ -122,6 +125,9 @@ class AppPreferencesRepository(private val context: Context) {
         val SELECTED_CRASH_GAMES = stringPreferencesKey("selected_crash_games_csv")
         val PROVIDER_NAV_ORDER_OVERRIDES = stringPreferencesKey("provider_nav_order_overrides")
         val AUTO_UI_TARGET_PANELS = stringPreferencesKey("auto_ui_target_panels_csv")
+        val AUTO_SWITCH_ACTIVE_GAME_ENABLED = booleanPreferencesKey("auto_switch_active_game_enabled")
+        val AUTO_SWITCH_IDLE_SECONDS = intPreferencesKey("auto_switch_idle_seconds")
+        val AUTO_SWITCH_TARGET_TAB_ID = stringPreferencesKey("auto_switch_target_tab_id")
         val CALIBRATION_V2_PURGED = booleanPreferencesKey("calibration_v2_legacy_purged")
 
         // Keystore-wrapped secrets & PBKDF2 PIN storage
@@ -192,7 +198,11 @@ class AppPreferencesRepository(private val context: Context) {
             providerNavOrderOverrides = ProviderPlaybookRegistry.decodeNavOrderOverrides(
                 prefs[Keys.PROVIDER_NAV_ORDER_OVERRIDES]
             ),
-            autoUiTargetPanels = parseAutoUiTargetPanels(prefs[Keys.AUTO_UI_TARGET_PANELS])
+            autoUiTargetPanels = parseAutoUiTargetPanels(prefs[Keys.AUTO_UI_TARGET_PANELS]),
+            autoSwitchToActiveGameEnabled = prefs[Keys.AUTO_SWITCH_ACTIVE_GAME_ENABLED] ?: false,
+            autoSwitchIdleSeconds = (prefs[Keys.AUTO_SWITCH_IDLE_SECONDS] ?: 60)
+                .takeIf { it in ALLOWED_AUTO_SWITCH_IDLE_SECONDS } ?: 60,
+            autoSwitchTargetTabId = prefs[Keys.AUTO_SWITCH_TARGET_TAB_ID] ?: ""
         )
     }
 
@@ -353,6 +363,23 @@ class AppPreferencesRepository(private val context: Context) {
             prefs[Keys.AUTO_UI_TARGET_PANELS] = updated.joinToString(",")
         }
         return updated
+    }
+
+    suspend fun setAutoSwitchToActiveGameEnabled(enabled: Boolean) {
+        context.terBetDataStore.edit { it[Keys.AUTO_SWITCH_ACTIVE_GAME_ENABLED] = enabled }
+    }
+
+    suspend fun setAutoSwitchIdleSeconds(seconds: Int) {
+        val sanitized = seconds.takeIf { it in ALLOWED_AUTO_SWITCH_IDLE_SECONDS } ?: 60
+        context.terBetDataStore.edit { it[Keys.AUTO_SWITCH_IDLE_SECONDS] = sanitized }
+    }
+
+    suspend fun setAutoSwitchTargetTabId(tabId: String) {
+        context.terBetDataStore.edit { it[Keys.AUTO_SWITCH_TARGET_TAB_ID] = tabId.trim() }
+    }
+
+    companion object {
+        val ALLOWED_AUTO_SWITCH_IDLE_SECONDS: List<Int> = listOf(30, 60, 120, 180)
     }
 
     private fun parseAutoUiTargetPanels(rawCsv: String?): List<Int> {
