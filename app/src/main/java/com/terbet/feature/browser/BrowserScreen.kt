@@ -107,6 +107,7 @@ import com.terbet.core.designsystem.PillTone
 import com.terbet.core.designsystem.StatusPill
 import com.terbet.core.designsystem.TerBetCard
 import com.terbet.core.designsystem.TerBetThemeTokens
+import com.terbet.core.diagnostics.AppCrashReporter
 import com.terbet.core.model.ExecutionMode
 import com.terbet.core.model.MoneyMath
 import com.terbet.core.model.OrchestratorConfig
@@ -115,6 +116,7 @@ import com.terbet.core.model.TargetTimeframe
 import com.terbet.core.model.browser.LiveTabTelemetry
 import com.terbet.core.model.browser.TabNavigationSnapshot
 import com.terbet.core.security.SavedLoginVault
+import com.terbet.feature.diagnostics.BrowserRecoveryCard
 import org.mozilla.geckoview.GeckoView
 import java.math.BigDecimal
 import java.text.SimpleDateFormat
@@ -185,7 +187,9 @@ fun BrowserScreen(
     onAssignTabStrategy: (String, String) -> Unit = { _, _ -> },
     onApplyLiveTabStrategyEdit: (String, BigDecimal?, ProgressionMode?, BigDecimal?, Int?, Boolean?, BigDecimal?, Int?) -> Unit = { _, _, _, _, _, _, _, _ -> },
     onApproveCeilingOverride: () -> Unit = {},
-    onDismissCeilingOverride: () -> Unit = {}
+    onDismissCeilingOverride: () -> Unit = {},
+    onRetryBrowserEngine: () -> Unit = {},
+    onOpenDiagnostics: () -> Unit = {}
 ) {
     val ext = TerBetThemeTokens.colors
     val focusManager = LocalFocusManager.current
@@ -289,20 +293,36 @@ fun BrowserScreen(
 
     val geckoViewHolder = remember { mutableStateOf<GeckoView?>(null) }
     val viewportBgArgb = MaterialTheme.colorScheme.background.toArgb()
+    var localBrowserError by remember(activeTab?.tabId, state.browserRetryNonce) { mutableStateOf<String?>(null) }
+    val activeBrowserError = state.browserRuntimeError ?: localBrowserError
 
-    LaunchedEffect(isBrowserVisible, activeTab?.tabId) {
+    LaunchedEffect(isBrowserVisible, activeTab?.tabId, state.browserRetryNonce, activeBrowserError) {
         val tab = activeTab ?: return@LaunchedEffect
         val tabId = tab.tabId
-        if (isBrowserVisible) {
-            tabManager.reactivateSession(tabId)
-            geckoViewHolder.value?.let { view ->
-                val targetSession = tabManager.getOrCreateSession(tabId, tab.currentUrl)
-                if (view.session !== targetSession) {
-                    runCatching { view.releaseSession() }
-                    view.setSession(targetSession)
+        if (isBrowserVisible && activeBrowserError == null) {
+            runCatching {
+                tabManager.reactivateSession(tabId)
+                geckoViewHolder.value?.let { view ->
+                    val targetSession = tabManager.getOrCreateSessionSafe(tabId, tab.currentUrl)
+                        ?: run {
+                            localBrowserError = tabManager.browserError.value
+                                ?: "Unable to open browser session for ${tab.title}."
+                            return@LaunchedEffect
+                        }
+                    if (view.session !== targetSession) {
+                        runCatching { view.releaseSession() }
+                        view.setSession(targetSession)
+                    }
+                    runCatching { view.requestNewSurface() }
+                    runCatching { frameCapturer?.attachView(view) }
                 }
-                runCatching { view.requestNewSurface() }
-                frameCapturer?.attachView(view)
+            }.onFailure { err ->
+                AppCrashReporter.recordThrowable(
+                    origin = AppCrashReporter.ORIGIN_GECKO_SESSION,
+                    throwable = err,
+                    summaryPrefix = "Failed attaching GeckoView session (tab=$tabId)"
+                )
+                localBrowserError = "${err::class.java.simpleName}: ${err.message ?: "Browser session attach failed"}"
             }
         }
     }
@@ -935,19 +955,43 @@ fun BrowserScreen(
                         }
                     }
                 }
+            } else if (activeBrowserError != null) {
+                BrowserRecoveryCard(
+                    errorMessage = activeBrowserError,
+                    onRetry = {
+                        localBrowserError = null
+                        onRetryBrowserEngine()
+                    },
+                    onViewCrashLog = onOpenDiagnostics,
+                    onCloseProblemTab = {
+                        localBrowserError = null
+                        onCloseTab(activeTab.tabId)
+                    }
+                )
             } else {
                 AndroidView(
                     factory = { context ->
-                        runCatching {
+                        try {
                             GeckoView(context).also { view ->
                                 view.setBackgroundColor(viewportBgArgb)
-                                view.coverUntilFirstPaint(viewportBgArgb)
+                                runCatching { view.coverUntilFirstPaint(viewportBgArgb) }
                                 geckoViewHolder.value = view
-                                frameCapturer?.attachView(view)
-                                val session = tabManager.getOrCreateSession(activeTab.tabId, activeTab.currentUrl)
-                                view.setSession(session)
+                                runCatching { frameCapturer?.attachView(view) }
+                                val session = tabManager.getOrCreateSessionSafe(activeTab.tabId, activeTab.currentUrl)
+                                if (session != null) {
+                                    view.setSession(session)
+                                } else {
+                                    localBrowserError = tabManager.browserError.value
+                                        ?: "Embedded browser engine could not initialize on this device."
+                                }
                             }
-                        }.getOrElse {
+                        } catch (err: Throwable) {
+                            AppCrashReporter.recordThrowable(
+                                origin = AppCrashReporter.ORIGIN_GECKO_RUNTIME,
+                                throwable = err,
+                                summaryPrefix = "Failed creating GeckoView host"
+                            )
+                            localBrowserError = "${err::class.java.simpleName}: ${err.message ?: "Failed creating GeckoView"}"
                             android.widget.FrameLayout(context).apply {
                                 setBackgroundColor(viewportBgArgb)
                             }
@@ -956,8 +1000,14 @@ fun BrowserScreen(
                     update = { hostView ->
                         val view = hostView as? GeckoView ?: return@AndroidView
                         geckoViewHolder.value = view
-                        runCatching {
-                            val targetSession = tabManager.getOrCreateSession(activeTab.tabId, activeTab.currentUrl)
+                        if (activeBrowserError != null) return@AndroidView
+                        try {
+                            val targetSession = tabManager.getOrCreateSessionSafe(activeTab.tabId, activeTab.currentUrl)
+                            if (targetSession == null) {
+                                localBrowserError = tabManager.browserError.value
+                                    ?: "Embedded browser session unavailable."
+                                return@AndroidView
+                            }
                             if (view.session !== targetSession) {
                                 runCatching { view.releaseSession() }
                                 view.setSession(targetSession)
@@ -966,7 +1016,23 @@ fun BrowserScreen(
                                 }
                             }
                             if (isBrowserVisible) {
-                                frameCapturer?.attachView(view)
+                                runCatching { frameCapturer?.attachView(view) }
+                            }
+                        } catch (err: Throwable) {
+                            AppCrashReporter.recordThrowable(
+                                origin = AppCrashReporter.ORIGIN_GECKO_SESSION,
+                                throwable = err,
+                                summaryPrefix = "Failed updating GeckoView host (tab=${activeTab.tabId})"
+                            )
+                            localBrowserError = "${err::class.java.simpleName}: ${err.message ?: "Failed updating browser view"}"
+                        }
+                    },
+                    onRelease = { hostView ->
+                        (hostView as? GeckoView)?.let { view ->
+                            runCatching { frameCapturer?.detachView(view) }
+                            runCatching { view.releaseSession() }
+                            if (geckoViewHolder.value === view) {
+                                geckoViewHolder.value = null
                             }
                         }
                     },

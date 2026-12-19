@@ -7,8 +7,13 @@
 # Mozilla GeckoView & WebExtension JNI / Native Messaging Bridge
 -keep class org.mozilla.geckoview.** { *; }
 -keep class org.mozilla.gecko.** { *; }
+-keep class mozilla.** { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
 -dontwarn org.mozilla.geckoview.**
 -dontwarn org.mozilla.gecko.**
+-dontwarn mozilla.**
 
 # SQLCipher Android JNI bindings
 -keep class net.zetetic.** { *; }

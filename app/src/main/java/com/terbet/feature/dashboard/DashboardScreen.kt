@@ -744,6 +744,7 @@ fun DashboardScreen(
                         }
                         val tel = state.tabTelemetry[rt.tabId]
                         val statusTag = when {
+                            !state.hasActivatedBrowserThisRun -> "Tap to Resume"
                             rt.isRunning == 1 -> "Running"
                             rt.needsResumeConfirmation == 1 -> "Needs Recovery"
                             tel?.iframeConnected == true -> "Iframe Ready"

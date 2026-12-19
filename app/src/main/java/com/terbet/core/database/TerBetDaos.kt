@@ -225,6 +225,9 @@ interface WorkspaceDao {
     @Query("DELETE FROM browser_tabs WHERE tab_id = :tabId")
     suspend fun deleteTab(tabId: String)
 
+    @Query("DELETE FROM browser_tabs")
+    suspend fun deleteAllTabs()
+
     @Query("UPDATE browser_tabs SET current_url = :currentUrl, updated_at = :nowMs WHERE tab_id = :tabId")
     suspend fun updateTabUrl(tabId: String, currentUrl: String, nowMs: Long)
 

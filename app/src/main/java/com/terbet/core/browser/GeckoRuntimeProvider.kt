@@ -1,7 +1,9 @@
 package com.terbet.core.browser
 
 import android.content.Context
+import android.os.Looper
 import android.util.Log
+import com.terbet.core.diagnostics.AppCrashReporter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,53 +30,124 @@ class GeckoRuntimeProvider(
     private val _runtimeError = MutableStateFlow<String?>(null)
     val runtimeError: StateFlow<String?> = _runtimeError.asStateFlow()
 
-    fun getOrCreateRuntime(): GeckoRuntime {
-        runtime?.let { return it }
+    fun clearRuntimeError() {
+        _runtimeError.value = null
+    }
+
+    /**
+     * Safely obtains or initializes the singleton [GeckoRuntime], catching any Java, Kotlin,
+     * threading, or native-library loading error (`Throwable`) and recording a copyable report.
+     */
+    fun getOrCreateRuntimeSafe(): Result<GeckoRuntime> {
+        runtime?.let { return Result.success(it) }
         return synchronized(this) {
-            runtime?.let { return it }
-            // Disable Enhanced Tracking Protection & cookie partitioning so cross-origin
-            // crash-game iframes and sportsbook WebSocket subdomains authenticate cleanly.
-            val contentBlocking = ContentBlocking.Settings.Builder()
-                .antiTracking(ContentBlocking.AntiTracking.NONE)
-                .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_ALL)
-                .build()
+            runtime?.let { return@synchronized Result.success(it) }
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                val threadErr = IllegalStateException(
+                    "GeckoRuntime must be created on the main thread (called from ${Thread.currentThread().name})"
+                )
+                AppCrashReporter.recordThrowable(
+                    origin = AppCrashReporter.ORIGIN_GECKO_RUNTIME,
+                    throwable = threadErr,
+                    summaryPrefix = "Off-thread GeckoRuntime initialization blocked",
+                    context = appContext
+                )
+                _runtimeError.value = threadErr.message
+                return@synchronized Result.failure(threadErr)
+            }
+            try {
+                // Disable Enhanced Tracking Protection & cookie partitioning so cross-origin
+                // crash-game iframes and sportsbook WebSocket subdomains authenticate cleanly.
+                val contentBlocking = ContentBlocking.Settings.Builder()
+                    .antiTracking(ContentBlocking.AntiTracking.NONE)
+                    .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_ALL)
+                    .build()
 
-            val settings = GeckoRuntimeSettings.Builder()
-                .javaScriptEnabled(true)
-                // Keep consoleOutput false so third-party website JS errors do not flood Android logcat
-                .consoleOutput(false)
-                .automaticFontSizeAdjustment(true)
-                .contentBlocking(contentBlocking)
-                .allowInsecureConnections(GeckoRuntimeSettings.ALLOW_ALL)
-                .build()
+                val settings = GeckoRuntimeSettings.Builder()
+                    .javaScriptEnabled(true)
+                    // Keep consoleOutput false so third-party website JS errors do not flood Android logcat
+                    .consoleOutput(false)
+                    .automaticFontSizeAdjustment(true)
+                    .contentBlocking(contentBlocking)
+                    .allowInsecureConnections(GeckoRuntimeSettings.ALLOW_ALL)
+                    .build()
 
-            val created = GeckoRuntime.create(appContext.applicationContext, settings)
-            runtime = created
-            installBuiltInWebExtension(created)
-            created
+                val created = GeckoRuntime.create(appContext.applicationContext, settings)
+                runtime = created
+                _runtimeError.value = null
+                installBuiltInWebExtension(created)
+                Result.success(created)
+            } catch (err: Throwable) {
+                val summary = "Embedded browser engine failed to start"
+                AppCrashReporter.recordThrowable(
+                    origin = AppCrashReporter.ORIGIN_GECKO_RUNTIME,
+                    throwable = err,
+                    summaryPrefix = summary,
+                    context = appContext
+                )
+                _runtimeError.value = "$summary: ${err::class.java.simpleName}: ${err.message ?: "Unknown error"}"
+                Log.e(TAG, summary, err)
+                Result.failure(err)
+            }
         }
     }
 
+    fun getOrCreateRuntime(): GeckoRuntime = getOrCreateRuntimeSafe().getOrThrow()
+
     private fun installBuiltInWebExtension(geckoRuntime: GeckoRuntime) {
-        geckoRuntime.webExtensionController
-            .ensureBuiltIn(EXTENSION_URI, EXTENSION_ID)
-            .accept(
-                { extension ->
-                    if (extension != null) {
-                        Log.i(TAG, "TerBet built-in WebExtension ready: ${extension.id}")
-                        extension.setMessageDelegate(
-                            bridgeManager.createBackgroundDelegate(),
-                            GeckoBridgeManager.NATIVE_APP_BACKGROUND
-                        )
-                        _installedExtension.value = extension
-                        _runtimeError.value = null
+        runCatching {
+            geckoRuntime.webExtensionController
+                .ensureBuiltIn(EXTENSION_URI, EXTENSION_ID)
+                .accept(
+                    { extension ->
+                        if (extension != null) {
+                            Log.i(TAG, "TerBet built-in WebExtension ready: ${extension.id}")
+                            runCatching {
+                                extension.setMessageDelegate(
+                                    bridgeManager.createBackgroundDelegate(),
+                                    GeckoBridgeManager.NATIVE_APP_BACKGROUND
+                                )
+                            }.onFailure { delegateErr ->
+                                AppCrashReporter.recordThrowable(
+                                    origin = AppCrashReporter.ORIGIN_WEBEXTENSION,
+                                    throwable = delegateErr,
+                                    summaryPrefix = "Failed attaching background WebExtension delegate",
+                                    context = appContext
+                                )
+                            }
+                            _installedExtension.value = extension
+                        }
+                    },
+                    { error ->
+                        val msg = error?.message ?: "Failed to load WebExtension"
+                        Log.e(TAG, "Failed to install TerBet built-in WebExtension", error)
+                        if (error != null) {
+                            AppCrashReporter.recordThrowable(
+                                origin = AppCrashReporter.ORIGIN_WEBEXTENSION,
+                                throwable = error,
+                                summaryPrefix = "Failed installing built-in WebExtension",
+                                context = appContext
+                            )
+                        } else {
+                            AppCrashReporter.recordMessage(
+                                origin = AppCrashReporter.ORIGIN_WEBEXTENSION,
+                                exceptionClass = "WebExtensionInstallError",
+                                message = msg,
+                                context = appContext
+                            )
+                        }
+                        _runtimeError.value = msg
                     }
-                },
-                { error ->
-                    Log.e(TAG, "Failed to install TerBet built-in WebExtension", error)
-                    _runtimeError.value = error?.message ?: "Failed to load WebExtension"
-                }
+                )
+        }.onFailure { err ->
+            AppCrashReporter.recordThrowable(
+                origin = AppCrashReporter.ORIGIN_WEBEXTENSION,
+                throwable = err,
+                summaryPrefix = "Unexpected error starting WebExtension controller",
+                context = appContext
             )
+            _runtimeError.value = err.message ?: "Failed to initialize WebExtension controller"
+        }
     }
 
     companion object {

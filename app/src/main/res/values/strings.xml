@@ -83,4 +83,20 @@
     <string name="homepage_theme_dark_label">DARK</string>
     <string name="homepage_theme_light_label">LIGHT</string>
     <string name="cd_homepage_sign_out">Sign out of TerBet account</string>
+
+    <string name="diagnostics_title">Diagnostics &amp; Recovery</string>
+    <string name="diagnostics_subtitle">TerBet captured an error report so you can recover safely or share the trace.</string>
+    <string name="diagnostics_empty_title">No Errors Recorded</string>
+    <string name="diagnostics_empty_body">All app components are running normally. If the browser or engine hits an error, the full report will appear here.</string>
+    <string name="diagnostics_trace_header">DIAGNOSTIC REPORT</string>
+    <string name="diagnostics_copied">Copied!</string>
+    <string name="diagnostics_copy_report">Copy Full Report</string>
+    <string name="diagnostics_keep_paused_cta">Open Dashboard (Tabs Paused)</string>
+    <string name="diagnostics_clear_tabs_cta">Clear Saved Tabs (%1$d) &amp; Reset</string>
+    <string name="diagnostics_clear_log">Clear Saved Report</string>
+    <string name="cd_crash_diagnostics_icon">Crash diagnostics alert</string>
+    <string name="browser_recovery_title">Browser Paused Safely</string>
+    <string name="browser_recovery_retry">Retry Browser Engine</string>
+    <string name="browser_recovery_view_log">View Crash Log</string>
+    <string name="browser_recovery_close_tab">Close Problem Tab</string>
 </resources>

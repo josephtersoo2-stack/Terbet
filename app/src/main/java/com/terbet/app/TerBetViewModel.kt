@@ -17,6 +17,8 @@ import com.terbet.core.database.StrategyEntity
 import com.terbet.core.database.TargetSplitEntity
 import com.terbet.core.database.TargetWithSplitsRelation
 import com.terbet.core.datastore.AppPreferences
+import com.terbet.core.diagnostics.AppCrashReporter
+import com.terbet.core.diagnostics.CrashReport
 import com.terbet.core.model.ArbitrationMode
 import com.terbet.core.model.CeilingOverrideProposal
 import com.terbet.core.model.CeilingViolationItem
@@ -101,6 +103,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -200,7 +203,12 @@ data class TerBetUiState(
     val showSavedLoginsPicker: Boolean = false,
     val orchestratorConfig: OrchestratorConfig = OrchestratorConfig(),
     val fleetTabSummaries: List<TabFleetSummary> = emptyList(),
-    val pendingCeilingProposal: CeilingOverrideProposal? = null
+    val pendingCeilingProposal: CeilingOverrideProposal? = null,
+    val browserRuntimeError: String? = null,
+    val hasActivatedBrowserThisRun: Boolean = false,
+    val browserRetryNonce: Int = 0,
+    val latestCrashReport: CrashReport? = null,
+    val showDiagnosticsScreen: Boolean = false
 )
 
 class TerBetViewModel(application: Application) : AndroidViewModel(application) {
@@ -225,6 +233,11 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     private val _pendingSaveLogin = MutableStateFlow<PendingSaveLoginPrompt?>(null)
     private val _showSavedLoginsPicker = MutableStateFlow(false)
     private val _pendingCeilingProposal = MutableStateFlow<CeilingOverrideProposal?>(null)
+    private val _hasActivatedBrowserThisRun = MutableStateFlow(false)
+    private val _browserRetryNonce = MutableStateFlow(0)
+    private val _showDiagnosticsScreen = MutableStateFlow(
+        AppCrashReporter.latestReport.value?.let { !it.acknowledged } == true
+    )
     private var lastLoginPickerDismissKey: String = ""
     private var lastLoginPickerDismissAtMs: Long = 0L
     private val _navigationRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
@@ -284,14 +297,24 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         OverlayBundle(service, health, oled, feedback, sim)
     }
 
+    private val diagnosticsFlow = combine(
+        container.tabManager.browserError,
+        _hasActivatedBrowserThisRun,
+        _browserRetryNonce,
+        AppCrashReporter.latestReport,
+        _showDiagnosticsScreen
+    ) { runtimeError, activated, retryNonce, crashReport, showDiag ->
+        DiagnosticsBundle(runtimeError, activated, retryNonce, crashReport, showDiag)
+    }
+
     private val browserBridgeFlow = combine(
         container.geckoBridgeManager.extensionConnected,
         engine.liveTelemetry,
         engine.snapshots,
         container.tabManager.navigationStates,
-        _updateDownloadProgress
-    ) { extConnected, telemetry, snapshots, nav, updatePct ->
-        BrowserBridgeBundle(extConnected, telemetry, snapshots, nav, updatePct)
+        combine(_updateDownloadProgress, diagnosticsFlow) { pct, diag -> pct to diag }
+    ) { extConnected, telemetry, snapshots, nav, pctAndDiag ->
+        BrowserBridgeBundle(extConnected, telemetry, snapshots, nav, pctAndDiag.first, pctAndDiag.second)
     }
 
     private val authRealtimeFlow = combine(
@@ -482,7 +505,12 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             showSavedLoginsPicker = phase6d.calibration.showSavedLoginsPicker,
             orchestratorConfig = phase6d.calibration.orchestratorConfig,
             fleetTabSummaries = fleetSummaries,
-            pendingCeilingProposal = phase6d.calibration.pendingCeilingProposal
+            pendingCeilingProposal = phase6d.calibration.pendingCeilingProposal,
+            browserRuntimeError = bridge.diagnostics.browserRuntimeError,
+            hasActivatedBrowserThisRun = bridge.diagnostics.hasActivatedBrowserThisRun,
+            browserRetryNonce = bridge.diagnostics.browserRetryNonce,
+            latestCrashReport = bridge.diagnostics.latestCrashReport,
+            showDiagnosticsScreen = bridge.diagnostics.showDiagnosticsScreen
         )
     }.catch {
         emit(
@@ -526,9 +554,10 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
                 }
         }
 
-        // Sync active & up to 3 passive scout tabs in TabManager
-        viewModelScope.launch(Dispatchers.IO) {
+        // Sync active & up to 3 passive scout tabs in TabManager strictly on the Main thread
+        viewModelScope.launch(Dispatchers.Main.immediate) {
             db.workspaceDao().observeTabs()
+                .flowOn(Dispatchers.IO)
                 .catch { /* ignore transient DB errors */ }
                 .collect { tabs ->
                     val activeId = tabs.firstOrNull { it.isActiveTab == 1 }?.tabId ?: tabs.firstOrNull()?.tabId
@@ -789,6 +818,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun resumeInterruptedSession(tabId: String) = viewModelScope.launch {
+        _hasActivatedBrowserThisRun.value = true
         val now = System.currentTimeMillis()
         db.workspaceDao().clearResumeConfirmation(tabId, now)
         db.workspaceDao().setActiveTab(tabId)
@@ -801,6 +831,47 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         BotEngineService.start(app)
         engine.onBotArmed(tabId, "Desync/checkpoint verified — Bot resumed")
         _syncFeedback.value = "Checkpoint verified and session resumed"
+    }
+
+    // --- Browser Lifecycle & Crash Diagnostics Recovery ---
+    fun activateBrowserSession() {
+        _hasActivatedBrowserThisRun.value = true
+    }
+
+    fun retryBrowserEngine() {
+        container.tabManager.clearRuntimeError()
+        _hasActivatedBrowserThisRun.value = true
+        _browserRetryNonce.update { it + 1 }
+    }
+
+    fun openDiagnosticsScreen() {
+        AppCrashReporter.reloadFromDisk(app)
+        _showDiagnosticsScreen.value = true
+    }
+
+    fun dismissDiagnosticsScreen() {
+        AppCrashReporter.acknowledgeCurrent(app)
+        _showDiagnosticsScreen.value = false
+    }
+
+    fun clearCrashLog() {
+        AppCrashReporter.clearAll(app)
+        _showDiagnosticsScreen.value = false
+        _syncFeedback.value = "Crash report cleared"
+    }
+
+    fun clearAllSavedTabsAndOpenDashboard() = viewModelScope.launch {
+        runCatching { container.tabManager.closeAllTabs() }
+        val openIds = uiState.value.tabs.map { it.tabId }
+        openIds.forEach { id -> runCatching { engine.onTabClosed(id) } }
+        _selectedTargetByTab.value = emptyMap()
+        runCatching { db.workspaceDao().deleteAllTabs() }
+        _hasActivatedBrowserThisRun.value = false
+        container.tabManager.clearRuntimeError()
+        AppCrashReporter.acknowledgeCurrent(app)
+        _showDiagnosticsScreen.value = false
+        _navigationRequests.tryEmit("home")
+        _syncFeedback.value = "Saved browser tabs cleared safely"
     }
 
     // --- Sportsbooks & Multi-Tab GeckoView Browser ---
@@ -847,6 +918,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openSportsbookTab(site: SportsbookSiteEntity) = viewModelScope.launch {
+        _hasActivatedBrowserThisRun.value = true
+        container.tabManager.clearRuntimeError()
         val currentState = uiState.value
         val existing = currentState.tabs.firstOrNull { it.providerId == site.providerId }
         if (existing != null) {
@@ -907,6 +980,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun addGameTabForActiveProvider(gameTitle: String) = viewModelScope.launch {
+        _hasActivatedBrowserThisRun.value = true
         val currentState = uiState.value
         val activeTab = currentState.tabs.firstOrNull { it.isActiveTab == 1 }
             ?: currentState.tabs.firstOrNull()
@@ -971,6 +1045,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectTab(tabId: String) = viewModelScope.launch {
+        _hasActivatedBrowserThisRun.value = true
         db.workspaceDao().setActiveTab(tabId)
     }
 
@@ -1040,6 +1115,9 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             ?: remaining.firstOrNull()
         if (fallback != null) {
             db.workspaceDao().setActiveTab(fallback.tabId)
+        } else {
+            _hasActivatedBrowserThisRun.value = false
+            container.tabManager.clearRuntimeError()
         }
     }
 
@@ -1741,6 +1819,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
      * and prepares the bot HUD for immediate play.
      */
     fun launchTargetSplitSession(splitId: String, onReady: () -> Unit = {}) = viewModelScope.launch {
+        _hasActivatedBrowserThisRun.value = true
+        container.tabManager.clearRuntimeError()
         val split = db.targetDao().getSplitById(splitId) ?: return@launch
         val parentTarget = db.targetDao().getTargetById(split.targetId)
         val currentState = uiState.value
@@ -1826,6 +1906,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         preferredGameId: String? = null,
         onReady: () -> Unit = {}
     ) = viewModelScope.launch {
+        _hasActivatedBrowserThisRun.value = true
+        container.tabManager.clearRuntimeError()
         val target = db.targetDao().getTargetById(targetId) ?: return@launch
         val splits = db.targetDao().getSplitsForTarget(targetId)
         val nextSplit = if (preferredGameId.isNullOrBlank()) {
@@ -2997,12 +3079,21 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val paperSimulation: PaperSimulationSummary?
     )
 
+    private data class DiagnosticsBundle(
+        val browserRuntimeError: String?,
+        val hasActivatedBrowserThisRun: Boolean,
+        val browserRetryNonce: Int,
+        val latestCrashReport: CrashReport?,
+        val showDiagnosticsScreen: Boolean
+    )
+
     private data class BrowserBridgeBundle(
         val extensionConnected: Boolean,
         val tabTelemetry: Map<String, LiveTabTelemetry>,
         val engineSnapshots: Map<String, TabRuntimeSnapshot>,
         val tabNavigation: Map<String, TabNavigationSnapshot>,
-        val updateDownloadProgress: Int?
+        val updateDownloadProgress: Int?,
+        val diagnostics: DiagnosticsBundle
     )
 
     private data class AuthRealtimeBundle(

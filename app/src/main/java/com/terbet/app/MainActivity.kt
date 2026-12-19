@@ -61,6 +61,7 @@ import com.terbet.feature.auth.LoginScreen
 import com.terbet.feature.autopilot.AutopilotSettingsScreen
 import com.terbet.feature.browser.BrowserScreen
 import com.terbet.feature.dashboard.DashboardScreen
+import com.terbet.feature.diagnostics.DiagnosticsRecoveryScreen
 import com.terbet.feature.home.HomepageScreen
 import com.terbet.feature.security.AppLockScreen
 import com.terbet.feature.security.OledShieldOverlay
@@ -275,6 +276,9 @@ private fun TerBetRootHost(
     }
 
     fun navigateToTab(tabId: String) {
+        if (tabId == "browser") {
+            viewModel.activateBrowserSession()
+        }
         val route: Any = when (tabId) {
             "browser" -> RouteBrowser
             "strategies" -> RouteStrategies
@@ -287,6 +291,18 @@ private fun TerBetRootHost(
             launchSingleTop = true
             restoreState = true
         }
+    }
+
+    // 0. Copyable Crash Diagnostics & Safe Recovery screen (shown BEFORE mounting any browser tab)
+    if (state.showDiagnosticsScreen) {
+        DiagnosticsRecoveryScreen(
+            report = state.latestCrashReport,
+            savedTabCount = state.tabs.size,
+            onDismissKeepTabsPaused = viewModel::dismissDiagnosticsScreen,
+            onClearTabsAndOpenDashboard = viewModel::clearAllSavedTabsAndOpenDashboard,
+            onClearReport = viewModel::clearCrashLog
+        )
+        return
     }
 
     // 1. Device-limit blocked state always shows the resolution screen
@@ -439,7 +455,7 @@ private fun TerBetRootHost(
         !showMemberHomepage &&
         state.lockState != LockState.LOCKED &&
         !state.oledDimActive
-    val keepBrowserMounted = state.tabs.isNotEmpty() || isBrowserSelected
+    val keepBrowserMounted = isBrowserSelected || (state.hasActivatedBrowserThisRun && state.tabs.isNotEmpty())
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
@@ -523,7 +539,9 @@ private fun TerBetRootHost(
                             onAssignTabStrategy = viewModel::assignStrategyToTab,
                             onApplyLiveTabStrategyEdit = viewModel::applyLiveTabStrategyEdit,
                             onApproveCeilingOverride = viewModel::approveCeilingOverride,
-                            onDismissCeilingOverride = viewModel::dismissCeilingOverride
+                            onDismissCeilingOverride = viewModel::dismissCeilingOverride,
+                            onRetryBrowserEngine = viewModel::retryBrowserEngine,
+                            onOpenDiagnostics = viewModel::openDiagnosticsScreen
                         )
                     }
                 }

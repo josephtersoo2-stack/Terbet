@@ -290,6 +290,7 @@ class TerBetApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        runCatching { com.terbet.core.diagnostics.AppCrashReporter.install(this) }
         // Load native SQLCipher library once before any Room database access
         runCatching { System.loadLibrary("sqlcipher") }
 
