@@ -76,15 +76,22 @@ jobs:
           ALIGNED_APK="release-artifact/aligned.apk"
           FINAL_APK="release-artifact/${APK_NAME}"
 
-          # 1. Align strictly BEFORE signing (4-byte resources.arsc + 16KB page alignment)
-          "$BUILD_TOOLS/zipalign" -f -P 16 4 "$RAW_APK" "$ALIGNED_APK"
+          # 1. Strip any prior Gradle signature entries so re-alignment + apksigner starts from a clean archive
+          CLEAN_UNSIGNED_APK="release-artifact/unsigned.apk"
+          cp "$RAW_APK" "$CLEAN_UNSIGNED_APK"
+          zip -d "$CLEAN_UNSIGNED_APK" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" "META-INF/MANIFEST.MF" >/dev/null 2>&1 || true
 
-          # 2. Sign with APK Signature Schemes v1 + v2 + v3 for full compatibility across all Android OEMs
+          # 2. Align strictly BEFORE signing (4-byte resources.arsc + 16KB page alignment)
+          "$BUILD_TOOLS/zipalign" -f -P 16 4 "$CLEAN_UNSIGNED_APK" "$ALIGNED_APK"
+          rm -f "$CLEAN_UNSIGNED_APK"
+
+          # 3. Sign with APK Signature Schemes v1 + v2 + v3 for full compatibility across all Android OEMs
           "$BUILD_TOOLS/apksigner" sign \
             --ks "$KEYSTORE_PATH" \
             --ks-key-alias upload \
             --ks-pass "pass:$STORE_PASSWORD" \
             --key-pass "pass:$KEY_PASSWORD" \
+            --min-sdk-version 24 \
             --v1-signing-enabled true \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
@@ -92,9 +99,12 @@ jobs:
             "$ALIGNED_APK"
           rm -f "$ALIGNED_APK" release-artifact/*.idsig
 
-          # 3. Verify alignment, v1/v2/v3 cryptographic signatures, and manifest versionCode
+          # 4. Verify alignment, v1/v2/v3 cryptographic signatures, and manifest versionCode
           "$BUILD_TOOLS/zipalign" -c -P 16 4 "$FINAL_APK"
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$FINAL_APK"
+          VERIFY_OUT=$("$BUILD_TOOLS/apksigner" verify --verbose --min-sdk-version 24 --print-certs "$FINAL_APK")
+          echo "$VERIFY_OUT"
+          CERT_SHA256=$(echo "$VERIFY_OUT" | grep -m1 "certificate SHA-256 digest:" | awk '{print $NF}' || echo "unknown")
+          echo "CERT_SHA256=$CERT_SHA256" >> "$GITHUB_ENV"
           BADGING=$("$BUILD_TOOLS/aapt2" dump badging "$FINAL_APK")
           echo "$BADGING" | head -n 10
           echo "$BADGING" | grep -q "versionCode='${VERSION_CODE}'"
@@ -119,13 +129,13 @@ jobs:
               "${FINAL_APK}.sha256" \
               --clobber
             gh release edit latest \
-              --notes "Direct Android APK download (no ZIP extraction needed). Build ${VERSION_CODE} (${APK_NAME}), commit ${GITHUB_SHA::7}."
+              --notes "Direct Android APK download (no ZIP extraction needed). Build ${VERSION_CODE} (${APK_NAME}), commit ${GITHUB_SHA::7}, cert ${CERT_SHA256::12}."
           else
             gh release create latest \
               "$FINAL_APK" \
               "${FINAL_APK}.sha256" \
               --title "TerBet Latest APK" \
-              --notes "Direct Android APK download (no ZIP extraction needed). Build ${VERSION_CODE} (${APK_NAME}), commit ${GITHUB_SHA::7}." \
+              --notes "Direct Android APK download (no ZIP extraction needed). Build ${VERSION_CODE} (${APK_NAME}), commit ${GITHUB_SHA::7}, cert ${CERT_SHA256::12}." \
               --target "${GITHUB_SHA}"
           fi
 
