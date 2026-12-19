@@ -22,9 +22,25 @@ class KeystoreCryptoManager {
         const val BIOMETRIC_KEY_ALIAS = "terbet_biometric_key"
     }
 
-    fun getOrCreateMasterKey(): SecretKey {
+    fun getOrCreateMasterKey(forceRegenerate: Boolean = false): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (keyStore.getKey(DB_MASTER_KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        if (forceRegenerate) {
+            runCatching {
+                if (keyStore.containsAlias(DB_MASTER_KEY_ALIAS)) {
+                    keyStore.deleteEntry(DB_MASTER_KEY_ALIAS)
+                }
+            }
+        } else {
+            val existing = runCatching {
+                keyStore.getKey(DB_MASTER_KEY_ALIAS, null) as? SecretKey
+            }.getOrNull()
+            if (existing != null) return existing
+            runCatching {
+                if (keyStore.containsAlias(DB_MASTER_KEY_ALIAS)) {
+                    keyStore.deleteEntry(DB_MASTER_KEY_ALIAS)
+                }
+            }
+        }
 
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
@@ -42,8 +58,19 @@ class KeystoreCryptoManager {
     }
 
     fun encryptWithMasterKey(plaintext: ByteArray): EncryptedSecretBlob {
+        return runCatching {
+            performMasterEncrypt(plaintext, forceRegenerateKey = false)
+        }.getOrElse {
+            performMasterEncrypt(plaintext, forceRegenerateKey = true)
+        }
+    }
+
+    private fun performMasterEncrypt(
+        plaintext: ByteArray,
+        forceRegenerateKey: Boolean
+    ): EncryptedSecretBlob {
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey(forceRegenerate = forceRegenerateKey))
         val ciphertext = cipher.doFinal(plaintext)
         return EncryptedSecretBlob(
             ciphertextBase64 = Base64.encodeToString(ciphertext, Base64.NO_WRAP),

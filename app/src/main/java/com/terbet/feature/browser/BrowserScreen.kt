@@ -938,27 +938,36 @@ fun BrowserScreen(
             } else {
                 AndroidView(
                     factory = { context ->
-                        GeckoView(context).also { view ->
-                            view.setBackgroundColor(viewportBgArgb)
-                            view.coverUntilFirstPaint(viewportBgArgb)
-                            geckoViewHolder.value = view
-                            frameCapturer?.attachView(view)
-                            val session = tabManager.getOrCreateSession(activeTab.tabId, activeTab.currentUrl)
-                            view.setSession(session)
-                        }
-                    },
-                    update = { view ->
-                        geckoViewHolder.value = view
-                        val targetSession = tabManager.getOrCreateSession(activeTab.tabId, activeTab.currentUrl)
-                        if (view.session !== targetSession) {
-                            runCatching { view.releaseSession() }
-                            view.setSession(targetSession)
-                            if (isBrowserVisible) {
-                                runCatching { view.requestNewSurface() }
+                        runCatching {
+                            GeckoView(context).also { view ->
+                                view.setBackgroundColor(viewportBgArgb)
+                                view.coverUntilFirstPaint(viewportBgArgb)
+                                geckoViewHolder.value = view
+                                frameCapturer?.attachView(view)
+                                val session = tabManager.getOrCreateSession(activeTab.tabId, activeTab.currentUrl)
+                                view.setSession(session)
+                            }
+                        }.getOrElse {
+                            android.widget.FrameLayout(context).apply {
+                                setBackgroundColor(viewportBgArgb)
                             }
                         }
-                        if (isBrowserVisible) {
-                            frameCapturer?.attachView(view)
+                    },
+                    update = { hostView ->
+                        val view = hostView as? GeckoView ?: return@AndroidView
+                        geckoViewHolder.value = view
+                        runCatching {
+                            val targetSession = tabManager.getOrCreateSession(activeTab.tabId, activeTab.currentUrl)
+                            if (view.session !== targetSession) {
+                                runCatching { view.releaseSession() }
+                                view.setSession(targetSession)
+                                if (isBrowserVisible) {
+                                    runCatching { view.requestNewSurface() }
+                                }
+                            }
+                            if (isBrowserVisible) {
+                                frameCapturer?.attachView(view)
+                            }
                         }
                     },
                     modifier = Modifier

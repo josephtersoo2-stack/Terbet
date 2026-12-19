@@ -13,7 +13,7 @@ class DatabasePassphraseProvider(
      * Caller should zero out the returned array after SupportOpenHelperFactory initialization.
      */
     suspend fun getOrCreatePassphrase(): ByteArray {
-        val existing = preferencesRepository.getEncryptedDbPassphrase()
+        val existing = runCatching { preferencesRepository.getEncryptedDbPassphrase() }.getOrNull()
         if (existing != null) {
             return runCatching { cryptoManager.decryptWithMasterKey(existing) }
                 .getOrElse { generateAndStoreNewPassphrase() }
@@ -24,8 +24,10 @@ class DatabasePassphraseProvider(
     private suspend fun generateAndStoreNewPassphrase(): ByteArray {
         val raw = ByteArray(32)
         SecureRandom().nextBytes(raw)
-        val encrypted = cryptoManager.encryptWithMasterKey(raw)
-        preferencesRepository.saveEncryptedDbPassphrase(encrypted)
+        runCatching {
+            val encrypted = cryptoManager.encryptWithMasterKey(raw)
+            preferencesRepository.saveEncryptedDbPassphrase(encrypted)
+        }
         return raw
     }
 

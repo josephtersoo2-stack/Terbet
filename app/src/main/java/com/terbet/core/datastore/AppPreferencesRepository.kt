@@ -2,9 +2,11 @@ package com.terbet.core.datastore
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -16,13 +18,15 @@ import com.terbet.core.model.MoneyMath
 import com.terbet.core.model.OrchestratorMode
 import com.terbet.core.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.math.BigDecimal
 import java.util.UUID
 
 private val Context.terBetDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "terbet_preferences"
+    name = "terbet_preferences",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
 )
 
 data class AppPreferences(
@@ -130,7 +134,11 @@ class AppPreferencesRepository(private val context: Context) {
         val LOCKOUT_ELAPSED_MS = longPreferencesKey("lockout_until_elapsed_ms")
     }
 
-    val preferencesFlow: Flow<AppPreferences> = context.terBetDataStore.data.map { prefs ->
+    private val safeData: Flow<Preferences> = context.terBetDataStore.data.catch {
+        emit(emptyPreferences())
+    }
+
+    val preferencesFlow: Flow<AppPreferences> = safeData.map { prefs ->
         AppPreferences(
             themeMode = prefs[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
                 ?: ThemeMode.DARK,
@@ -185,13 +193,14 @@ class AppPreferencesRepository(private val context: Context) {
         )
     }
 
-    suspend fun getSnapshot(): AppPreferences = preferencesFlow.first()
+    suspend fun getSnapshot(): AppPreferences =
+        runCatching { preferencesFlow.first() }.getOrDefault(AppPreferences())
 
     suspend fun getOrCreateDeviceUuid(): String {
-        val current = context.terBetDataStore.data.first()[Keys.DEVICE_UUID]
+        val current = runCatching { safeData.first()[Keys.DEVICE_UUID] }.getOrNull()
         if (!current.isNullOrBlank()) return current
         val generated = UUID.randomUUID().toString()
-        context.terBetDataStore.edit { it[Keys.DEVICE_UUID] = generated }
+        runCatching { context.terBetDataStore.edit { it[Keys.DEVICE_UUID] = generated } }
         return generated
     }
 
@@ -356,7 +365,7 @@ class AppPreferencesRepository(private val context: Context) {
     }
 
     suspend fun isCalibrationV2Purged(): Boolean {
-        return context.terBetDataStore.data.first()[Keys.CALIBRATION_V2_PURGED] ?: false
+        return runCatching { safeData.first()[Keys.CALIBRATION_V2_PURGED] ?: false }.getOrDefault(false)
     }
 
     suspend fun markCalibrationV2Purged() {
@@ -395,31 +404,35 @@ class AppPreferencesRepository(private val context: Context) {
 
     // Encrypted DB passphrase blob
     suspend fun getEncryptedDbPassphrase(): EncryptedSecretBlob? {
-        val prefs = context.terBetDataStore.data.first()
+        val prefs = runCatching { safeData.first() }.getOrNull() ?: return null
         val ct = prefs[Keys.DB_PASS_CT] ?: return null
         val iv = prefs[Keys.DB_PASS_IV] ?: return null
         return EncryptedSecretBlob(ct, iv)
     }
 
     suspend fun saveEncryptedDbPassphrase(blob: EncryptedSecretBlob) {
-        context.terBetDataStore.edit {
-            it[Keys.DB_PASS_CT] = blob.ciphertextBase64
-            it[Keys.DB_PASS_IV] = blob.ivBase64
+        runCatching {
+            context.terBetDataStore.edit {
+                it[Keys.DB_PASS_CT] = blob.ciphertextBase64
+                it[Keys.DB_PASS_IV] = blob.ivBase64
+            }
         }
     }
 
     // Encrypted API Bearer Token blob
     suspend fun getEncryptedApiToken(): EncryptedSecretBlob? {
-        val prefs = context.terBetDataStore.data.first()
+        val prefs = runCatching { safeData.first() }.getOrNull() ?: return null
         val ct = prefs[Keys.API_TOKEN_CT] ?: return null
         val iv = prefs[Keys.API_TOKEN_IV] ?: return null
         return EncryptedSecretBlob(ct, iv)
     }
 
     suspend fun saveEncryptedApiToken(blob: EncryptedSecretBlob) {
-        context.terBetDataStore.edit {
-            it[Keys.API_TOKEN_CT] = blob.ciphertextBase64
-            it[Keys.API_TOKEN_IV] = blob.ivBase64
+        runCatching {
+            context.terBetDataStore.edit {
+                it[Keys.API_TOKEN_CT] = blob.ciphertextBase64
+                it[Keys.API_TOKEN_IV] = blob.ivBase64
+            }
         }
     }
 
@@ -432,7 +445,7 @@ class AppPreferencesRepository(private val context: Context) {
 
     // PIN Credential & Brute-Force Guard
     suspend fun getPinCredential(): PinCredentialRecord? {
-        val prefs = context.terBetDataStore.data.first()
+        val prefs = runCatching { safeData.first() }.getOrNull() ?: return null
         val salt = prefs[Keys.PIN_SALT] ?: return null
         val hash = prefs[Keys.PIN_HASH] ?: return null
         val len = prefs[Keys.PIN_LENGTH] ?: 4
@@ -458,7 +471,7 @@ class AppPreferencesRepository(private val context: Context) {
     }
 
     suspend fun getBruteForceState(): BruteForceState {
-        val prefs = context.terBetDataStore.data.first()
+        val prefs = runCatching { safeData.first() }.getOrNull() ?: return BruteForceState()
         return BruteForceState(
             failedAttempts = prefs[Keys.FAILED_PIN_ATTEMPTS] ?: 0,
             lockoutUntilEpochMs = prefs[Keys.LOCKOUT_EPOCH_MS] ?: 0L,

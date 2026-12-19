@@ -27,12 +27,14 @@ class BiometricAuthManager(
         BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK
 
     fun checkAvailability(): BiometricAvailability {
-        val manager = BiometricManager.from(context)
-        return when (manager.canAuthenticate(allowedAuthenticators)) {
-            BiometricManager.BIOMETRIC_SUCCESS -> BiometricAvailability.Available
-            BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> BiometricAvailability.NotEnrolled
-            else -> BiometricAvailability.Unavailable
-        }
+        return runCatching {
+            val manager = BiometricManager.from(context)
+            when (manager.canAuthenticate(allowedAuthenticators)) {
+                BiometricManager.BIOMETRIC_SUCCESS -> BiometricAvailability.Available
+                BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> BiometricAvailability.NotEnrolled
+                else -> BiometricAvailability.Unavailable
+            }
+        }.getOrDefault(BiometricAvailability.Unavailable)
     }
 
     fun authenticate(
@@ -50,34 +52,34 @@ class BiometricAuthManager(
             return
         }
 
-        val executor = ContextCompat.getMainExecutor(activity)
-        val prompt = BiometricPrompt(
-            activity,
-            executor,
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    onResult(BiometricAuthOutcome.Succeeded)
-                }
-
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    onResult(BiometricAuthOutcome.FailedOrCancelled(errString.toString()))
-                }
-
-                override fun onAuthenticationFailed() {
-                    // Handled inline by OS dialog; keep prompt open until cancelled or succeeded.
-                }
-            }
-        )
-
-        val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Unlock TerBet")
-            .setSubtitle("Verify Face ID or fingerprint to access trading console")
-            .setNegativeButtonText("Use PIN")
-            .setConfirmationRequired(false)
-            .setAllowedAuthenticators(allowedAuthenticators)
-            .build()
-
         runCatching {
+            val executor = ContextCompat.getMainExecutor(activity)
+            val prompt = BiometricPrompt(
+                activity,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        onResult(BiometricAuthOutcome.Succeeded)
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        onResult(BiometricAuthOutcome.FailedOrCancelled(errString.toString()))
+                    }
+
+                    override fun onAuthenticationFailed() {
+                        // Handled inline by OS dialog; keep prompt open until cancelled or succeeded.
+                    }
+                }
+            )
+
+            val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock TerBet")
+                .setSubtitle("Verify Face ID or fingerprint to access trading console")
+                .setNegativeButtonText("Use PIN")
+                .setConfirmationRequired(false)
+                .setAllowedAuthenticators(allowedAuthenticators)
+                .build()
+
             prompt.authenticate(promptInfo)
         }.onFailure { err ->
             onResult(BiometricAuthOutcome.FailedOrCancelled(err.localizedMessage ?: "Biometric prompt failed"))

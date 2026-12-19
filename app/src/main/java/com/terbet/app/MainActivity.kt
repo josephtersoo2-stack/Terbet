@@ -81,41 +81,47 @@ class MainActivity : FragmentActivity() {
     private val viewModel: TerBetViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        installSplashScreen()
+        runCatching { installSplashScreen() }
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        runCatching { enableEdgeToEdge() }
 
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
 
             // Dynamically apply FLAG_SECURE (opt-in Privacy Shield), FLAG_KEEP_SCREEN_ON, and OLED 1% brightness
             LaunchedEffect(state.preferences.hideInRecents) {
-                if (state.preferences.hideInRecents) {
-                    window.setFlags(
-                        WindowManager.LayoutParams.FLAG_SECURE,
-                        WindowManager.LayoutParams.FLAG_SECURE
-                    )
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                runCatching {
+                    if (state.preferences.hideInRecents) {
+                        window.setFlags(
+                            WindowManager.LayoutParams.FLAG_SECURE,
+                            WindowManager.LayoutParams.FLAG_SECURE
+                        )
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
                 }
             }
 
             LaunchedEffect(state.preferences.keepScreenAwake, state.oledDimActive) {
-                if (state.preferences.keepScreenAwake || state.oledDimActive) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                runCatching {
+                    if (state.preferences.keepScreenAwake || state.oledDimActive) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
                 }
             }
 
             LaunchedEffect(state.oledDimActive) {
-                val lp = window.attributes
-                lp.screenBrightness = if (state.oledDimActive) {
-                    0.01f
-                } else {
-                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                runCatching {
+                    val lp = window.attributes
+                    lp.screenBrightness = if (state.oledDimActive) {
+                        0.01f
+                    } else {
+                        WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                    }
+                    window.attributes = lp
                 }
-                window.attributes = lp
             }
 
             // Runtime POST_NOTIFICATIONS request on Android 13+
@@ -127,12 +133,16 @@ class MainActivity : FragmentActivity() {
 
             LaunchedEffect(Unit) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    val granted = ContextCompat.checkSelfPermission(
-                        this@MainActivity,
-                        Manifest.permission.POST_NOTIFICATIONS
-                    ) == PackageManager.PERMISSION_GRANTED
+                    val granted = runCatching {
+                        ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                    }.getOrDefault(true)
                     if (!granted) {
-                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        runCatching {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
                     }
                 }
             }
@@ -153,9 +163,11 @@ class MainActivity : FragmentActivity() {
             }
 
             LaunchedEffect(isDarkTheme) {
-                val controller = WindowCompat.getInsetsController(window, window.decorView)
-                controller.isAppearanceLightStatusBars = !isDarkTheme
-                controller.isAppearanceLightNavigationBars = !isDarkTheme
+                runCatching {
+                    val controller = WindowCompat.getInsetsController(window, window.decorView)
+                    controller.isAppearanceLightStatusBars = !isDarkTheme
+                    controller.isAppearanceLightNavigationBars = !isDarkTheme
+                }
             }
 
             TerBetTheme(themeMode = state.preferences.themeMode) {

@@ -8,9 +8,11 @@ import androidx.room.TypeConverters
 import androidx.room.migration.Migration
 import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
 import com.terbet.core.model.MoneyMath
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import java.math.BigDecimal
+import java.util.Arrays
 import java.util.concurrent.TimeUnit
 
 @Database(
@@ -93,9 +95,39 @@ abstract class TerBetDatabase : RoomDatabase() {
     companion object {
         const val DATABASE_NAME = "terbet_vault.db"
 
+        private fun hasColumn(
+            db: SupportSQLiteDatabase,
+            tableName: String,
+            columnName: String
+        ): Boolean {
+            return runCatching {
+                db.query("PRAGMA table_info(`$tableName`)").use { cursor ->
+                    val nameIdx = cursor.getColumnIndex("name")
+                    if (nameIdx < 0) return false
+                    while (cursor.moveToNext()) {
+                        if (cursor.getString(nameIdx).equals(columnName, ignoreCase = true)) {
+                            return true
+                        }
+                    }
+                    false
+                }
+            }.getOrDefault(false)
+        }
+
+        private fun addColumnIfMissing(
+            db: SupportSQLiteDatabase,
+            tableName: String,
+            columnName: String,
+            columnDefinitionSql: String
+        ) {
+            if (!hasColumn(db, tableName, columnName)) {
+                db.execSQL("ALTER TABLE `$tableName` ADD COLUMN `$columnName` $columnDefinitionSql")
+            }
+        }
+
         val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE targets ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "targets", "title", "TEXT NOT NULL DEFAULT ''")
                 db.execSQL(
                     "DELETE FROM target_splits " +
                         "WHERE id IN ('split_super_hero', 'split_aviator', 'split_spacexy') " +
@@ -106,7 +138,7 @@ abstract class TerBetDatabase : RoomDatabase() {
 
         val MIGRATION_3_4 = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE targets ADD COLUMN strategy_id TEXT DEFAULT NULL")
+                addColumnIfMissing(db, "targets", "strategy_id", "TEXT DEFAULT NULL")
                 db.execSQL(
                     "DELETE FROM browser_tabs " +
                         "WHERE tab_id IN ('tab_super_hero', 'tab_aviator', 'tab_spacexy') " +
@@ -166,29 +198,29 @@ abstract class TerBetDatabase : RoomDatabase() {
 
         val MIGRATION_6_7 = object : Migration(6, 7) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE strategies ADD COLUMN progression_mode TEXT NOT NULL DEFAULT 'UNIFORM_MULTIPLIER'")
-                db.execSQL("ALTER TABLE strategies ADD COLUMN bet_panel_index INTEGER NOT NULL DEFAULT 1")
-                db.execSQL("ALTER TABLE strategies ADD COLUMN cold_pause_enabled INTEGER NOT NULL DEFAULT 1")
-                db.execSQL("ALTER TABLE strategies ADD COLUMN cold_pause_after_step INTEGER NOT NULL DEFAULT 3")
-                db.execSQL("ALTER TABLE strategies ADD COLUMN max_single_bet_cap REAL NOT NULL DEFAULT 15000.0")
-                db.execSQL("ALTER TABLE strategies ADD COLUMN max_sequence_risk_pct_wallet REAL NOT NULL DEFAULT 40.0")
-                db.execSQL("ALTER TABLE strategies ADD COLUMN on_max_step_loss_action TEXT NOT NULL DEFAULT 'STOP_AND_ALERT'")
+                addColumnIfMissing(db, "strategies", "progression_mode", "TEXT NOT NULL DEFAULT 'UNIFORM_MULTIPLIER'")
+                addColumnIfMissing(db, "strategies", "bet_panel_index", "INTEGER NOT NULL DEFAULT 1")
+                addColumnIfMissing(db, "strategies", "cold_pause_enabled", "INTEGER NOT NULL DEFAULT 1")
+                addColumnIfMissing(db, "strategies", "cold_pause_after_step", "INTEGER NOT NULL DEFAULT 3")
+                addColumnIfMissing(db, "strategies", "max_single_bet_cap", "REAL NOT NULL DEFAULT 15000.0")
+                addColumnIfMissing(db, "strategies", "max_sequence_risk_pct_wallet", "REAL NOT NULL DEFAULT 40.0")
+                addColumnIfMissing(db, "strategies", "on_max_step_loss_action", "TEXT NOT NULL DEFAULT 'STOP_AND_ALERT'")
 
-                db.execSQL("ALTER TABLE targets ADD COLUMN slice_lock_enabled INTEGER NOT NULL DEFAULT 1")
-                db.execSQL("ALTER TABLE targets ADD COLUMN rebalance_on_account_stop INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE targets ADD COLUMN session_pacing_enabled INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE targets ADD COLUMN inter_session_cooldown_minutes INTEGER NOT NULL DEFAULT 45")
+                addColumnIfMissing(db, "targets", "slice_lock_enabled", "INTEGER NOT NULL DEFAULT 1")
+                addColumnIfMissing(db, "targets", "rebalance_on_account_stop", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "targets", "session_pacing_enabled", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "targets", "inter_session_cooldown_minutes", "INTEGER NOT NULL DEFAULT 45")
 
-                db.execSQL("ALTER TABLE target_splits ADD COLUMN reference_wallet REAL NOT NULL DEFAULT 50000.0")
-                db.execSQL("ALTER TABLE target_splits ADD COLUMN account_daily_stop_loss REAL NOT NULL DEFAULT 18500.0")
-                db.execSQL("ALTER TABLE target_splits ADD COLUMN is_slice_locked INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "target_splits", "reference_wallet", "REAL NOT NULL DEFAULT 50000.0")
+                addColumnIfMissing(db, "target_splits", "account_daily_stop_loss", "REAL NOT NULL DEFAULT 18500.0")
+                addColumnIfMissing(db, "target_splits", "is_slice_locked", "INTEGER NOT NULL DEFAULT 0")
 
-                db.execSQL("ALTER TABLE bot_runtime_state ADD COLUMN tab_state TEXT NOT NULL DEFAULT 'IDLE'")
-                db.execSQL("ALTER TABLE bot_runtime_state ADD COLUMN cooloff_rounds_remaining INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE bot_runtime_state ADD COLUMN cooloff_until_ms INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE bot_runtime_state ADD COLUMN consecutive_clears INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE bot_runtime_state ADD COLUMN signal_valid_until_round INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE bot_runtime_state ADD COLUMN pending_config_edits_json TEXT DEFAULT NULL")
+                addColumnIfMissing(db, "bot_runtime_state", "tab_state", "TEXT NOT NULL DEFAULT 'IDLE'")
+                addColumnIfMissing(db, "bot_runtime_state", "cooloff_rounds_remaining", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "bot_runtime_state", "cooloff_until_ms", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "bot_runtime_state", "consecutive_clears", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "bot_runtime_state", "signal_valid_until_round", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "bot_runtime_state", "pending_config_edits_json", "TEXT DEFAULT NULL")
 
                 db.execSQL(
                     """
@@ -243,15 +275,19 @@ abstract class TerBetDatabase : RoomDatabase() {
         ): TerBetDatabase {
             runCatching { System.loadLibrary("sqlcipher") }
             val appContext = context.applicationContext
-            ensureVaultReadableOrReset(appContext, passphraseBytes)
+            val passphraseCopy = passphraseBytes.copyOf()
+            ensureVaultReadableOrReset(appContext, passphraseCopy)
 
-            val factory = SupportOpenHelperFactory(passphraseBytes.copyOf(), null, false)
+            val selfHealingFactory = SelfHealingSqlCipherFactory(
+                context = appContext,
+                passphraseCopy = passphraseCopy
+            )
             return Room.databaseBuilder(
                 appContext,
                 TerBetDatabase::class.java,
                 DATABASE_NAME
             )
-                .openHelperFactory(factory)
+                .openHelperFactory(selfHealingFactory)
                 .addMigrations(
                     MIGRATION_2_3,
                     MIGRATION_3_4,
@@ -261,6 +297,16 @@ abstract class TerBetDatabase : RoomDatabase() {
                 )
                 .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()
+        }
+
+        private fun deleteVaultFiles(context: Context, dbName: String = DATABASE_NAME) {
+            runCatching { context.deleteDatabase(dbName) }
+            val dbFile = context.getDatabasePath(dbName)
+            listOf("", "-wal", "-shm", "-journal").forEach { suffix ->
+                runCatching {
+                    java.io.File("${dbFile.absolutePath}$suffix").delete()
+                }
+            }
         }
 
         /**
@@ -278,7 +324,7 @@ abstract class TerBetDatabase : RoomDatabase() {
                     dbFile.absolutePath,
                     passphraseBytes.copyOf(),
                     null,
-                    net.zetetic.database.sqlcipher.SQLiteDatabase.OPEN_READONLY,
+                    net.zetetic.database.sqlcipher.SQLiteDatabase.OPEN_READWRITE,
                     null
                 )
                 probe.use { sqlDb ->
@@ -287,15 +333,82 @@ abstract class TerBetDatabase : RoomDatabase() {
                     }
                 }
                 true
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 false
             }
 
             if (!readable) {
-                context.deleteDatabase(DATABASE_NAME)
-                listOf("", "-wal", "-shm", "-journal").forEach { suffix ->
-                    runCatching {
-                        java.io.File("${dbFile.absolutePath}$suffix").delete()
+                deleteVaultFiles(context)
+            }
+        }
+
+        private class SelfHealingSqlCipherFactory(
+            private val context: Context,
+            private var passphraseCopy: ByteArray
+        ) : SupportSQLiteOpenHelper.Factory {
+            override fun create(
+                configuration: SupportSQLiteOpenHelper.Configuration
+            ): SupportSQLiteOpenHelper {
+                return SelfHealingSqlCipherHelper(context, configuration, passphraseCopy)
+            }
+        }
+
+        private class SelfHealingSqlCipherHelper(
+            private val context: Context,
+            private val configuration: SupportSQLiteOpenHelper.Configuration,
+            private val passphraseCopy: ByteArray
+        ) : SupportSQLiteOpenHelper {
+            private val lock = Any()
+            @Volatile
+            private var walEnabled: Boolean? = null
+
+            @Volatile
+            private var delegate: SupportSQLiteOpenHelper =
+                SupportOpenHelperFactory(passphraseCopy.copyOf(), null, false).create(configuration)
+
+            override val databaseName: String?
+                get() = delegate.databaseName
+
+            override fun setWriteAheadLoggingEnabled(enabled: Boolean) {
+                synchronized(lock) {
+                    walEnabled = enabled
+                    runCatching { delegate.setWriteAheadLoggingEnabled(enabled) }
+                }
+            }
+
+            override val writableDatabase: SupportSQLiteDatabase
+                get() = openWithSelfHealing { it.writableDatabase }
+
+            override val readableDatabase: SupportSQLiteDatabase
+                get() = openWithSelfHealing { it.readableDatabase }
+
+            override fun close() {
+                synchronized(lock) {
+                    runCatching { delegate.close() }
+                }
+            }
+
+            private fun openWithSelfHealing(
+                accessor: (SupportSQLiteOpenHelper) -> SupportSQLiteDatabase
+            ): SupportSQLiteDatabase {
+                synchronized(lock) {
+                    return try {
+                        val db = accessor(delegate)
+                        Arrays.fill(passphraseCopy, 0.toByte())
+                        db
+                    } catch (_: Throwable) {
+                        runCatching { delegate.close() }
+                        val targetName = configuration.name?.takeIf { it.isNotBlank() } ?: DATABASE_NAME
+                        deleteVaultFiles(context, targetName)
+                        val rebuilt = SupportOpenHelperFactory(passphraseCopy.copyOf(), null, false)
+                            .create(configuration)
+                        walEnabled?.let { enabled ->
+                            runCatching { rebuilt.setWriteAheadLoggingEnabled(enabled) }
+                        }
+                        delegate = rebuilt
+                        val db = accessor(rebuilt)
+                        Arrays.fill(passphraseCopy, 0.toByte())
+                        db
                     }
                 }
             }

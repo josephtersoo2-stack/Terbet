@@ -19,26 +19,33 @@ import java.util.Locale
 class SystemHealthManager(private val context: Context) {
 
     fun checkHealth(): SystemHealthSnapshot {
-        val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-        val ignoringBattery = powerManager.isIgnoringBatteryOptimizations(context.packageName)
+        val ignoringBattery = runCatching {
+            val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
+        }.getOrDefault(false)
 
         val hasNotifPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
+            runCatching {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            }.getOrDefault(false)
         } else {
             true
         }
 
         val networkConnected = isNetworkValidated()
-        val manufacturer = Build.MANUFACTURER.orEmpty()
+        val serviceRunning = runCatching {
+            BotServiceStateHolder.snapshot.value.isRunning
+        }.getOrDefault(false)
+        val manufacturer = runCatching { Build.MANUFACTURER.orEmpty() }.getOrDefault("")
         val (oemTitle, oemSteps) = resolveOemGuidance(manufacturer)
 
         return SystemHealthSnapshot(
             isIgnoringBatteryOptimizations = ignoringBattery,
             hasNotificationPermission = hasNotifPerm,
-            isForegroundServiceRunning = BotServiceStateHolder.snapshot.value.isRunning,
+            isForegroundServiceRunning = serviceRunning,
             isNetworkConnected = networkConnected,
             deviceManufacturer = manufacturer.ifBlank { "Android" },
             oemGuidanceTitle = oemTitle,
@@ -89,13 +96,13 @@ class SystemHealthManager(private val context: Context) {
         }
     }
 
-    private fun isNetworkValidated(): Boolean {
+    private fun isNetworkValidated(): Boolean = runCatching {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return false
         val network = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-    }
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }.getOrDefault(false)
 
     private fun resolveOemGuidance(rawManufacturer: String): Pair<String, List<String>> {
         val mfg = rawManufacturer.uppercase(Locale.US)

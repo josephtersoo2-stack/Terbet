@@ -1,6 +1,7 @@
 package com.terbet.app
 
 import android.app.Application
+import androidx.annotation.VisibleForTesting
 import com.terbet.adapter.OtaSelectorRepository
 import com.terbet.core.background.BotEngineService
 import com.terbet.core.background.CloudSyncWorker
@@ -20,6 +21,7 @@ import com.terbet.core.browser.vision.RoomFingerprintStore
 import com.terbet.core.browser.vision.TabPageController
 import com.terbet.core.database.TerBetDatabase
 import com.terbet.core.database.TerBetDatabaseSeeder
+import com.terbet.core.datastore.AppPreferences
 import com.terbet.core.datastore.AppPreferencesRepository
 import com.terbet.core.model.ThemeMode
 import com.terbet.core.model.browser.GameCommand
@@ -57,6 +59,7 @@ import com.terbet.strategy.target.TargetPortfolioManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -103,15 +106,22 @@ class TerBetAppContainer(private val application: Application) {
     var cachedShowLiveProfitOnLockScreen: Boolean = false
 
     val initialThemeMode: ThemeMode = runBlocking {
-        val prefs = preferencesRepository.getSnapshot()
+        val prefs = runCatching { preferencesRepository.getSnapshot() }
+            .getOrDefault(AppPreferences())
         cachedShowLiveProfitOnLockScreen = prefs.showLiveProfitOnLockScreen
         prefs.themeMode
     }
 
     val database: TerBetDatabase by lazy {
-        // SupportOpenHelperFactory clears the byte array internally once Room lazily opens the DB.
-        val passphrase = runBlocking { passphraseProvider.getOrCreatePassphrase() }
-        TerBetDatabase.createEncrypted(application, passphrase)
+        if (TerBetApplication.useInMemoryDatabaseForTest) {
+            TerBetDatabase.createInMemoryForTest(application)
+        } else {
+            // SupportOpenHelperFactory clears the byte array internally once Room lazily opens the DB.
+            val passphrase = runCatching {
+                runBlocking { passphraseProvider.getOrCreatePassphrase() }
+            }.getOrElse { ByteArray(32) }
+            TerBetDatabase.createEncrypted(application, passphrase)
+        }
     }
 
     val otaSelectorRepository: OtaSelectorRepository by lazy {
@@ -283,7 +293,7 @@ class TerBetApplication : Application() {
         // Load native SQLCipher library once before any Room database access
         runCatching { System.loadLibrary("sqlcipher") }
 
-        NotificationFactory.ensureChannels(this)
+        runCatching { NotificationFactory.ensureChannels(this) }
         container = TerBetAppContainer(this)
         container.appLockCoordinator.attachToProcessLifecycle()
 
@@ -317,5 +327,19 @@ class TerBetApplication : Application() {
             ServiceWatchdogWorker.schedule(this)
             CloudSyncWorker.schedulePeriodic(this)
         }
+    }
+
+    @VisibleForTesting
+    fun shutdownForTest() {
+        runCatching { container.tabHeartbeatWatchdog.stop() }
+        runCatching { container.realtimeManager.disconnect() }
+        runCatching { container.appScope.cancel() }
+        runCatching { container.database.close() }
+    }
+
+    companion object {
+        @VisibleForTesting
+        @Volatile
+        var useInMemoryDatabaseForTest: Boolean = false
     }
 }

@@ -99,6 +99,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -257,6 +258,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         db.sportsbookDao().observeEnabledSites()
     ) { strategies, targets, tabs, runtime, sites ->
         CoreDbBundle(strategies, targets, tabs, runtime, sites)
+    }.catch {
+        emit(CoreDbBundle(emptyList(), emptyList(), emptyList(), emptyList(), emptyList()))
     }
 
     private val secondaryDataFlow = combine(
@@ -267,6 +270,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         container.appLockCoordinator.lockState
     ) { ledger, unsynced, ota, prefs, lock ->
         SecondaryBundle(ledger, unsynced, ota?.configVersion ?: "v2.4", prefs, lock)
+    }.catch {
+        emit(SecondaryBundle(emptyList(), 0, "v2.4", AppPreferences(), LockState.UNLOCKED))
     }
 
     private val overlayFlow = combine(
@@ -332,6 +337,8 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             orchestratorConfig = orchEntity?.toDomain() ?: OrchestratorConfig(),
             pendingCeilingProposal = ceilingProposal
         )
+    }.catch {
+        emit(SavedLoginBundle(emptyList(), null, false, OrchestratorConfig(), null))
     }
 
     private val calibrationFlow = combine(
@@ -351,6 +358,20 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             showSavedLoginsPicker = savedLoginBundle.showPicker,
             orchestratorConfig = savedLoginBundle.orchestratorConfig,
             pendingCeilingProposal = savedLoginBundle.pendingCeilingProposal
+        )
+    }.catch {
+        emit(
+            CalibrationBundle(
+                fingerprints = emptyList(),
+                testFeedback = null,
+                inspectedHint = null,
+                isConfiguringGameUi = false,
+                savedLogins = emptyList(),
+                pendingSaveLogin = null,
+                showSavedLoginsPicker = false,
+                orchestratorConfig = OrchestratorConfig(),
+                pendingCeilingProposal = null
+            )
         )
     }
 
@@ -463,6 +484,16 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
             fleetTabSummaries = fleetSummaries,
             pendingCeilingProposal = phase6d.calibration.pendingCeilingProposal
         )
+    }.catch {
+        emit(
+            TerBetUiState(
+                preferences = AppPreferences(themeMode = container.initialThemeMode),
+                authState = container.tokenVault.authState.value,
+                health = container.systemHealthManager.checkHealth(),
+                currentMonthLabel = SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(Calendar.getInstance().time),
+                biometricAvailability = container.biometricAuthManager.checkAvailability()
+            )
+        )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
@@ -479,24 +510,30 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         // Persist real GeckoView URL changes into Room browser_tabs
         container.tabManager.setOnLocationChanged { tabId, newUrl ->
             viewModelScope.launch(Dispatchers.IO) {
-                db.workspaceDao().updateTabUrl(tabId, newUrl, System.currentTimeMillis())
+                runCatching {
+                    db.workspaceDao().updateTabUrl(tabId, newUrl, System.currentTimeMillis())
+                }
             }
         }
 
         // Sync live Daily profit progress to Foreground Service notification holder cleanly
         viewModelScope.launch(Dispatchers.IO) {
-            db.targetDao().observeActiveTargetForTimeframe(TargetTimeframe.DAILY.name).collect { rel ->
-                val target = rel?.target ?: return@collect
-                BotServiceStateHolder.updateTodayProgress(target.currentAmount, target.targetAmount)
-            }
+            db.targetDao().observeActiveTargetForTimeframe(TargetTimeframe.DAILY.name)
+                .catch { /* keep service alive if DB resets */ }
+                .collect { rel ->
+                    val target = rel?.target ?: return@collect
+                    BotServiceStateHolder.updateTodayProgress(target.currentAmount, target.targetAmount)
+                }
         }
 
         // Sync active & up to 3 passive scout tabs in TabManager
         viewModelScope.launch(Dispatchers.IO) {
-            db.workspaceDao().observeTabs().collect { tabs ->
-                val activeId = tabs.firstOrNull { it.isActiveTab == 1 }?.tabId ?: tabs.firstOrNull()?.tabId
-                container.tabManager.updateActiveAndScoutTabs(activeId, tabs.map { it.tabId })
-            }
+            db.workspaceDao().observeTabs()
+                .catch { /* ignore transient DB errors */ }
+                .collect { tabs ->
+                    val activeId = tabs.firstOrNull { it.isActiveTab == 1 }?.tabId ?: tabs.firstOrNull()?.tabId
+                    container.tabManager.updateActiveAndScoutTabs(activeId, tabs.map { it.tabId })
+                }
         }
 
         // Surface autonomous mid-game agent decisions & Co-Pilot approval cards into the Mission Feed
@@ -579,9 +616,11 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
 
         // Refresh AI quota on startup when authenticated, and fetch remote homepage visibility config
         viewModelScope.launch(Dispatchers.IO) {
-            container.cloudRepository.fetchAppClientConfig()
-            if (container.tokenVault.authState.value is AuthState.Authenticated) {
-                container.cloudRepository.fetchAgentQuota().onSuccess { _agentQuota.value = it }
+            runCatching {
+                container.cloudRepository.fetchAppClientConfig()
+                if (container.tokenVault.authState.value is AuthState.Authenticated) {
+                    container.cloudRepository.fetchAgentQuota().onSuccess { _agentQuota.value = it }
+                }
             }
         }
     }

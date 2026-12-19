@@ -48,6 +48,11 @@
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 
+# AndroidX Biometric & Core SplashScreen
+-keep class androidx.biometric.** { *; }
+-keep class androidx.core.splashscreen.** { *; }
+-dontwarn androidx.biometric.**
+
 # Ably Realtime SDK (uses Gson, MsgPack, and reflection internally)
 -keep class io.ably.** { *; }
 -keep class com.google.gson.** { *; }

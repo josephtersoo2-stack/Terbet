@@ -4,6 +4,7 @@ import android.os.SystemClock
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.terbet.core.datastore.AppPreferences
 import com.terbet.core.datastore.AppPreferencesRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,7 +36,9 @@ class AppLockCoordinator(
     private var hasCompletedInitialStart: Boolean = false
 
     fun attachToProcessLifecycle() {
-        ProcessLifecycleOwner.get().lifecycle.addObserver(this)
+        runCatching {
+            ProcessLifecycleOwner.get().lifecycle.addObserver(this)
+        }
     }
 
     override fun onStop(owner: LifecycleOwner) {
@@ -44,7 +47,8 @@ class AppLockCoordinator(
 
     override fun onStart(owner: LifecycleOwner) {
         scope.launch {
-            val prefs = preferencesRepository.getSnapshot()
+            val prefs = runCatching { preferencesRepository.getSnapshot() }
+                .getOrDefault(AppPreferences())
             if (!prefs.pinEnabled) {
                 _lockState.value = LockState.UNLOCKED
                 hasCompletedInitialStart = true
