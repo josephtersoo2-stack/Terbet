@@ -162,6 +162,7 @@ object GameUiControlRegistry {
 
     fun profileDisplayName(profileId: String?): String = when (profileId?.lowercase()) {
         PROFILE_SPRIBE_AVIATOR -> "Spribe Aviator"
+        "bc_game_crash" -> "BC.Game Crash"
         PROFILE_INLINE_AUTO_CRASH -> "Inline Crash"
         PROFILE_CALIBRATED_NATIVE -> "Calibrated Controls"
         else -> "Universal Auto"

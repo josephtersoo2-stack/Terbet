@@ -516,6 +516,23 @@
     return false;
   }
 
+  function isBcGameCrashPage() {
+    try {
+      const href = safeDecodeUrlLower(window.location.href || "");
+      if (href.includes("bc.game") && href.includes("/crash")) return true;
+      const bodyText = ((document.body && document.body.innerText) || "").toLowerCase();
+      if (
+        bodyText.includes("auto cash out") &&
+        bodyText.includes("amount") &&
+        bodyText.includes("chance") &&
+        (bodyText.includes("bet (next round)") || (bodyText.includes("manual") && bodyText.includes("auto")))
+      ) {
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   /**
    * Detects the human-readable crash game title from the live frame URL or header title bar.
    * Checks specific compound titles (e.g. "Best Aviator") BEFORE generic tokens like "aviator" / "spribe",
@@ -523,6 +540,9 @@
    * Best Aviator (3-panel) never collapses to "Aviator".
    */
   function detectActiveGameTitle(isVerifiedGameFrame) {
+    if (isBcGameCrashPage()) {
+      return "Crash";
+    }
     const href = safeDecodeUrlLower(window.location.href || "");
     const compactHref = href.replace(/[^a-z0-9]+/g, "");
     const specificUrlHints = [
@@ -1196,6 +1216,7 @@
 
     lastStateHash = hash;
     lastEmitTs = now;
+    updateStaleWatchdogState(inGame, isReconnecting, phase, reportedMult, history, now);
     sendNative(snapshot);
   }
 
@@ -2245,6 +2266,9 @@
   }
 
   function detectActiveGameUiProfile(profileHint, root) {
+    if (isBcGameCrashPage()) {
+      return { id: "bc_game_crash", label: "BC.Game Crash", hasAutoTab: false };
+    }
     const href = (window.location.href || "").toLowerCase();
     const hint = String(profileHint || "").toLowerCase();
     const hasSpribeControl = Boolean(document.querySelector("app-bet-control")) ||
@@ -2261,6 +2285,72 @@
       return { id: "inline_auto_crash", label: "Inline Crash", hasAutoTab: false };
     }
     return { id: "universal_heuristic", label: "Universal Auto", hasAutoTab: false };
+  }
+
+  function findLabeledNumericInput(scope, labelRegex) {
+    try {
+      const labels = Array.from((scope || document).querySelectorAll("label, div, span, p")).filter((el) => {
+        if (!isElementVisible(el)) return false;
+        if (el.children && el.children.length > 2) return false;
+        const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+        return txt.length >= 3 && txt.length <= 28 && labelRegex.test(txt);
+      });
+      labels.sort((a, b) => {
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        return (ra.width * ra.height) - (rb.width * rb.height);
+      });
+      for (const lbl of labels) {
+        let cur = lbl.parentElement;
+        for (let depth = 0; depth < 4 && cur && cur !== document.body; depth++) {
+          const inputs = Array.from(cur.querySelectorAll("input[type='text'], input[type='number'], input:not([type])"))
+            .filter((inp) => inp.type !== "checkbox" && !inp.readOnly && !inp.disabled && isElementVisible(inp));
+          if (inputs.length === 1) return inputs[0];
+          if (inputs.length > 1) {
+            const lr = lbl.getBoundingClientRect();
+            const belowOrNearest = inputs
+              .filter((inp) => inp.getBoundingClientRect().top >= lr.top - 12)
+              .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+            if (belowOrNearest.length > 0) return belowOrNearest[0];
+          }
+          cur = cur.parentElement;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function findBcGameCrashInputs(scope) {
+    const root = scope || document;
+    let stakeEl = findLabeledNumericInput(root, /^amount\b/i) || findLabeledNumericInput(document, /^amount\b/i);
+    let oddsEl = findLabeledNumericInput(root, /^auto\s*cash\s*out\b/i) || findLabeledNumericInput(document, /^auto\s*cash\s*out\b/i);
+    if (!stakeEl || !oddsEl || stakeEl === oddsEl) {
+      const visibleInputs = Array.from(document.querySelectorAll("input[type='text'], input[type='number'], input:not([type])"))
+        .filter((inp) => {
+          if (inp.type === "checkbox" || inp.readOnly || inp.disabled || !isElementVisible(inp)) return false;
+          const ph = (inp.getAttribute("placeholder") || "").toLowerCase();
+          if (ph.includes("search") || ph.includes("chat") || ph.includes("message")) return false;
+          return true;
+        })
+        .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+      if (!stakeEl && visibleInputs.length >= 1) stakeEl = visibleInputs[0];
+      if ((!oddsEl || oddsEl === stakeEl) && visibleInputs.length >= 2) {
+        oddsEl = visibleInputs.find((i) => i !== stakeEl) || null;
+      }
+    }
+    let clearBtnEl = null;
+    if (oddsEl && oddsEl.parentElement) {
+      const siblingBtns = Array.from(oddsEl.parentElement.querySelectorAll("button, span, div, i")).filter((b) => {
+        if (b === oddsEl || !isElementVisible(b)) return false;
+        const r = b.getBoundingClientRect();
+        if (r.width > 42 || r.height > 42) return false;
+        const t = (b.innerText || b.textContent || "").trim();
+        const cls = String(b.className || "").toLowerCase();
+        return t === "×" || t === "x" || t === "X" || cls.includes("clear") || cls.includes("close");
+      });
+      if (siblingBtns.length > 0) clearBtnEl = siblingBtns[0];
+    }
+    return { stakeEl, oddsEl, clearBtnEl };
   }
 
   function findAutoTabInPanel(root) {
@@ -2556,6 +2646,81 @@
       const stakeNum = Number(targetStake);
       const stakeStr = Number.isFinite(stakeNum) && stakeNum > 0 ? formatStakeForTyping(stakeNum) : null;
       let autoTabActive = !profile.hasAutoTab;
+
+      // Dedicated BC.Game Crash inline path: NO Auto tab switch (it's below Bet),
+      // NO toggles — fill Amount + Auto cash out only, and NEVER tap Bet (Next Round).
+      if (profile.id === "bc_game_crash") {
+        const bcInputs = findBcGameCrashInputs(root);
+        let configuredOddsNum = null;
+        if (bcInputs.oddsEl && oddsStr) {
+          const targetNum = parseFloat(oddsStr);
+          const currentVal = parseNumericText(bcInputs.oddsEl.value);
+          if (currentVal !== null && Math.abs(currentVal - targetNum) < 0.005) {
+            configuredOddsNum = currentVal;
+          } else {
+            const verifiedOdds = await setAndVerifyNumericInput(
+              bcInputs.oddsEl,
+              targetNum,
+              oddsStr,
+              0.005,
+              charDelayMs,
+              bcInputs.clearBtnEl,
+              null
+            );
+            if (verifiedOdds.ok) {
+              configuredOddsNum = verifiedOdds.actual;
+            }
+          }
+          if (configuredOddsNum !== null) {
+            panelLastConfiguredOdds[panel] = configuredOddsNum;
+          }
+        }
+
+        let configuredStakeNum = null;
+        if (bcInputs.stakeEl && stakeStr) {
+          const currentStakeVal = parseNumericText(bcInputs.stakeEl.value);
+          if (currentStakeVal !== null && Math.abs(currentStakeVal - stakeNum) < 0.01) {
+            configuredStakeNum = currentStakeVal;
+          } else {
+            const verifiedStake = await setAndVerifyNumericInput(
+              bcInputs.stakeEl,
+              stakeNum,
+              stakeStr,
+              0.01,
+              charDelayMs,
+              null,
+              null
+            );
+            if (verifiedStake.ok) {
+              configuredStakeNum = verifiedStake.actual;
+            }
+          }
+        }
+
+        const oddsReady = !oddsStr || configuredOddsNum !== null;
+        const stakeReady = !stakeStr || configuredStakeNum !== null;
+        const ready = Boolean(bcInputs.stakeEl && bcInputs.oddsEl) && oddsReady && stakeReady;
+        const stakeBadge = configuredStakeNum !== null ? ` • Amount ₦${formatStakeForTyping(configuredStakeNum)}` : "";
+
+        sendNative({
+          type: "GAME_UI_CONFIGURED",
+          tabId: "session",
+          panel: panel,
+          profileId: profile.id,
+          profileLabel: profile.label,
+          autoTabActive: true,
+          autoBetDisabled: true,
+          autoCashoutEnabled: Boolean(oddsReady && bcInputs.oddsEl),
+          configuredOdds: configuredOddsNum,
+          configuredStake: configuredStakeNum,
+          ready: ready,
+          message: ready
+            ? `BC.Game Crash ready${stakeBadge} • Auto cash out ${oddsStr || "—"}x (no Bet tap)`
+            : "BC.Game Crash setup incomplete — check Amount / Auto cash out inputs",
+          timestamp: Date.now()
+        });
+        return;
+      }
 
       // 1. Switch panel from "Bet" tab to "Auto" tab so Auto Cash Out controls appear (e.g. Spribe Aviator)
       const autoTab = findAutoTabInPanel(root);
@@ -3743,6 +3908,78 @@
     } catch (_) {}
   }
 
+  // --- Stale-Connection Auto-Recovery Watchdog ---
+  // Detects "Connection..." overlays persisting > 8s or frozen live multipliers > 20s
+  // inside verified game frames and asks Kotlin MultiTabOrchestrator to reconcile & reload this tab only.
+  const STALE_OVERLAY_THRESHOLD_MS = 8000;
+  const STALE_FREEZE_THRESHOLD_MS = 20000;
+  const STALE_EMIT_COOLDOWN_MS = 15000;
+  let connectionOverlaySinceTs = 0;
+  let lastLiveStreamSig = "";
+  let lastLiveStreamChangeTs = 0;
+  let lastStaleEmitTs = 0;
+
+  function updateStaleWatchdogState(inGame, isReconnecting, phase, multVal, history, nowTs) {
+    if (!inGame) {
+      connectionOverlaySinceTs = 0;
+      lastLiveStreamChangeTs = 0;
+      lastLiveStreamSig = "";
+      return;
+    }
+    if (isReconnecting) {
+      if (connectionOverlaySinceTs === 0) connectionOverlaySinceTs = nowTs;
+    } else {
+      connectionOverlaySinceTs = 0;
+    }
+    const sig = `${phase}|${multVal}|${(history || []).slice(0, 3).join(",")}`;
+    if (sig !== lastLiveStreamSig || lastLiveStreamChangeTs === 0) {
+      lastLiveStreamSig = sig;
+      lastLiveStreamChangeTs = nowTs;
+    }
+  }
+
+  function checkStaleConnectionWatchdog() {
+    if (!nativePort) return;
+    const inGame = detectedGame || isCrashGameFrame();
+    if (!inGame) return;
+    const now = Date.now();
+    const isReconnecting = detectConnectionOverlay();
+    if (isReconnecting) {
+      if (connectionOverlaySinceTs === 0) connectionOverlaySinceTs = now;
+      const overlayDur = now - connectionOverlaySinceTs;
+      if (overlayDur >= STALE_OVERLAY_THRESHOLD_MS && now - lastStaleEmitTs >= STALE_EMIT_COOLDOWN_MS) {
+        lastStaleEmitTs = now;
+        sendNative({
+          type: "STALE_CONNECTION_DETECTED",
+          tabId: "session",
+          reason: "CONNECTION_OVERLAY",
+          durationMs: overlayDur,
+          frameUrl: window.location.href,
+          isIframe: isIframe,
+          timestamp: now
+        });
+      }
+      return;
+    }
+    connectionOverlaySinceTs = 0;
+
+    if (lastLiveStreamChangeTs > 0) {
+      const frozenDur = now - lastLiveStreamChangeTs;
+      if (frozenDur >= STALE_FREEZE_THRESHOLD_MS && now - lastStaleEmitTs >= STALE_EMIT_COOLDOWN_MS) {
+        lastStaleEmitTs = now;
+        sendNative({
+          type: "STALE_CONNECTION_DETECTED",
+          tabId: "session",
+          reason: "MULTIPLIER_FROZEN",
+          durationMs: frozenDur,
+          frameUrl: window.location.href,
+          isIframe: isIframe,
+          timestamp: now
+        });
+      }
+    }
+  }
+
   function startDomObserver() {
     const target = document.documentElement || document.body;
     if (!target) {
@@ -3764,6 +4001,7 @@
     setInterval(() => {
       if (!detectedGame) checkGameFrameAndNotify();
       readTelemetryAndEmit(false);
+      checkStaleConnectionWatchdog();
       runUniversalKeepAliveIfIdle();
       const now = Date.now();
       if (nativePort && now - lastHeartbeatTs >= 5000) {

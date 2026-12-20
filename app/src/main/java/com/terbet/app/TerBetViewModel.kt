@@ -1152,6 +1152,7 @@ class TerBetViewModel(application: Application) : AndroidViewModel(application) 
         val fallbackUrl = uiState.value.sportsbooks
             .firstOrNull { it.providerId == activeTab.providerId }?.baseUrl
             ?: activeTab.currentUrl
+        engine.resetStaleConnectionWatchdog(activeTab.tabId)
         container.tabManager.reload(activeTab.tabId, fallbackUrl = fallbackUrl)
     }
 

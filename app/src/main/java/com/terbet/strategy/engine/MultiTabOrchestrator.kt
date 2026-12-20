@@ -49,6 +49,29 @@ sealed interface LiveEditOutcome {
     data class DeferredUntilRoundSettles(val summary: String) : LiveEditOutcome
 }
 
+sealed interface StaleRecoveryAction {
+    data class ReloadTab(
+        val tabId: String,
+        val attempt: Int,
+        val maxAttempts: Int,
+        val reconciledCount: Int,
+        val resumedScouting: Boolean,
+        val message: String
+    ) : StaleRecoveryAction
+
+    data class CooldownActive(
+        val tabId: String,
+        val remainingMs: Long,
+        val attempt: Int
+    ) : StaleRecoveryAction
+
+    data class AlertExhausted(
+        val tabId: String,
+        val maxAttempts: Int,
+        val message: String
+    ) : StaleRecoveryAction
+}
+
 /**
  * Multi-Tab Execution, Arbitration & Fleet Risk Orchestrator (`MultiTabOrchestrator`).
  *
@@ -79,6 +102,13 @@ class MultiTabOrchestrator(
 
     private val roundCountersByTab = ConcurrentHashMap<String, Long>()
     private val sessionPauseUntilByTarget = ConcurrentHashMap<String, Long>()
+    private val staleRecoveryStates = ConcurrentHashMap<String, StaleRecoveryState>()
+
+    private data class StaleRecoveryState(
+        val retryCount: Int = 0,
+        val lastReloadAtMs: Long = 0L,
+        val alerted: Boolean = false
+    )
 
     @Volatile
     private var activeCycleOwnerTabId: String? = null
@@ -535,5 +565,104 @@ class MultiTabOrchestrator(
                 liveBalance = (snap?.activeBalance ?: rt.lastKnownBalance).setScale(MoneyMath.SCALE, MoneyMath.ROUNDING).toPlainString()
             )
         }
+    }
+
+    /**
+     * Resets stale-connection retry budget for [tabId] once live ticks resume or user manually reloads.
+     */
+    fun recordHealthyLiveTick(tabId: String) {
+        staleRecoveryStates.remove(tabId)
+    }
+
+    fun staleRetryCount(tabId: String): Int = staleRecoveryStates[tabId]?.retryCount ?: 0
+
+    /**
+     * Handles a stale-connection watchdog event for a single tab:
+     * 1. Enforces cooldown and a strict 3-retry cap before pausing auto-reload and alerting.
+     * 2. Reconciles any PENDING `in_flight_bet_journal` rows for [tabId] only (never touches other tabs).
+     * 3. Preserves `currentStep` / `currentStake` (Martingale state) and resumes `SCOUTING` if running.
+     */
+    suspend fun handleStaleConnectionRecovery(
+        tabId: String,
+        reason: String,
+        durationMs: Long,
+        nowMs: Long = clockMs(),
+        reconcilePending: suspend (tabId: String, nowMs: Long) -> Int = { id, ts ->
+            val pending = database.workspaceDao().getPendingBetsForTab(id)
+            if (pending.isNotEmpty()) {
+                database.workspaceDao().cancelPendingBetsForTab(id, ts)
+            }
+            pending.size
+        }
+    ): StaleRecoveryAction = arbitrationMutex.withLock {
+        val prev = staleRecoveryStates[tabId] ?: StaleRecoveryState()
+        if (prev.alerted || prev.retryCount >= MAX_STALE_RELOAD_RETRIES) {
+            staleRecoveryStates[tabId] = prev.copy(alerted = true)
+            val reasonLabel = formatStaleReason(reason)
+            return@withLock StaleRecoveryAction.AlertExhausted(
+                tabId = tabId,
+                maxAttempts = MAX_STALE_RELOAD_RETRIES,
+                message = "Connection still stalled ($reasonLabel) after $MAX_STALE_RELOAD_RETRIES auto-reloads — check tab manually"
+            )
+        }
+
+        val elapsedSinceLast = if (prev.lastReloadAtMs > 0L) nowMs - prev.lastReloadAtMs else Long.MAX_VALUE
+        if (elapsedSinceLast < STALE_RELOAD_COOLDOWN_MS) {
+            return@withLock StaleRecoveryAction.CooldownActive(
+                tabId = tabId,
+                remainingMs = STALE_RELOAD_COOLDOWN_MS - elapsedSinceLast,
+                attempt = prev.retryCount
+            )
+        }
+
+        val attempt = prev.retryCount + 1
+        staleRecoveryStates[tabId] = StaleRecoveryState(
+            retryCount = attempt,
+            lastReloadAtMs = nowMs,
+            alerted = false
+        )
+
+        val reconciledCount = runCatching { reconcilePending(tabId, nowMs) }.getOrDefault(0)
+        var resumedScouting = false
+        val runtime = database.workspaceDao().getRuntimeState(tabId)
+        if (runtime != null) {
+            // Preserve Martingale currentStep/currentStake verbatim and return active tab to SCOUTING
+            val nextTabState = if (runtime.tabState.uppercase() in setOf("SLICE_LOCKED", "STOP_LOSS_HALTED", "PARKED_COOLOFF")) {
+                runtime.tabState
+            } else {
+                resumedScouting = true
+                TabExecutionState.SCOUTING.name
+            }
+            database.workspaceDao().upsertRuntimeState(
+                runtime.copy(
+                    tabState = nextTabState,
+                    updatedAt = nowMs
+                )
+            )
+        }
+
+        val sec = (durationMs / 1000L).coerceAtLeast(1L)
+        val reasonLabel = formatStaleReason(reason)
+        val reconciledPart = if (reconciledCount > 0) " • reconciled $reconciledCount pending" else ""
+        val msg = "Watchdog: $reasonLabel (${sec}s)$reconciledPart — reloading tab ($attempt/$MAX_STALE_RELOAD_RETRIES), Martingale step preserved"
+        StaleRecoveryAction.ReloadTab(
+            tabId = tabId,
+            attempt = attempt,
+            maxAttempts = MAX_STALE_RELOAD_RETRIES,
+            reconciledCount = reconciledCount,
+            resumedScouting = resumedScouting,
+            message = msg
+        )
+    }
+
+    private fun formatStaleReason(reason: String): String = when (reason.uppercase()) {
+        "CONNECTION_OVERLAY" -> "Connection overlay"
+        "MULTIPLIER_FROZEN" -> "Multiplier frozen"
+        else -> "Stale stream"
+    }
+
+    companion object {
+        const val MAX_STALE_RELOAD_RETRIES = 3
+        const val STALE_RELOAD_COOLDOWN_MS = 30_000L
     }
 }

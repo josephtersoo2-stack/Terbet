@@ -188,6 +188,17 @@ sealed class GameEvent {
     ) : GameEvent()
 
     @Serializable
+    @SerialName("STALE_CONNECTION_DETECTED")
+    data class StaleConnectionDetected(
+        override val tabId: String = "session",
+        val reason: String = "CONNECTION_OVERLAY", // "CONNECTION_OVERLAY" | "MULTIPLIER_FROZEN"
+        val durationMs: Long = 0L,
+        val frameUrl: String? = null,
+        val isIframe: Boolean = false,
+        val timestamp: Long = System.currentTimeMillis()
+    ) : GameEvent()
+
+    @Serializable
     @SerialName("LOGIN_FORM_FOCUSED")
     data class LoginFormFocused(
         override val tabId: String = "session",
@@ -268,6 +279,7 @@ object BrowserBridgeCodec {
             is GameEvent.PageReadyStatus -> decoded.copy(tabId = overrideTabId)
             is GameEvent.GameUiConfigured -> decoded.copy(tabId = overrideTabId)
             is GameEvent.BetAbortedLate -> decoded.copy(tabId = overrideTabId)
+            is GameEvent.StaleConnectionDetected -> decoded.copy(tabId = overrideTabId)
             is GameEvent.LoginFormFocused -> decoded.copy(tabId = overrideTabId)
             is GameEvent.LoginFormSubmitted -> decoded.copy(tabId = overrideTabId)
         }

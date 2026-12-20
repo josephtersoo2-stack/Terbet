@@ -772,6 +772,7 @@ fun BrowserScreen(
                                 runCatching { frameCapturer?.attachView(view) }
                                 val session = tabManager.getOrCreateSessionSafe(activeTab.tabId, activeTab.currentUrl)
                                 if (session != null) {
+                                    tabManager.releaseOffscreenDisplay(activeTab.tabId)
                                     view.setSession(session)
                                 } else {
                                     localBrowserError = tabManager.browserError.value
@@ -802,7 +803,13 @@ fun BrowserScreen(
                                 return@AndroidView
                             }
                             if (view.session !== targetSession) {
+                                val previousSession = view.session
+                                val previousTabId = tabManager.findTabIdForSession(previousSession)
                                 runCatching { view.releaseSession() }
+                                if (previousTabId != null && previousSession != null) {
+                                    tabManager.attachOffscreenIfKeptAlive(previousTabId, previousSession)
+                                }
+                                tabManager.releaseOffscreenDisplay(activeTab.tabId)
                                 view.setSession(targetSession)
                                 if (isBrowserVisible) {
                                     runCatching { view.requestNewSurface() }
@@ -822,8 +829,13 @@ fun BrowserScreen(
                     },
                     onRelease = { hostView ->
                         (hostView as? GeckoView)?.let { view ->
+                            val previousSession = view.session
+                            val previousTabId = tabManager.findTabIdForSession(previousSession)
                             runCatching { frameCapturer?.detachView(view) }
                             runCatching { view.releaseSession() }
+                            if (previousTabId != null && previousSession != null) {
+                                tabManager.attachOffscreenIfKeptAlive(previousTabId, previousSession)
+                            }
                             if (geckoViewHolder.value === view) {
                                 geckoViewHolder.value = null
                             }

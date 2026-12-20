@@ -34,6 +34,7 @@ class TabManager(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val sessions = ConcurrentHashMap<String, GeckoSession>()
+    private val offscreenDisplayKeeper = OffscreenDisplayKeeper()
     private val delegatesAttached = ConcurrentHashMap<String, Boolean>()
     private val sessionLastGoodUrl = ConcurrentHashMap<String, String>()
 
@@ -114,7 +115,7 @@ class TabManager(
                 if (id !in openSet) return@forEach
                 runCatching {
                     if (session.isOpen()) {
-                        session.setActive(true)
+                        enforceHighPriorityActive(session)
                     } else {
                         recoverOrOpenSession(id, session, forceReload = false)
                     }
@@ -145,7 +146,7 @@ class TabManager(
                 if (!existing.isOpen()) {
                     recoverOrOpenSession(tabId, existing, fallbackUrl = initialUrl, forceReload = true)
                 } else {
-                    runCatching { existing.setActive(true) }
+                    runCatching { enforceHighPriorityActive(existing) }
                     runtimeProvider.installedExtension.value?.let { ext ->
                         attachExtensionDelegateIfNeeded(tabId, existing, ext)
                     }
@@ -180,7 +181,7 @@ class TabManager(
             val session = GeckoSession(settings)
             attachSessionDelegates(tabId, session)
             session.open(runtime)
-            runCatching { session.setActive(true) }
+            runCatching { enforceHighPriorityActive(session) }
             sessions[tabId] = session
 
             runtimeProvider.installedExtension.value?.let { ext ->
@@ -227,7 +228,7 @@ class TabManager(
                         forceReload = false
                     )
                     runCatching {
-                        session.setActive(true)
+                        enforceHighPriorityActive(session)
                         session.setFocused(true)
                     }
                     if (!recovered) {
@@ -267,7 +268,7 @@ class TabManager(
                 session.open(runtime)
                 delegatesAttached.remove(tabId)
             }
-            runCatching { session.setActive(true) }
+            runCatching { enforceHighPriorityActive(session) }
             runtimeProvider.installedExtension.value?.let { ext ->
                 attachExtensionDelegateIfNeeded(tabId, session, ext)
             }
@@ -309,7 +310,7 @@ class TabManager(
             }
             sessionLastGoodUrl[tabId] = safeUrl
             runCatching {
-                session.setActive(true)
+                enforceHighPriorityActive(session)
                 session.setFocused(true)
             }
             session.loadUri(safeUrl)
@@ -340,7 +341,7 @@ class TabManager(
                 return
             }
             runCatching {
-                existing.setActive(true)
+                enforceHighPriorityActive(existing)
                 existing.setFocused(true)
             }
             val cleanCurrent = currentUrl.trim().lowercase()
@@ -373,10 +374,16 @@ class TabManager(
         val removed = sessions.remove(tabId)
         if (removed != null) {
             if (Looper.myLooper() == Looper.getMainLooper()) {
+                runCatching { offscreenDisplayKeeper.release(tabId, removed) }
                 runCatching { removed.close() }
             } else {
-                scope.launch { runCatching { removed.close() } }
+                scope.launch {
+                    runCatching { offscreenDisplayKeeper.release(tabId, removed) }
+                    runCatching { removed.close() }
+                }
             }
+        } else {
+            runCatching { offscreenDisplayKeeper.release(tabId) }
         }
         _navigationStates.update { it - tabId }
         if (_activeStakingTabId.value == tabId) {
@@ -388,7 +395,49 @@ class TabManager(
     fun closeAllTabs() {
         val ids = sessions.keys.toList() + _navigationStates.value.keys.toList()
         ids.distinct().forEach { closeTab(it) }
+        runCatching { offscreenDisplayKeeper.releaseAll() }
         setSessionError(null)
+    }
+
+    fun findTabIdForSession(session: GeckoSession?): String? {
+        if (session == null) return null
+        return sessions.entries.firstOrNull { it.value === session }?.key
+    }
+
+    /**
+     * Releases the 64x64 offscreen display for [tabId] BEFORE attaching its session to the
+     * foreground GeckoView to avoid `Display already acquired`.
+     */
+    fun releaseOffscreenDisplay(tabId: String) {
+        val session = sessions[tabId]
+        runCatching { offscreenDisplayKeeper.release(tabId, session) }
+    }
+
+    /**
+     * Attaches a 64x64 offscreen SurfaceTexture display immediately after the foreground
+     * GeckoView releases [session], keeping active/scouting background tabs alive.
+     */
+    fun attachOffscreenIfKeptAlive(tabId: String, session: GeckoSession) {
+        val keepAlive = _activeStakingTabId.value == tabId ||
+            tabId in _passiveScoutTabIds.value ||
+            sessions.containsKey(tabId)
+        if (!keepAlive) return
+        val runOnMain = {
+            if (sessions[tabId] === session && session.isOpen()) {
+                enforceHighPriorityActive(session)
+                offscreenDisplayKeeper.attach(tabId, session)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runOnMain()
+        } else {
+            scope.launch { runOnMain() }
+        }
+    }
+
+    private fun enforceHighPriorityActive(session: GeckoSession) {
+        runCatching { session.setActive(true) }
+        runCatching { session.setPriorityHint(GeckoSession.PRIORITY_HIGH) }
     }
 
     fun executeAutomation(command: GameCommand): Boolean {

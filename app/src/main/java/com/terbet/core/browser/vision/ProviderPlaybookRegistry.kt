@@ -225,6 +225,7 @@ object ProviderPlaybookRegistry {
     )
 
     private val UNIVERSAL_EXTRA_CRASH_GAMES: List<CrashGameEntry> = listOf(
+        CrashGameEntry("CRASH", "Crash", "Crash", "Featured", CATEGORY_AVIATION_SPACE, setOf("BC_GAME")),
         CrashGameEntry("JETX", "JetX", "JetX", "Classic", CATEGORY_AVIATION_SPACE, setOf("SPORTYBET", "BET9JA", "BC_GAME")),
         CrashGameEntry("SPACE_XY", "Space XY", "Space XY", "Classic", CATEGORY_AVIATION_SPACE, setOf("SPORTYBET", "BET9JA", "BC_GAME"))
     )
@@ -554,6 +555,11 @@ object ProviderPlaybookRegistry {
         val compactUrl = decodedCombinedUrl.replace(Regex("[^a-z0-9]+"), "")
         val urlExplicitlySaysBestAviator =
             compactUrl.contains("bestaviator") || normalizedUrl.contains("best aviator")
+        val isBcGameCrashUrl =
+            decodedCombinedUrl.contains("bc.game") && decodedCombinedUrl.contains("/game/crash")
+        if (isBcGameCrashUrl) {
+            return catalogById["CRASH"]
+        }
 
         // 1. Direct DOM title match (e.g. header bar displaying "Best Aviator", "Spribe Aviator", "Aviator", or "Super Hero")
         val cleanTitle = domTitle?.trim().orEmpty()

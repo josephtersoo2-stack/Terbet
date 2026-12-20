@@ -419,9 +419,82 @@ class StrategyEngineManager(
                 refreshSnapshotFromDb(event.tabId, statusOverride = msg)
             }
 
+            is GameEvent.StaleConnectionDetected -> {
+                onStaleConnectionDetected(event, now)
+            }
+
             is GameEvent.LoginFormFocused,
             is GameEvent.LoginFormSubmitted -> {
                 // Handled directly by TerBetViewModel for saved login picker & save prompts.
+            }
+        }
+    }
+
+    fun resetStaleConnectionWatchdog(tabId: String) {
+        multiTabOrchestrator.recordHealthyLiveTick(tabId)
+        heartbeatWatchdog.recordTelemetryHeartbeat(tabId)
+        watchdogPausedTabs.remove(tabId)
+    }
+
+    private suspend fun onStaleConnectionDetected(event: GameEvent.StaleConnectionDetected, nowMs: Long) {
+        val tabId = event.tabId
+        val action = multiTabOrchestrator.handleStaleConnectionRecovery(
+            tabId = tabId,
+            reason = event.reason,
+            durationMs = event.durationMs,
+            nowMs = nowMs,
+            reconcilePending = { id, ts ->
+                val pending = database.workspaceDao().getPendingBetsForTab(id)
+                if (pending.isEmpty()) {
+                    0
+                } else {
+                    val knownBal = _liveTelemetry.value[id]?.realWalletBalance
+                    if (knownBal != null && knownBal > MoneyMath.ZERO) {
+                        runCatching { crashRecoveryReconciler.reconcileTabOnLoad(id, knownBal, ts) }
+                    }
+                    val stillPending = database.workspaceDao().getPendingBetsForTab(id)
+                    if (stillPending.isNotEmpty()) {
+                        database.workspaceDao().cancelPendingBetsForTab(id, ts)
+                    }
+                    pending.size
+                }
+            }
+        )
+
+        when (action) {
+            is StaleRecoveryAction.ReloadTab -> {
+                reconciledTabs.remove(tabId)
+                dispatchedThisRound.remove(tabId)
+                autoConfiguredOnReadyTabs.remove(tabId)
+                heartbeatWatchdog.recordTelemetryHeartbeat(tabId)
+                logEvent(tabId, nowMs, action.message, isError = false)
+                updateTelemetry(tabId) { prev ->
+                    prev.copy(
+                        isReconnecting = true,
+                        gameAlertMessage = null,
+                        lastEventMessage = action.message,
+                        logs = appendLog(prev.logs, nowMs, action.message)
+                    )
+                }
+                refreshSnapshotFromDb(tabId, statusOverride = action.message)
+                tabManager.reload(tabId)
+            }
+
+            is StaleRecoveryAction.CooldownActive -> {
+                // Waiting for cooldown between retries — avoid noisy log spam
+            }
+
+            is StaleRecoveryAction.AlertExhausted -> {
+                logEvent(tabId, nowMs, action.message, isError = true)
+                updateTelemetry(tabId) { prev ->
+                    prev.copy(
+                        isReconnecting = true,
+                        gameAlertMessage = action.message,
+                        lastEventMessage = action.message,
+                        logs = appendLog(prev.logs, nowMs, action.message, isError = true)
+                    )
+                }
+                refreshSnapshotFromDb(tabId, statusOverride = action.message)
             }
         }
     }
@@ -495,6 +568,17 @@ class StrategyEngineManager(
         val activeBalance = when (mode) {
             ExecutionMode.PAPER -> paperBalanceByTab.computeIfAbsent(tabId) { DEFAULT_PAPER_BALANCE }
             ExecutionMode.REAL -> domBalance ?: runtime?.lastKnownBalance ?: MoneyMath.ZERO
+        }
+
+        val prevLiveMult = _liveTelemetry.value[tabId]?.liveMultiplier
+        val hasFreshLiveTick = event.detectedGame &&
+            !event.isReconnecting &&
+            !event.isAbnormalGame &&
+            ((prevLiveMult != null && liveMult.compareTo(prevLiveMult) != 0) ||
+                event.phase == "RUNNING" ||
+                event.phase == "CRASHED")
+        if (hasFreshLiveTick && multiTabOrchestrator.staleRetryCount(tabId) > 0) {
+            multiTabOrchestrator.recordHealthyLiveTick(tabId)
         }
 
         updateTelemetry(tabId) { prev ->
@@ -1721,7 +1805,8 @@ class StrategyEngineManager(
             currentNorm == "LOBBY" ||
             currentNorm == "AUTO_DISCOVER" ||
             currentNorm == "PAPER_TEST"
-        val isSpecificUpgrade = currentNorm == "AVIATOR" && detected.gameId == "BEST_AVIATOR"
+        val isSpecificUpgrade = (currentNorm == "AVIATOR" && detected.gameId == "BEST_AVIATOR") ||
+            (currentNorm == "AVIATOR" && detected.gameId == "CRASH" && tab.providerId.equals("BC_GAME", ignoreCase = true))
         val isGenericDowngrade = currentNorm == "BEST_AVIATOR" && detected.gameId == "AVIATOR"
         val explicitSpribeSignal = listOfNotNull(iframeUrl, pageUrl, domTitle)
             .joinToString(" ")
