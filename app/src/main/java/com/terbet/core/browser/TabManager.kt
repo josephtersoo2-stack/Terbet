@@ -297,74 +297,85 @@ class TabManager(
 
     fun loadUrl(tabId: String, rawInput: String): String? {
         val safeUrl = sanitizeHttpUrl(rawInput) ?: return null
-        val session = sessions[tabId] ?: getOrCreateSessionSafe(tabId, safeUrl) ?: return null
-        return runCatching {
-            if (!session.isOpen()) {
-                attachSessionDelegates(tabId, session)
-                val runtime = runtimeProvider.getOrCreateRuntimeSafe().getOrElse { return null }
-                session.open(runtime)
-                delegatesAttached.remove(tabId)
-                runtimeProvider.installedExtension.value?.let { ext ->
-                    attachExtensionDelegateIfNeeded(tabId, session, ext)
-                }
-            }
-            sessionLastGoodUrl[tabId] = safeUrl
+        val performLoad = {
             runCatching {
-                enforceHighPriorityActive(session)
-                session.setFocused(true)
+                val session = sessions[tabId] ?: getOrCreateSessionSafe(tabId, safeUrl) ?: return@runCatching
+                if (!session.isOpen()) {
+                    attachSessionDelegates(tabId, session)
+                    val runtime = runtimeProvider.getOrCreateRuntimeSafe().getOrElse { return@runCatching }
+                    session.open(runtime)
+                    delegatesAttached.remove(tabId)
+                    runtimeProvider.installedExtension.value?.let { ext ->
+                        attachExtensionDelegateIfNeeded(tabId, session, ext)
+                    }
+                }
+                sessionLastGoodUrl[tabId] = safeUrl
+                runCatching {
+                    enforceHighPriorityActive(session)
+                    if (_activeStakingTabId.value == null || _activeStakingTabId.value == tabId) {
+                        session.setFocused(true)
+                    }
+                }
+                session.loadUri(safeUrl)
+                _navigationStates.update { current ->
+                    val prev = current[tabId] ?: TabNavigationSnapshot(tabId)
+                    current + (tabId to prev.copy(currentUrl = safeUrl, isLoading = true, loadingProgress = 15))
+                }
+            }.onFailure { err ->
+                recordSessionError(tabId, "Failed loading URL in browser tab", err)
             }
-            session.loadUri(safeUrl)
-            _navigationStates.update { current ->
-                val prev = current[tabId] ?: TabNavigationSnapshot(tabId)
-                current + (tabId to prev.copy(currentUrl = safeUrl, isLoading = true, loadingProgress = 15))
-            }
-            safeUrl
-        }.onFailure { err ->
-            recordSessionError(tabId, "Failed loading URL in browser tab", err)
-        }.getOrNull()
+        }
+        runOnMain { performLoad() }
+        return safeUrl
     }
 
     fun reload(tabId: String, fallbackUrl: String? = null) {
-        val existing = sessions[tabId]
-        val currentUrl = _navigationStates.value[tabId]?.currentUrl.orEmpty()
         val safeFallback = fallbackUrl?.let { sanitizeHttpUrl(it) } ?: sessionLastGoodUrl[tabId]
-        if (existing == null) {
-            if (safeFallback != null) {
-                getOrCreateSessionSafe(tabId, safeFallback)
-            }
-            return
-        }
-        runCatching {
-            if (!existing.isOpen()) {
-                recoverOrOpenSession(tabId, existing, fallbackUrl = safeFallback, forceReload = true)
-                runCatching { existing.setFocused(true) }
-                return
+        runOnMain {
+            val existing = sessions[tabId]
+            val currentUrl = _navigationStates.value[tabId]?.currentUrl.orEmpty()
+            if (existing == null) {
+                if (safeFallback != null) {
+                    getOrCreateSessionSafe(tabId, safeFallback)
+                }
+                return@runOnMain
             }
             runCatching {
-                enforceHighPriorityActive(existing)
-                existing.setFocused(true)
-            }
-            val cleanCurrent = currentUrl.trim().lowercase()
-            if ((cleanCurrent.isBlank() || cleanCurrent == "about:blank") && safeFallback != null) {
-                loadUrl(tabId, safeFallback)
-            } else {
-                existing.reload()
-                _navigationStates.update { current ->
-                    val prev = current[tabId] ?: TabNavigationSnapshot(tabId, currentUrl = currentUrl)
-                    current + (tabId to prev.copy(isLoading = true, loadingProgress = 15))
+                if (!existing.isOpen()) {
+                    recoverOrOpenSession(tabId, existing, fallbackUrl = safeFallback, forceReload = true)
+                    if (_activeStakingTabId.value == null || _activeStakingTabId.value == tabId) {
+                        runCatching { existing.setFocused(true) }
+                    }
+                    return@runCatching
                 }
+                runCatching {
+                    enforceHighPriorityActive(existing)
+                    if (_activeStakingTabId.value == null || _activeStakingTabId.value == tabId) {
+                        existing.setFocused(true)
+                    }
+                }
+                val cleanCurrent = currentUrl.trim().lowercase()
+                if ((cleanCurrent.isBlank() || cleanCurrent == "about:blank") && safeFallback != null) {
+                    loadUrl(tabId, safeFallback)
+                } else {
+                    existing.reload()
+                    _navigationStates.update { current ->
+                        val prev = current[tabId] ?: TabNavigationSnapshot(tabId, currentUrl = currentUrl)
+                        current + (tabId to prev.copy(isLoading = true, loadingProgress = 15))
+                    }
+                }
+            }.onFailure { err ->
+                recordSessionError(tabId, "Failed reloading browser tab", err)
             }
-        }.onFailure { err ->
-            recordSessionError(tabId, "Failed reloading browser tab", err)
         }
     }
 
     fun goBack(tabId: String) {
-        runCatching { sessions[tabId]?.takeIf { it.isOpen() }?.goBack() }
+        runOnMain { runCatching { sessions[tabId]?.takeIf { it.isOpen() }?.goBack() } }
     }
 
     fun goForward(tabId: String) {
-        runCatching { sessions[tabId]?.takeIf { it.isOpen() }?.goForward() }
+        runOnMain { runCatching { sessions[tabId]?.takeIf { it.isOpen() }?.goForward() } }
     }
 
     fun closeTab(tabId: String) {
@@ -409,8 +420,10 @@ class TabManager(
      * foreground GeckoView to avoid `Display already acquired`.
      */
     fun releaseOffscreenDisplay(tabId: String) {
-        val session = sessions[tabId]
-        runCatching { offscreenDisplayKeeper.release(tabId, session) }
+        runOnMain {
+            val session = sessions[tabId]
+            runCatching { offscreenDisplayKeeper.release(tabId, session) }
+        }
     }
 
     /**
@@ -422,22 +435,25 @@ class TabManager(
             tabId in _passiveScoutTabIds.value ||
             sessions.containsKey(tabId)
         if (!keepAlive) return
-        val runOnMain = {
+        runOnMain {
             if (sessions[tabId] === session && session.isOpen()) {
                 enforceHighPriorityActive(session)
                 offscreenDisplayKeeper.attach(tabId, session)
             }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            runOnMain()
-        } else {
-            scope.launch { runOnMain() }
         }
     }
 
     private fun enforceHighPriorityActive(session: GeckoSession) {
         runCatching { session.setActive(true) }
         runCatching { session.setPriorityHint(GeckoSession.PRIORITY_HIGH) }
+    }
+
+    private inline fun runOnMain(crossinline action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            scope.launch { action() }
+        }
     }
 
     fun executeAutomation(command: GameCommand): Boolean {

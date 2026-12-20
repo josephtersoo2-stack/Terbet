@@ -3963,7 +3963,7 @@
     }
     connectionOverlaySinceTs = 0;
 
-    if (lastLiveStreamChangeTs > 0) {
+    if (lastLiveStreamChangeTs > 0 && document.readyState === "complete") {
       const frozenDur = now - lastLiveStreamChangeTs;
       if (frozenDur >= STALE_FREEZE_THRESHOLD_MS && now - lastStaleEmitTs >= STALE_EMIT_COOLDOWN_MS) {
         lastStaleEmitTs = now;
