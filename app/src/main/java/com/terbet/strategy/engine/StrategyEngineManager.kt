@@ -239,7 +239,8 @@ class StrategyEngineManager(
                     tabId = event.tabId,
                     iframeUrl = event.iframeUrl,
                     domTitle = event.detectedGameTitle,
-                    nowMs = now
+                    nowMs = now,
+                    fromVerifiedGameFrame = true
                 )
                 val msg = "IFRAME OK • Attached to ${event.iframeUrl.take(64)}"
                 updateTelemetry(event.tabId) { prev ->
@@ -438,7 +439,8 @@ class StrategyEngineManager(
                 tabId = tabId,
                 iframeUrl = event.frameUrl,
                 domTitle = event.detectedGameTitle,
-                nowMs = nowMs
+                nowMs = nowMs,
+                fromVerifiedGameFrame = event.detectedGame
             )
         }
 
@@ -1702,7 +1704,8 @@ class StrategyEngineManager(
         tabId: String,
         iframeUrl: String?,
         domTitle: String?,
-        nowMs: Long
+        nowMs: Long,
+        fromVerifiedGameFrame: Boolean = false
     ) {
         val tab = database.workspaceDao().getTabById(tabId) ?: return
         val pageUrl = tabManager.navigationStates.value[tabId]?.currentUrl ?: tab.currentUrl
@@ -1719,8 +1722,18 @@ class StrategyEngineManager(
             currentNorm == "AUTO_DISCOVER" ||
             currentNorm == "PAPER_TEST"
         val isSpecificUpgrade = currentNorm == "AVIATOR" && detected.gameId == "BEST_AVIATOR"
+        val isGenericDowngrade = currentNorm == "BEST_AVIATOR" && detected.gameId == "AVIATOR"
+        val explicitSpribeSignal = listOfNotNull(iframeUrl, pageUrl, domTitle)
+            .joinToString(" ")
+            .contains("spribe", ignoreCase = true)
 
-        if (pinned != null && !isGenericTab && !isSpecificUpgrade) return
+        if (isGenericDowngrade && !explicitSpribeSignal &&
+            (!fromVerifiedGameFrame || iframeUrl.isNullOrBlank() || iframeUrl == tab.iframeUrl)
+        ) {
+            return
+        }
+
+        if (pinned != null && !isGenericTab && !isSpecificUpgrade && !(isGenericDowngrade && explicitSpribeSignal)) return
         if (currentNorm == detected.gameId && tab.title.equals(detected.displayName, ignoreCase = true)) return
 
         database.workspaceDao().upsertTab(

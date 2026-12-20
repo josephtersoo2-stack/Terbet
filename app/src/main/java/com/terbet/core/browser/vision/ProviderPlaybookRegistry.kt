@@ -545,27 +545,54 @@ object ProviderPlaybookRegistry {
         pageUrl: String? = null,
         domTitle: String? = null
     ): CrashGameEntry? {
-        // 1. Direct DOM title match (e.g. header bar displaying "Best Aviator", "Aviator", or "Super Hero")
+        val rawCombinedUrl = listOfNotNull(iframeUrl, pageUrl)
+            .joinToString(" ")
+        val decodedCombinedUrl = runCatching {
+            java.net.URLDecoder.decode(rawCombinedUrl.replace("+", " "), "UTF-8")
+        }.getOrDefault(rawCombinedUrl).lowercase()
+        val normalizedUrl = decodedCombinedUrl.replace(Regex("[^a-z0-9]+"), " ")
+        val compactUrl = decodedCombinedUrl.replace(Regex("[^a-z0-9]+"), "")
+        val urlExplicitlySaysBestAviator =
+            compactUrl.contains("bestaviator") || normalizedUrl.contains("best aviator")
+
+        // 1. Direct DOM title match (e.g. header bar displaying "Best Aviator", "Spribe Aviator", "Aviator", or "Super Hero")
         val cleanTitle = domTitle?.trim().orEmpty()
         if (cleanTitle.isNotEmpty() && !isGenericLobbyTitle(cleanTitle)) {
-            findGame(cleanTitle)?.let { return it }
-            // Check exact word containment against catalog names (longest names first to avoid "Aviator" matching "Best Aviator")
             val lowerTitle = cleanTitle.lowercase()
-            sortedCatalogByNameLength.firstOrNull { entry ->
-                lowerTitle == entry.displayName.lowercase() ||
-                    Regex("\\b${Regex.escape(entry.displayName.lowercase())}\\b").containsMatchIn(lowerTitle)
-            }?.let { return it }
+            val compactTitle = lowerTitle.replace(Regex("[^a-z0-9]+"), "")
+
+            if (compactTitle.contains("bestaviator") || lowerTitle.contains("best aviator")) {
+                return catalogById["BEST_AVIATOR"]
+            }
+            if (lowerTitle == "spribe aviator" || compactTitle.contains("spribeaviator")) {
+                return if (urlExplicitlySaysBestAviator) {
+                    catalogById["BEST_AVIATOR"]
+                } else {
+                    catalogById["AVIATOR"]
+                }
+            }
+
+            val directMatch = findGame(cleanTitle)
+                ?: sortedCatalogByNameLength.firstOrNull { entry ->
+                    val entryLower = entry.displayName.lowercase()
+                    val entryCompact = entryLower.replace(Regex("[^a-z0-9]+"), "")
+                    lowerTitle == entryLower ||
+                        Regex("\\b${Regex.escape(entryLower)}\\b").containsMatchIn(lowerTitle) ||
+                        (entryCompact.length >= 6 && compactTitle.contains(entryCompact))
+                }
+            if (directMatch != null) {
+                // Never let a generic "Aviator" DOM fallback mask an explicit Best Aviator URL
+                if (directMatch.gameId == "AVIATOR" && urlExplicitlySaysBestAviator) {
+                    return catalogById["BEST_AVIATOR"]
+                }
+                return directMatch
+            }
         }
 
         // 2. Live iframe / game URL slug inspection
-        val combinedUrl = listOfNotNull(iframeUrl, pageUrl)
-            .joinToString(" ")
-            .lowercase()
-        if (combinedUrl.isNotBlank()) {
-            val normalizedUrl = combinedUrl.replace(Regex("[^a-z0-9]+"), " ")
-            val compactUrl = combinedUrl.replace(Regex("[^a-z0-9]+"), "")
+        if (decodedCombinedUrl.isNotBlank()) {
             // Check explicit specific compound game names first so "best-aviator" never collapses to "aviator"
-            if (compactUrl.contains("bestaviator") || normalizedUrl.contains("best aviator")) {
+            if (urlExplicitlySaysBestAviator) {
                 return catalogById["BEST_AVIATOR"]
             }
             if (compactUrl.contains("skyrocketcrash") || normalizedUrl.contains("skyrocket crash")) {
@@ -584,13 +611,13 @@ object ProviderPlaybookRegistry {
             }?.let { return it }
 
             // Generic engine/provider fallback tokens
-            if (combinedUrl.contains("spribe") || combinedUrl.contains("aviator")) {
+            if (decodedCombinedUrl.contains("spribe") || decodedCombinedUrl.contains("aviator")) {
                 return catalogById["AVIATOR"]
             }
-            if (combinedUrl.contains("jetx") || combinedUrl.contains("jet-x") || combinedUrl.contains("smartsoft")) {
+            if (decodedCombinedUrl.contains("jetx") || decodedCombinedUrl.contains("jet-x") || decodedCombinedUrl.contains("smartsoft")) {
                 return catalogById["JETX"]
             }
-            if (combinedUrl.contains("spacexy") || combinedUrl.contains("space-xy") || combinedUrl.contains("bgaming")) {
+            if (decodedCombinedUrl.contains("spacexy") || decodedCombinedUrl.contains("space-xy") || decodedCombinedUrl.contains("bgaming")) {
                 return catalogById["SPACE_XY"]
             }
         }

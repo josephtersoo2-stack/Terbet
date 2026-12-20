@@ -464,17 +464,73 @@
     return null;
   }
 
+  function safeDecodeUrlLower(rawUrl) {
+    const raw = String(rawUrl || "");
+    try {
+      return decodeURIComponent(raw.replace(/\+/g, " ")).toLowerCase();
+    } catch (_) {
+      return raw.toLowerCase();
+    }
+  }
+
+  function hasBestAviatorChromeFingerprint() {
+    try {
+      const panels = getVisibleBetPanels();
+      const bodyText = ((document.body && document.body.innerText) || "").toLowerCase();
+      const hasSpribeSignal =
+        Boolean(document.querySelector("app-bet-control")) ||
+        /\bspribe\b|official game/.test(bodyText) ||
+        Array.from(document.querySelectorAll("img[src], img[alt]")).some((img) => {
+          const meta = `${img.getAttribute("alt") || ""} ${img.getAttribute("src") || ""}`.toLowerCase();
+          return meta.includes("spribe");
+        });
+      if (hasSpribeSignal) return false;
+
+      // iLotBet Best Aviator renders 3 stacked bet panels (Spribe Aviator renders 2)
+      // and shows "Balance:" + "My Bets" + "All Bets" + "BET <n> NGN".
+      if (panels.length >= 3) {
+        return true;
+      }
+      const hasBalanceLabel = /balance\s*:\s*[\d,.]+\s*(ngn|₦|usd|\$)/i.test(bodyText);
+      const hasMyBetsTab = /\bmy\s+bets\b/.test(bodyText);
+      const hasAllBetsTab = /\ball\s+bets\b/.test(bodyText);
+      const hasIlotTicker = /\bilot\w*\s+won\s+[\d,.]+/i.test(bodyText);
+      if ((hasBalanceLabel && hasMyBetsTab && hasAllBetsTab) || (hasIlotTicker && hasAllBetsTab)) {
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function isSpribeAviatorFingerprint(hrefLower) {
+    try {
+      if (hrefLower.includes("spribe")) return true;
+      if (document.querySelector("app-bet-control")) return true;
+      const bodyText = ((document.body && document.body.innerText) || "").toLowerCase();
+      if (/\bspribe\b/.test(bodyText) || /official\s+game/.test(bodyText)) return true;
+      if (/\ball\s+bets\b/.test(bodyText) && /\bprevious\b/.test(bodyText) && /\btop\b/.test(bodyText)) {
+        const panels = getVisibleBetPanels();
+        if (panels.length > 0 && panels.length <= 2) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   /**
    * Detects the human-readable crash game title from the live frame URL or header title bar.
-   * Checks specific compound titles (e.g. "Best Aviator") BEFORE generic tokens like "aviator" / "spribe".
+   * Checks specific compound titles (e.g. "Best Aviator") BEFORE generic tokens like "aviator" / "spribe",
+   * inspects nested logo <img> alt/src attributes, and uses structural fingerprints so iLotBet
+   * Best Aviator (3-panel) never collapses to "Aviator".
    */
-  function detectActiveGameTitle() {
-    const href = (window.location.href || "").toLowerCase();
+  function detectActiveGameTitle(isVerifiedGameFrame) {
+    const href = safeDecodeUrlLower(window.location.href || "");
+    const compactHref = href.replace(/[^a-z0-9]+/g, "");
     const specificUrlHints = [
       ["best-aviator", "Best Aviator"],
       ["best_aviator", "Best Aviator"],
       ["bestaviator", "Best Aviator"],
       ["best aviator", "Best Aviator"],
+      ["best/aviator", "Best Aviator"],
       ["skyrocket-crash", "Skyrocket Crash"],
       ["skyrocket_crash", "Skyrocket Crash"],
       ["skyrocketcrash", "Skyrocket Crash"],
@@ -529,11 +585,13 @@
       ["aero", "Aero"]
     ];
     for (const [needle, label] of specificUrlHints) {
-      if (href.includes(needle)) return label;
+      const needleCompact = needle.replace(/[^a-z0-9]+/g, "");
+      if (href.includes(needle) || (needleCompact.length >= 6 && compactHref.includes(needleCompact))) {
+        return label;
+      }
     }
 
-    // Check visible DOM header/logo text BEFORE generic URL substrings like "aviator" / "spribe"
-    // so pages whose iframe URL contains "aviator" still display "Best Aviator" accurately.
+    // Check visible DOM header/logo text + nested img/svg attributes BEFORE generic URL substrings
     let domFallbackTitle = null;
     try {
       const genericTitles = /^(football\.com|sportybet|bet9ja|ilotbet|bc\.game|games|lobby|home|casino|crash|all games|login|deposit|menu)$/i;
@@ -561,38 +619,107 @@
         ["super jet", "Super Jet"],
         ["skyward deluxe", "Skyward Deluxe"]
       ];
+      const matchCompound = (rawStr) => {
+        const lower = String(rawStr || "").toLowerCase();
+        const compact = lower.replace(/[^a-z0-9]+/g, "");
+        if (!compact) return null;
+        for (const [needle, label] of domCompoundMatches) {
+          const needleCompact = needle.replace(/[^a-z0-9]+/g, "");
+          if (lower.includes(needle) || compact.includes(needleCompact)) return label;
+        }
+        return null;
+      };
+
       const titleNodes = document.querySelectorAll(
         "app-header [class*='logo'], [class*='game-title'], [class*='game-name'], [class*='header-title'], " +
-        "header h1, header h2, [class*='nav-title'], [class*='top-bar'] span, [class*='topbar'] span, [class*='logo']"
+        "header h1, header h2, [class*='nav-title'], [class*='top-bar'] span, [class*='topbar'] span, " +
+        "[class*='logo'], header img, [class*='header'] img, [class*='top'] img"
       );
       for (const el of titleNodes) {
         if (!isElementVisible(el)) continue;
         const rect = el.getBoundingClientRect();
-        if (rect.top < -5 || rect.top > 120 || rect.height > 64) continue;
-        const raw = (el.textContent || el.getAttribute("alt") || "").replace(/\s+/g, " ").trim();
-        if (raw.length < 3 || raw.length > 40) continue;
-        const lower = raw.toLowerCase();
-        for (const [needle, label] of domCompoundMatches) {
-          if (lower.includes(needle)) return label;
+        if (rect.top < -5 || rect.top > 140 || rect.height > 80) continue;
+
+        const attrParts = [
+          el.textContent || "",
+          el.getAttribute("alt") || "",
+          el.getAttribute("title") || "",
+          el.getAttribute("aria-label") || "",
+          el.tagName === "IMG" ? (el.getAttribute("src") || "") : ""
+        ];
+        if (el.tagName !== "IMG") {
+          const nestedImg = el.querySelector("img");
+          if (nestedImg) {
+            attrParts.push(nestedImg.getAttribute("alt") || "");
+            attrParts.push(nestedImg.getAttribute("title") || "");
+            attrParts.push(nestedImg.getAttribute("src") || "");
+          }
+          const nestedSvgTitle = el.querySelector("svg title");
+          if (nestedSvgTitle) attrParts.push(nestedSvgTitle.textContent || "");
         }
-        if (!domFallbackTitle && raw.length <= 32 && !/\d{2,}|NGN|₦|USD|x$/i.test(raw) && !genericTitles.test(raw)) {
-          domFallbackTitle = raw;
+        for (const part of attrParts) {
+          const compound = matchCompound(part);
+          if (compound) return compound;
+        }
+
+        const rawText = (el.textContent || el.getAttribute("alt") || el.querySelector("img")?.getAttribute("alt") || "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (
+          !domFallbackTitle &&
+          rawText.length >= 3 &&
+          rawText.length <= 32 &&
+          !/\d{2,}|NGN|₦|USD|x$/i.test(rawText) &&
+          !genericTitles.test(rawText)
+        ) {
+          domFallbackTitle = rawText;
         }
       }
+
+      const ogTitleEl = document.querySelector("meta[property='og:title'], meta[name='title']");
+      const metaTitle = (ogTitleEl && ogTitleEl.getAttribute("content")) || "";
+      const metaCompound = matchCompound(metaTitle);
+      if (metaCompound) return metaCompound;
+
       const docTitle = (document.title || "").split(/[|\-–—]/)[0].trim();
-      const docLower = docTitle.toLowerCase();
-      for (const [needle, label] of domCompoundMatches) {
-        if (docLower.includes(needle)) return label;
-      }
-      if (!domFallbackTitle && docTitle.length >= 3 && docTitle.length <= 32 && !genericTitles.test(docTitle) && !/football\.com|sportybet|bet9ja|ilotbet|bc\.game/i.test(docTitle)) {
+      const docCompound = matchCompound(docTitle);
+      if (docCompound) return docCompound;
+      if (
+        !domFallbackTitle &&
+        docTitle.length >= 3 &&
+        docTitle.length <= 32 &&
+        !genericTitles.test(docTitle) &&
+        !/football\.com|sportybet|bet9ja|ilotbet|bc\.game/i.test(docTitle)
+      ) {
         domFallbackTitle = docTitle;
       }
     } catch (_) {}
 
+    const inGameFrame = typeof isVerifiedGameFrame === "boolean"
+      ? isVerifiedGameFrame
+      : (detectedGame || isCrashGameFrame());
+
+    // Disambiguate Best Aviator vs Spribe Aviator strictly by live game structure
+    // before falling back to generic "Aviator".
+    if (inGameFrame) {
+      const domLower = String(domFallbackTitle || "").toLowerCase();
+      const looksLikeOtherNamedGame = Boolean(domFallbackTitle) && !domLower.includes("aviator");
+      if (!looksLikeOtherNamedGame && hasBestAviatorChromeFingerprint()) {
+        return "Best Aviator";
+      }
+      if (!looksLikeOtherNamedGame && isSpribeAviatorFingerprint(href)) {
+        // ProviderPlaybookRegistry maps "Spribe Aviator" -> displayName "Aviator"
+        // while letting StrategyEngineManager safely distinguish it from Best Aviator.
+        return "Spribe Aviator";
+      }
+    }
+
     if (domFallbackTitle) return domFallbackTitle;
 
-    // Generic fallback URL hints checked only after DOM compound title inspection
-    if (href.includes("aviator") || href.includes("spribe")) return "Aviator";
+    // Only emit generic "Aviator" from a verified game frame (never from outer wrapper frames).
+    if (inGameFrame && (href.includes("aviator") || href.includes("spribe"))) {
+      return isSpribeAviatorFingerprint(href) ? "Spribe Aviator" : "Aviator";
+    }
     return null;
   }
 
@@ -1045,7 +1172,7 @@
             ? history[0]
             : 1.0;
     const panelReady = inGame ? isBetPanelVisiblyReady() : false;
-    const gameTitle = detectActiveGameTitle();
+    const gameTitle = detectActiveGameTitle(inGame);
     const snapshot = {
       type: "TELEMETRY_UPDATE",
       tabId: "session",
@@ -2054,7 +2181,7 @@
     return false;
   }
 
-  function resolveBetPanelContainer(panel) {
+  function getVisibleBetPanels() {
     const selectors = [
       "app-bet-control",
       ".bet-control",
@@ -2078,20 +2205,26 @@
       } catch (_) {}
     }
 
-    if (uniqueCandidates.size > 0) {
-      const allList = Array.from(uniqueCandidates);
-      // Drop outer wrapper containers that contain another matching panel card
-      const innermost = allList.filter((node) =>
-        !allList.some((other) => other !== node && node.contains(other))
-      );
-      const chosenPool = innermost.length > 0 ? innermost : allList;
-      // Sort strictly by visual screen position: top-to-bottom, then left-to-right
-      chosenPool.sort((a, b) => {
-        const ra = a.getBoundingClientRect();
-        const rb = b.getBoundingClientRect();
-        if (Math.abs(ra.top - rb.top) > 12) return ra.top - rb.top;
-        return ra.left - rb.left;
-      });
+    if (uniqueCandidates.size === 0) return [];
+    const allList = Array.from(uniqueCandidates);
+    // Drop outer wrapper containers that contain another matching panel card
+    const innermost = allList.filter((node) =>
+      !allList.some((other) => other !== node && node.contains(other))
+    );
+    const chosenPool = innermost.length > 0 ? innermost : allList;
+    // Sort strictly by visual screen position: top-to-bottom, then left-to-right
+    chosenPool.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      if (Math.abs(ra.top - rb.top) > 12) return ra.top - rb.top;
+      return ra.left - rb.left;
+    });
+    return chosenPool;
+  }
+
+  function resolveBetPanelContainer(panel) {
+    const chosenPool = getVisibleBetPanels();
+    if (chosenPool.length > 0) {
       const idx = Math.min(Math.max(0, (panel || 1) - 1), chosenPool.length - 1);
       return chosenPool[idx];
     }
@@ -3253,7 +3386,7 @@
         tabId: "session",
         iframeUrl: window.location.href,
         isIframe: isIframe,
-        detectedGameTitle: detectActiveGameTitle(),
+        detectedGameTitle: detectActiveGameTitle(true),
         timestamp: Date.now()
       });
       readTelemetryAndEmit(true);

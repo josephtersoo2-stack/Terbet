@@ -124,9 +124,49 @@ class DirectUrlsAndFocusModeTest {
         // Innermost visual top-to-bottom panel sorting present
         assertTrue(js.contains("function panelHasBetControls(el)"))
         assertTrue(js.contains("Math.abs(ra.top - rb.top) > 12"))
-        // DOM compound title matching runs before generic "aviator" URL fallback
+        // DOM compound title matching & structural disambiguation run before generic "aviator" URL fallback
         val domIdx = js.indexOf("domCompoundMatches")
-        val genericUrlIdx = js.indexOf("if (href.includes(\"aviator\") || href.includes(\"spribe\"))")
+        val fingerprintIdx = js.indexOf("hasBestAviatorChromeFingerprint()")
+        val genericUrlIdx = js.indexOf("if (inGameFrame && (href.includes(\"aviator\") || href.includes(\"spribe\")))")
         assertTrue("DOM compound title inspection must precede generic aviator URL check", domIdx in 0 until genericUrlIdx)
+        assertTrue("Structural Best Aviator fingerprint must precede generic aviator URL check", fingerprintIdx in 0 until genericUrlIdx)
+    }
+
+    @Test
+    fun providerPlaybookRegistry_distinguishesBestAviatorFromAviator() {
+        val bestByTitle = ProviderPlaybookRegistry.detectCrashGameFromHints(
+            iframeUrl = "https://www.ilotbet.com/if/game?name=aviator",
+            domTitle = "Best Aviator"
+        )
+        assertEquals("BEST_AVIATOR", bestByTitle?.gameId)
+        assertEquals("Best Aviator", bestByTitle?.displayName)
+
+        val bestByCompactTitle = ProviderPlaybookRegistry.detectCrashGameFromHints(
+            iframeUrl = "https://www.ilotbet.com/if/aviator",
+            domTitle = "BestAviator"
+        )
+        assertEquals("BEST_AVIATOR", bestByCompactTitle?.gameId)
+        assertEquals("Best Aviator", bestByCompactTitle?.displayName)
+
+        val bestByEncodedUrl = ProviderPlaybookRegistry.detectCrashGameFromHints(
+            iframeUrl = "https://www.ilotbet.com/if/launch?game=best%20aviator",
+            domTitle = "Aviator"
+        )
+        assertEquals("BEST_AVIATOR", bestByEncodedUrl?.gameId)
+        assertEquals("Best Aviator", bestByEncodedUrl?.displayName)
+
+        val spribeMappedToAviator = ProviderPlaybookRegistry.detectCrashGameFromHints(
+            iframeUrl = "https://launch.spribe.co/aviator",
+            domTitle = "Spribe Aviator"
+        )
+        assertEquals("AVIATOR", spribeMappedToAviator?.gameId)
+        assertEquals("Aviator", spribeMappedToAviator?.displayName)
+
+        val plainAviator = ProviderPlaybookRegistry.detectCrashGameFromHints(
+            iframeUrl = "https://www.ilotbet.com/if/spribe/aviator",
+            domTitle = "Aviator"
+        )
+        assertEquals("AVIATOR", plainAviator?.gameId)
+        assertEquals("Aviator", plainAviator?.displayName)
     }
 }
