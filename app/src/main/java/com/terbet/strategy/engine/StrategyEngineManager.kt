@@ -190,42 +190,44 @@ class StrategyEngineManager(
             }
         }
 
-        // Start Tab Heartbeat Watchdog (only recovers genuine stalls on an already-attached live game iframe)
-        heartbeatWatchdog.start(
-            scope = externalScope,
-            onTabStalled = { tabId, stalledForMs ->
-                val tel = _liveTelemetry.value[tabId]
-                val nav = tabManager.navigationStates.value[tabId]
-                val hasActiveGameStream = tel != null && tel.iframeConnected && tel.lastTelemetryAtMs > 0L
-                if (!hasActiveGameStream || nav?.isLoading == true) {
-                    return@start
+        // Automatic watchdog reloads are disabled so active game sessions are never interrupted.
+        if (AUTO_RELOAD_ENABLED) {
+            heartbeatWatchdog.start(
+                scope = externalScope,
+                onTabStalled = { tabId, stalledForMs ->
+                    val tel = _liveTelemetry.value[tabId]
+                    val nav = tabManager.navigationStates.value[tabId]
+                    val hasActiveGameStream = tel != null && tel.iframeConnected && tel.lastTelemetryAtMs > 0L
+                    if (!hasActiveGameStream || nav?.isLoading == true) {
+                        return@start
+                    }
+                    val now = System.currentTimeMillis()
+                    watchdogPausedTabs[tabId] = true
+                    dispatchedThisRound.remove(tabId)
+                    val sec = (stalledForMs / 1000L).coerceAtLeast(15L)
+                    val msg = "WATCHDOG • Game stream stalled for ${sec}s — pausing entries & checking network"
+                    logEvent(tabId, now, msg, isError = true)
+                    refreshSnapshotFromDb(tabId, statusOverride = msg)
+                },
+                onReloadTab = { tabId ->
+                    val tel = _liveTelemetry.value[tabId]
+                    val nav = tabManager.navigationStates.value[tabId]
+                    val runtime = database.workspaceDao().getRuntimeState(tabId)
+                    val hasActiveGameStream = tel != null && tel.iframeConnected && tel.lastTelemetryAtMs > 0L
+                    if (!hasActiveGameStream || nav?.isLoading == true || runtime?.isRunning != 1) {
+                        watchdogPausedTabs.remove(tabId)
+                        return@start
+                    }
+                    val now = System.currentTimeMillis()
+                    reconciledTabs.remove(tabId)
+                    dispatchedThisRound.remove(tabId)
+                    val msg = "WATCHDOG • Reloading frozen game session & running Crash Recovery Reconciler"
+                    logEvent(tabId, now, msg, isError = false)
+                    refreshSnapshotFromDb(tabId, statusOverride = msg)
+                    tabManager.reload(tabId)
                 }
-                val now = System.currentTimeMillis()
-                watchdogPausedTabs[tabId] = true
-                dispatchedThisRound.remove(tabId)
-                val sec = (stalledForMs / 1000L).coerceAtLeast(15L)
-                val msg = "WATCHDOG • Game stream stalled for ${sec}s — pausing entries & checking network"
-                logEvent(tabId, now, msg, isError = true)
-                refreshSnapshotFromDb(tabId, statusOverride = msg)
-            },
-            onReloadTab = { tabId ->
-                val tel = _liveTelemetry.value[tabId]
-                val nav = tabManager.navigationStates.value[tabId]
-                val runtime = database.workspaceDao().getRuntimeState(tabId)
-                val hasActiveGameStream = tel != null && tel.iframeConnected && tel.lastTelemetryAtMs > 0L
-                if (!hasActiveGameStream || nav?.isLoading == true || runtime?.isRunning != 1) {
-                    watchdogPausedTabs.remove(tabId)
-                    return@start
-                }
-                val now = System.currentTimeMillis()
-                reconciledTabs.remove(tabId)
-                dispatchedThisRound.remove(tabId)
-                val msg = "WATCHDOG • Reloading frozen game session & running Crash Recovery Reconciler"
-                logEvent(tabId, now, msg, isError = false)
-                refreshSnapshotFromDb(tabId, statusOverride = msg)
-                tabManager.reload(tabId)
-            }
-        )
+            )
+        }
     }
 
     private suspend fun handleGameEvent(event: GameEvent) {
@@ -438,6 +440,23 @@ class StrategyEngineManager(
 
     private suspend fun onStaleConnectionDetected(event: GameEvent.StaleConnectionDetected, nowMs: Long) {
         val tabId = event.tabId
+        if (!AUTO_RELOAD_ENABLED) {
+            val sec = (event.durationMs / 1000L).coerceAtLeast(1L)
+            val reasonLabel = if (event.reason.equals("CONNECTION_OVERLAY", ignoreCase = true)) {
+                "Connection overlay"
+            } else {
+                "Multiplier frozen"
+            }
+            val msg = "Connection warning: $reasonLabel (${sec}s) — auto-reload disabled"
+            updateTelemetry(tabId) { prev ->
+                prev.copy(
+                    gameAlertMessage = msg,
+                    lastEventMessage = msg,
+                    logs = appendLog(prev.logs, nowMs, msg)
+                )
+            }
+            return
+        }
         val action = multiTabOrchestrator.handleStaleConnectionRecovery(
             tabId = tabId,
             reason = event.reason,
@@ -2862,6 +2881,7 @@ class StrategyEngineManager(
         private const val DOM_SELF_TEST_TIMEOUT_MS = 2_500L
         private const val NATURAL_BREAK_MIN_MS = 120_000L
         private const val NATURAL_BREAK_MAX_MS = 240_000L
+        const val AUTO_RELOAD_ENABLED = false
         val DEFAULT_PAPER_BALANCE: BigDecimal = MoneyMath.ngn(50000)
 
         /**

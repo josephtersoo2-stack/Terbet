@@ -3911,6 +3911,7 @@
   // --- Stale-Connection Auto-Recovery Watchdog ---
   // Detects "Connection..." overlays persisting > 8s or frozen live multipliers > 20s
   // inside verified game frames and asks Kotlin MultiTabOrchestrator to reconcile & reload this tab only.
+  const STALE_AUTO_RELOAD_ENABLED = false;
   const STALE_OVERLAY_THRESHOLD_MS = 8000;
   const STALE_FREEZE_THRESHOLD_MS = 20000;
   const STALE_EMIT_COOLDOWN_MS = 15000;
@@ -3939,6 +3940,7 @@
   }
 
   function checkStaleConnectionWatchdog() {
+    if (!STALE_AUTO_RELOAD_ENABLED) return;
     if (!nativePort) return;
     const inGame = detectedGame || isCrashGameFrame();
     if (!inGame) return;
