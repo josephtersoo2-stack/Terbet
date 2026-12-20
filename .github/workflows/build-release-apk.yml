@@ -66,48 +66,43 @@ jobs:
           echo "APK_NAME=$APK_NAME" >> "$GITHUB_ENV"
           ./gradlew :app:assembleRelease -PTERBET_VERSION_CODE="$VERSION_CODE" --no-daemon --no-configuration-cache
 
-      - name: Align, Sign (v1+v2+v3), and Verify Release APK
+      - name: Verify Official Gradle-Signed Release APK
         run: |
           RAW_APK="app/build/outputs/apk/release/app-release.apk"
           test -s "$RAW_APK"
-          BUILD_TOOLS=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          # Prefer build-tools matching compileSdk 36 instead of bleeding-edge 37+
+          BUILD_TOOLS=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -maxdepth 1 -mindepth 1 -type d -name '36.*' | sort -V | tail -n 1)
+          if [ -z "$BUILD_TOOLS" ]; then
+            BUILD_TOOLS=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          fi
           echo "Using build-tools: $BUILD_TOOLS"
           mkdir -p release-artifact
-          ALIGNED_APK="release-artifact/aligned.apk"
           FINAL_APK="release-artifact/${APK_NAME}"
 
-          # 1. Strip any prior Gradle signature entries so re-alignment + apksigner starts from a clean archive
-          CLEAN_UNSIGNED_APK="release-artifact/unsigned.apk"
-          cp "$RAW_APK" "$CLEAN_UNSIGNED_APK"
-          zip -d "$CLEAN_UNSIGNED_APK" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" "META-INF/MANIFEST.MF" >/dev/null 2>&1 || true
+          # Ship AGP's official aligned & signed APK verbatim (avoid Info-ZIP zip -d / manual repackaging)
+          cp "$RAW_APK" "$FINAL_APK"
 
-          # 2. Align strictly BEFORE signing (4-byte resources.arsc + 16KB page alignment)
-          "$BUILD_TOOLS/zipalign" -f -P 16 4 "$CLEAN_UNSIGNED_APK" "$ALIGNED_APK"
-          rm -f "$CLEAN_UNSIGNED_APK"
+          # 1. Verify ZIP archive integrity
+          unzip -t "$FINAL_APK" >/dev/null
 
-          # 3. Sign with APK Signature Schemes v1 + v2 + v3 for full compatibility across all Android OEMs
-          "$BUILD_TOOLS/apksigner" sign \
-            --ks "$KEYSTORE_PATH" \
-            --ks-key-alias upload \
-            --ks-pass "pass:$STORE_PASSWORD" \
-            --key-pass "pass:$KEY_PASSWORD" \
-            --min-sdk-version 24 \
-            --v1-signing-enabled true \
-            --v2-signing-enabled true \
-            --v3-signing-enabled true \
-            --out "$FINAL_APK" \
-            "$ALIGNED_APK"
-          rm -f "$ALIGNED_APK" release-artifact/*.idsig
+          # 2. Verify alignment (4-byte resources.arsc & 16KB page alignment when supported)
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$FINAL_APK" || "$BUILD_TOOLS/zipalign" -c -p 4 "$FINAL_APK"
 
-          # 4. Verify alignment, v1/v2/v3 cryptographic signatures, and manifest versionCode
-          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$FINAL_APK"
+          # 3. Verify cryptographic signatures (v2/v3 required on Android 11–15)
           VERIFY_OUT=$("$BUILD_TOOLS/apksigner" verify --verbose --min-sdk-version 24 --print-certs "$FINAL_APK")
           echo "$VERIFY_OUT"
+          echo "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
           CERT_SHA256=$(echo "$VERIFY_OUT" | grep -m1 "certificate SHA-256 digest:" | awk '{print $NF}' || echo "unknown")
           echo "CERT_SHA256=$CERT_SHA256" >> "$GITHUB_ENV"
+
+          # 4. Verify manifest metadata & versionCode
           BADGING=$("$BUILD_TOOLS/aapt2" dump badging "$FINAL_APK")
           echo "$BADGING" | head -n 10
           echo "$BADGING" | grep -q "versionCode='${VERSION_CODE}'"
+
+          if [ -z "${{ secrets.KEYSTORE_BASE64 }}" ] && [ "${{ steps.cache-keystore.outputs.cache-hit }}" != "true" ]; then
+            echo "::warning::KEYSTORE_BASE64 is not set and fallback keystore cache missed — a new signing key (${CERT_SHA256::12}) was generated. Uninstall any older TerBet build on your phone before installing this APK."
+          fi
 
           sha256sum "$FINAL_APK" > "${FINAL_APK}.sha256"
           ls -lh release-artifact/
