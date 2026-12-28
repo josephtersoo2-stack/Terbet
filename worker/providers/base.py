@@ -191,6 +191,9 @@ class BaseProviderAdapter:
         risk_snapshot_builder: RiskSnapshotBuilder | None = None,
         capture_jpeg: SnapshotProvider | None = None,
         on_alert: AlertHandler | None = None,
+        on_event: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
+        on_multiplier_tick: Callable[[str, str, str, Decimal, TabState, Decimal], Awaitable[None]] | None = None,
+        on_auto_snapshot: Callable[[str, str, str], Awaitable[None]] | None = None,
     ) -> None:
         self.provider_id = tabs[0].provider
         self.mode = mode
@@ -206,8 +209,19 @@ class BaseProviderAdapter:
         self.risk_snapshot_builder = risk_snapshot_builder
         self.capture_jpeg = capture_jpeg
         self.on_alert = on_alert
+        self.on_event = on_event
+        self.on_multiplier_tick = on_multiplier_tick
+        self.on_auto_snapshot = on_auto_snapshot
         self.auth_ok = True
         self.provider_halted_state: TabState | None = None
+        self.last_multiplier_by_game: dict[str, Decimal | None] = {
+            tabs[0].game: None,
+            tabs[1].game: None,
+        }
+        self.last_round_id_by_game: dict[str, str] = {
+            tabs[0].game: "",
+            tabs[1].game: "",
+        }
 
         self.tabs: dict[str, ProviderRuntimeTab] = {
             tabs[0].game: ProviderRuntimeTab(spec=tabs[0]),
@@ -215,6 +229,23 @@ class BaseProviderAdapter:
         }
         self._game_priority: tuple[str, str] = (tabs[0].game, tabs[1].game)
         self._pages: dict[str, Any] = {}
+
+    def has_active_in_flight_bet(self) -> bool:
+        return any(rt.active_bet is not None for rt in self.tabs.values())
+
+    def update_runtime_policies(
+        self,
+        *,
+        watchdog: WatchdogConfig | None = None,
+        cold_wave_policy: ColdWavePolicy | None = None,
+    ) -> None:
+        if watchdog is not None:
+            self.watchdog = watchdog
+            for rt in self.tabs.values():
+                if rt.sniffer is not None:
+                    rt.sniffer.update_watchdog(watchdog)
+        if cold_wave_policy is not None:
+            self.cold_wave_policy = cold_wave_policy
 
     @property
     def effective_config(self) -> EffectiveRiskConfig:
@@ -320,6 +351,18 @@ class BaseProviderAdapter:
             return
 
         rt.recent_multipliers.append(event.crash_multiplier)
+        self.last_multiplier_by_game[game] = event.crash_multiplier
+        self.last_round_id_by_game[game] = event.round_id
+        if self.on_multiplier_tick is not None:
+            ws_age = rt.sniffer.status.ws_frame_age_sec() if rt.sniffer else Decimal("0.00")
+            await self.on_multiplier_tick(
+                self.provider_id,
+                game,
+                event.round_id,
+                event.crash_multiplier,
+                rt.fsm.state,
+                ws_age,
+            )
 
         # Settle active simulated/live bet if one was open for this round
         if rt.active_bet is not None and rt.active_bet.round_id == event.round_id:
@@ -352,6 +395,16 @@ class BaseProviderAdapter:
                 )
                 if rt.fsm.state == TabState.OBSERVING:
                     rt.fsm.transition(TabState.TRIGGER_READY)
+                if self.on_event is not None:
+                    await self.on_event(
+                        "TRIGGER_READY",
+                        {
+                            "provider": self.provider_id,
+                            "game": game,
+                            "round_id": trig.target_round_id,
+                            "streak_count": trig.streak_count,
+                        },
+                    )
 
     async def resolve_pending_triggers_for_round(self, round_id: str) -> Trigger | None:
         """Atomically arbitrate simultaneous triggers on the same provider & round."""
@@ -583,6 +636,14 @@ class BaseProviderAdapter:
             stake_ngn=stake_ngn,
             target_odds=self.effective_config.trigger_threshold_multiplier,
         )
+        if step >= 2 and self.on_event is not None:
+            await self.on_event(
+                f"STEP_{step}",
+                {"provider": self.provider_id, "game": rt.spec.game, "round_id": round_id, "stake_ngn": str(stake_ngn)},
+            )
+        if self.on_auto_snapshot is not None and self.risk_manager.should_capture_auto_snapshot(step):
+            await self.on_auto_snapshot(self.provider_id, rt.spec.game, "STEP4_PLUS")
+
         rt.fsm.transition(TabState.IN_LADDER)
 
     async def _submit_live_bet_dom(self, page: Any, spec: ProviderTabSpec, stake_ngn: Decimal) -> None:
@@ -624,6 +685,18 @@ class BaseProviderAdapter:
                 "step": bet.step,
             },
         )
+        if self.on_event is not None:
+            await self.on_event(
+                "WIN" if won else "LOSS",
+                {
+                    "provider": self.provider_id,
+                    "game": bet.game,
+                    "round_id": bet.round_id,
+                    "step": bet.step,
+                    "pnl_ngn": str(pnl),
+                    "balance_ngn": str(self.balance_ngn),
+                },
+            )
         rt.active_bet = None
         if won or bet.step >= self.effective_config.max_steps:
             self.db.upsert_ladder(

@@ -366,3 +366,108 @@ def test_check_worker_health_dry_run_and_cooldown():
     call_command("check_worker_health", "--dry-run", "--cooldown-sec", "600", stdout=out3)
     assert "[DRY-RUN ALERT]" in out3.getvalue()
     assert "triggered=1" in out3.getvalue()
+
+
+@pytest.mark.django_db
+def test_dashboard_endpoints_auth_overview_commands_and_snapshot(settings, tmp_path):
+    settings.TERBET_WORKER_API_TOKEN = WORKER_TOKEN
+    settings.PRIVATE_MEDIA_ROOT = tmp_path
+    user_model = get_user_model()
+    normal_user = user_model.objects.create_user("normal", "n@example.com", "pw123456")
+    staff = user_model.objects.create_superuser("ops", "ops@example.com", "pw123456")
+
+    WorkerFleetPolicy.objects.create(
+        name="Live Policy",
+        fleet_daily_stop_loss=Decimal("25000.00"),
+        max_fleet_daily_stop_loss=Decimal("25000.00"),
+        fleet_daily_profit_target=Decimal("4000.00"),
+    )
+    worker = WorkerInstance.objects.create(
+        worker_id="vps-dash-1",
+        hostname="contabo-01",
+        git_commit="def5678",
+        config_version=1,
+        status="ONLINE",
+        last_heartbeat_at=timezone.now(),
+        cpu_pct=Decimal("22.50"),
+        ram_used_mb=1420,
+        disk_used_pct=Decimal("18.10"),
+        uptime_sec=7200,
+    )
+    WorkerAccountState.objects.create(
+        worker=worker,
+        provider="bcgame",
+        mode="PAPER",
+        tab1_game="crash",
+        tab2_game="game_2",
+        balance_ngn=Decimal("50000.00"),
+        daily_pnl_ngn=Decimal("-1500.00"),
+        state="OBSERVING",
+        tab1_ws_age_sec=Decimal("1.10"),
+        tab2_ws_age_sec=Decimal("2.30"),
+    )
+    snap = WorkerSnapshot.objects.create(
+        worker=worker,
+        provider="bcgame",
+        game="crash",
+        trigger_reason="MANUAL",
+        image=SimpleUploadedFile("d.jpg", VALID_JPEG_BYTES, content_type="image/jpeg"),
+    )
+
+    client = APIClient()
+    overview_url = reverse("worker-dashboard-overview")
+    cmd_url = reverse("worker-dashboard-commands")
+    token_url = reverse("worker-dashboard-realtime-token")
+    img_url = reverse("worker-dashboard-snapshot-image", kwargs={"snapshot_id": snap.pk})
+
+    # Unauthenticated & non-staff blocked (worker bearer token also rejected on dashboard endpoints)
+    assert client.get(overview_url).status_code == 401
+    assert client.get(overview_url, **_worker_headers()).status_code == 401
+    client.force_authenticate(user=normal_user)
+    assert client.get(overview_url).status_code == 403
+    assert client.post(cmd_url, {"worker_id": "vps-dash-1", "command_type": "PING_WORKER"}, format="json").status_code == 403
+    assert client.get(img_url).status_code == 403
+
+    # Staff admin can read overview, issue command, fetch token, and read snapshot JPEG
+    client.force_authenticate(user=staff)
+    ov = client.get(overview_url)
+    assert ov.status_code == 200
+    body = ov.json()
+    assert body["policy"]["effective_fleet_daily_stop_loss"] == "25000.00"
+    assert body["policy"]["effective_fleet_daily_profit_target"] == "4000.00"
+    assert body["fleet_summary"]["exposure_used_ngn"] == "1500.00"
+    assert body["workers"][0]["is_online"] is True
+    assert body["workers"][0]["computed_status"] == "ONLINE"
+    assert body["accounts"][0]["provider"] == "bcgame"
+    assert body["snapshots"][0]["image_url"] == img_url
+
+    with patch("worker_fleet.views.publish_fleet_event") as mock_pub:
+        cmd_res = client.post(
+            cmd_url,
+            {"worker_id": "vps-dash-1", "command_type": "PING_WORKER", "payload_json": {"note": "hi"}},
+            format="json",
+        )
+    assert cmd_res.status_code == 201
+    assert mock_pub.called
+    cmd_id = cmd_res.json()["command_id"]
+
+    # Worker pending-commands endpoint returns the queued command
+    worker_client = APIClient()
+    pending_res = worker_client.get(
+        f"{reverse('worker-commands-pending')}?worker_id=vps-dash-1",
+        **_worker_headers(),
+    )
+    assert pending_res.status_code == 200
+    assert any(c["command_id"] == cmd_id for c in pending_res.json()["commands"])
+
+    # Scoped dashboard realtime token grants only terbet:worker-fleet
+    tok_res = client.post(token_url, {}, format="json")
+    assert tok_res.status_code == 200
+    assert tok_res.json()["capability"] == {"terbet:worker-fleet": ["subscribe", "presence"]}
+
+    # Snapshot JPEG served cleanly
+    img_res = client.get(img_url)
+    assert img_res.status_code == 200
+    assert img_res["Content-Type"] == "image/jpeg"
+    assert b"".join(img_res.streaming_content).startswith(b"\xff\xd8\xff")
+
