@@ -128,6 +128,7 @@ class WorkerEnvConfig:
     outbox_flush_interval_sec: float = 2.0
     outbox_batch_limit: int = 50
     outbox_backoff_sec: int = 5
+    http_user_agent: str = "TerBet-Worker/1.0"
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> WorkerEnvConfig:
@@ -161,6 +162,7 @@ class WorkerEnvConfig:
             outbox_flush_interval_sec=float(_get("TERBET_OUTBOX_FLUSH_INTERVAL_SEC", "2.0")),
             outbox_batch_limit=int(_get("TERBET_OUTBOX_BATCH_LIMIT", "50")),
             outbox_backoff_sec=int(_get("TERBET_OUTBOX_BACKOFF_SEC", "5")),
+            http_user_agent=_get("TERBET_HTTP_USER_AGENT", "TerBet-Worker/1.0"),
         )
 
 

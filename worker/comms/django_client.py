@@ -19,10 +19,12 @@ class DjangoClient:
         base_url: str,
         worker_token: str,
         timeout_sec: float = 10.0,
+        user_agent: str = "TerBet-Worker/1.0",
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self._worker_token = worker_token.strip()
+        self._user_agent = (user_agent or "TerBet-Worker/1.0").strip() or "TerBet-Worker/1.0"
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=timeout_sec,
@@ -31,6 +33,7 @@ class DjangoClient:
             headers={
                 "Authorization": f"Bearer {self._worker_token}",
                 "Accept": "application/json",
+                "User-Agent": self._user_agent,
             },
         )
 
