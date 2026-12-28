@@ -366,3 +366,37 @@ class BetJournalRepository:
             open_ladders=open_ladders,
             unresolved_entries=entries,
         )
+
+    def count_runtime_reconciliation_issues(self, provider: str) -> int:
+        """Count true runtime reconciliation blockers (excludes normal live OPEN ladders)."""
+        journal_count = int(
+            self._db.connection.execute(
+                """
+                SELECT COUNT(*) FROM in_flight_bet_journal
+                WHERE provider = ? AND status IN ('UNKNOWN', 'RECONCILIATION_REQUIRED')
+                """,
+                (provider,),
+            ).fetchone()[0]
+        )
+        log_count = int(
+            self._db.connection.execute(
+                """
+                SELECT COUNT(*) FROM reconciliation_log
+                WHERE provider = ? AND resolved = 0
+                """,
+                (provider,),
+            ).fetchone()[0]
+        )
+        return journal_count + log_count
+
+    def has_unknown_journal_entry(self, provider: str) -> bool:
+        """Return True if any bet journal row for provider is in UNKNOWN state."""
+        row = self._db.connection.execute(
+            """
+            SELECT 1 FROM in_flight_bet_journal
+            WHERE provider = ? AND status = 'UNKNOWN'
+            LIMIT 1
+            """,
+            (provider,),
+        ).fetchone()
+        return row is not None

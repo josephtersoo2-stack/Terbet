@@ -41,6 +41,7 @@ class ReconciliationGate:
         self.db = db
         self.outbox = outbox or OutboxRepository(db)
         self.journal = journal or BetJournalRepository(db, outbox=self.outbox)
+        self._boot_locked_providers: set[str] = set()
 
     def is_emergency_stopped(self) -> bool:
         return bool(self.db.get_kv(EMERGENCY_STOP_KV_KEY, False))
@@ -65,6 +66,7 @@ class ReconciliationGate:
         in RECONCILIATION_REQUIRED and queues a durable reconciliation_alert.
         """
         report = self.journal.find_unresolved_for_boot_reconciliation()
+        self._boot_locked_providers = set(report.providers_to_lock)
         estop = self.is_emergency_stopped()
         last_cfg_ver = self.db.get_kv(CONFIG_VERSION_KV_KEY, None)
 
@@ -106,6 +108,22 @@ class ReconciliationGate:
     def save_config_version(self, version: int) -> None:
         self.db.set_kv(CONFIG_VERSION_KV_KEY, int(version))
 
+    def boot_locked_providers(self) -> tuple[str, ...]:
+        """Return providers locked by run_boot_gate() until explicitly reconciled."""
+        return tuple(sorted(self._boot_locked_providers))
+
+    def clear_boot_lock(self, provider: str) -> None:
+        """Clear a provider's boot-reconciliation lock after explicit reconciliation."""
+        self._boot_locked_providers.discard(provider)
+
+    def runtime_unresolved_count(self, provider: str) -> int:
+        """Return count of unresolved UNKNOWN/RECONCILIATION_REQUIRED journal or log rows."""
+        return self.journal.count_runtime_reconciliation_issues(provider)
+
+    def has_runtime_reconciliation_lock(self, provider: str) -> bool:
+        """Return True only when provider is boot-locked or has true unresolved reconciliation rows."""
+        return provider in self._boot_locked_providers or self.runtime_unresolved_count(provider) > 0
+
     def has_unresolved_for_provider(self, provider: str) -> bool:
         report = self.journal.find_unresolved_for_boot_reconciliation()
         return provider in report.providers_to_lock
@@ -116,9 +134,6 @@ class ReconciliationGate:
     def build_resume_blockers(self, provider: str) -> dict[str, Any]:
         return {
             "emergency_stopped": self.is_emergency_stopped(),
-            "has_unresolved_reconciliation": self.has_unresolved_for_provider(provider),
-            "has_bet_unknown": any(
-                e.provider == provider and e.status.value == "UNKNOWN"
-                for e in self.journal.find_unresolved_for_boot_reconciliation().unresolved_entries
-            ),
+            "has_unresolved_reconciliation": self.has_runtime_reconciliation_lock(provider),
+            "has_bet_unknown": self.journal.has_unknown_journal_entry(provider),
         }
