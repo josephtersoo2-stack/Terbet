@@ -14,6 +14,7 @@ from typing import Any
 import psutil
 
 from terbet_risk_core import (
+    ActiveLadderSnapshot,
     BackendCeilings,
     ColdWavePolicy,
     FleetRiskManager,
@@ -208,29 +209,55 @@ class WorkerSupervisor:
             return True
 
     def _build_risk_snapshot(self, _provider_id: str) -> FleetRiskSnapshot:
-        unresolved = set(self.reconciler.unresolved_providers())
+        boot_locked_set = set(self.reconciler.boot_locked_providers())
         providers_snap: list[ProviderRiskSnapshot] = []
+        active_ladders: list[ActiveLadderSnapshot] = []
         for pid, adapter in self.adapters.items():
+            rt_unresolved = self.reconciler.runtime_unresolved_count(pid)
+            boot_locked = pid in boot_locked_set
+            tab_reconcile = any(
+                rt.fsm.state in (TabState.BET_UNKNOWN, TabState.RECONCILIATION_REQUIRED)
+                for rt in adapter.tabs.values()
+            )
+            has_reconciliation = (
+                boot_locked
+                or rt_unresolved > 0
+                or tab_reconcile
+                or adapter.provider_halted_state == TabState.RECONCILIATION_REQUIRED
+            )
+            unresolved_count = rt_unresolved + (1 if (boot_locked and rt_unresolved == 0) else 0)
+            has_bet_unknown = self.journal.has_unknown_journal_entry(pid) or any(
+                rt.fsm.state == TabState.BET_UNKNOWN for rt in adapter.tabs.values()
+            )
             providers_snap.append(
                 ProviderRiskSnapshot(
                     provider_id=pid,
                     settled_daily_pnl_ngn=adapter.daily_pnl_ngn,
-                    unresolved_journal_count=1 if pid in unresolved else 0,
-                    has_reconciliation_required=(
-                        pid in unresolved
-                        or adapter.provider_halted_state == TabState.RECONCILIATION_REQUIRED
-                    ),
-                    has_bet_unknown=any(
-                        rt.fsm.state == TabState.BET_UNKNOWN for rt in adapter.tabs.values()
-                    ),
+                    unresolved_journal_count=unresolved_count,
+                    has_reconciliation_required=has_reconciliation,
+                    has_bet_unknown=has_bet_unknown,
                     auth_ok=adapter.auth_ok,
                     mode=adapter.mode,
                 )
             )
+            for game, rt in adapter.tabs.items():
+                if rt.active_ladder_id is not None and rt.current_step >= 1:
+                    active_ladders.append(
+                        ActiveLadderSnapshot(
+                            provider_id=pid,
+                            game_id=game,
+                            current_step=rt.current_step,
+                            already_staked_ngn=rt.ladder_total_staked_ngn,
+                            active_unsettled_stake_ngn=(
+                                rt.active_bet.stake_ngn if rt.active_bet is not None else Decimal("0.00")
+                            ),
+                            ladder_id=rt.active_ladder_id,
+                        )
+                    )
         return FleetRiskSnapshot(
             trading_day=self.risk_manager.effective.trading_day(),
             providers=tuple(providers_snap),
-            active_ladders=(),
+            active_ladders=tuple(active_ladders),
             config_verified=self.config_verified,
             emergency_stopped=self.reconciler.is_emergency_stopped(),
         )
