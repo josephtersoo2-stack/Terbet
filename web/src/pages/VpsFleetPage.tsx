@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Server,
   ShieldAlert,
+  SlidersHorizontal,
   Wifi,
   WifiOff,
   X,
@@ -24,6 +25,7 @@ import {
   type WorkerCommandType,
   type WorkerSnapshotMeta,
 } from '../api/workerFleet';
+import { VpsFleetSettingsPanel } from '../components/VpsFleetSettingsPanel';
 import { useAblyWorkerFleet } from '../hooks/useAblyWorkerFleet';
 
 function formatUptime(sec: number): string {
@@ -115,6 +117,7 @@ function SnapshotThumb({
 
 export function VpsFleetPage() {
   const queryClient = useQueryClient();
+  const [activeTab, setActiveTab] = useState<'monitor' | 'settings'>('monitor');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [preview, setPreview] = useState<{ meta: WorkerSnapshotMeta; url: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -169,6 +172,53 @@ export function VpsFleetPage() {
 
   return (
     <div className="space-y-6">
+      {/* Top Mobile-Friendly View Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-xl border border-slate-800 bg-surface p-1">
+          <button
+            type="button"
+            onClick={() => setActiveTab('monitor')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              activeTab === 'monitor'
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                : 'text-slate-400 hover:text-white border border-transparent'
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            Live Monitor
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('settings')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              activeTab === 'settings'
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                : 'text-slate-400 hover:text-white border border-transparent'
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            Settings
+          </button>
+        </div>
+      </div>
+
+      {activeTab === 'settings' ? (
+        <VpsFleetSettingsPanel />
+      ) : (
+        <>
+          {!isLoading && !policy && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-3 text-xs text-amber-200">
+              <span>No active Fleet Policy is configured yet. Configure risk limits &amp; provider modes to arm the worker.</span>
+              <button
+                type="button"
+                onClick={() => setActiveTab('settings')}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-obsidian hover:bg-amber-400"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                Configure Policy
+              </button>
+            </div>
+          )}
       {/* Header & Worker Metrics */}
       <div className="flex flex-col gap-4 rounded-2xl border border-slate-800 bg-surface p-5 lg:flex-row lg:items-center lg:justify-between">
         <div className="space-y-1">
@@ -572,6 +622,8 @@ export function VpsFleetPage() {
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

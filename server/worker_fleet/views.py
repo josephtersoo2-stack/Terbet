@@ -30,15 +30,20 @@ from worker_fleet.models import (
     WorkerEventSync,
     WorkerFleetPolicy,
     WorkerInstance,
+    WorkerPolicyAuditLog,
     WorkerProviderPolicy,
     WorkerSnapshot,
     publish_fleet_event,
 )
 from worker_fleet.serializers import (
+    DEFAULT_PROVIDER_GAMES,
+    DashboardFleetPolicySerializer,
+    DashboardProviderPolicySerializer,
     WorkerCommandAckSerializer,
     WorkerHeartbeatSerializer,
     WorkerOutboxBatchSerializer,
     WorkerSnapshotUploadSerializer,
+    build_default_policy_payload,
 )
 
 logger = logging.getLogger(__name__)
@@ -655,4 +660,216 @@ class WorkerHealthView(BaseWorkerAPIView):
                 "is_emergency_stopped": worker.is_emergency_stopped,
                 "provider_states": provider_states,
             }
+        )
+
+
+def _serialize_all_providers() -> list[dict]:
+    existing = {p.provider: p for p in WorkerProviderPolicy.objects.all()}
+    result: list[dict] = []
+    for provider_id, (default_g1, default_g2) in DEFAULT_PROVIDER_GAMES.items():
+        obj = existing.get(provider_id)
+        if obj is not None:
+            result.append(DashboardProviderPolicySerializer(obj).data)
+        else:
+            result.append(
+                {
+                    "provider": provider_id,
+                    "enabled": True,
+                    "mode": "OBSERVE_ONLY",
+                    "game_1": default_g1,
+                    "game_2": default_g2,
+                    "override_base_stake": None,
+                    "override_profit_lock": None,
+                    "override_account_stop_loss": None,
+                    "override_max_steps": None,
+                    "updated_at": None,
+                }
+            )
+    return result
+
+
+class DashboardFleetPolicyView(APIView):
+    """GET/PUT/PATCH /terbet-api/v1/worker/dashboard/policy/ — staff-only full policy editor."""
+
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        policy = WorkerFleetPolicy.get_active()
+        if policy is None:
+            return Response(
+                {
+                    "configured": False,
+                    "policy": None,
+                    "defaults": build_default_policy_payload(),
+                }
+            )
+        return Response(
+            {
+                "configured": True,
+                "policy": DashboardFleetPolicySerializer(policy).data,
+            }
+        )
+
+    def _upsert(self, request, *, partial: bool):
+        policy = WorkerFleetPolicy.get_active()
+        is_create = policy is None
+        serializer = DashboardFleetPolicySerializer(
+            instance=policy,
+            data=request.data,
+            partial=(partial and not is_create),
+        )
+        serializer.is_valid(raise_exception=True)
+
+        actor = getattr(request.user, "username", None) or str(request.user)
+        if is_create:
+            instance = WorkerFleetPolicy(is_active=True, config_version=1)
+            defaults = build_default_policy_payload()
+            for field_name, val in defaults.items():
+                if hasattr(instance, field_name) and field_name not in ("config_version", "updated_at", "updated_by"):
+                    setattr(instance, field_name, val)
+        else:
+            instance = policy
+
+        for field_name, value in serializer.validated_data.items():
+            setattr(instance, field_name, value)
+        instance.is_active = True
+        instance.save(changed_by=actor)
+
+        return Response(
+            {
+                "configured": True,
+                "policy": DashboardFleetPolicySerializer(instance).data,
+            },
+            status=status.HTTP_201_CREATED if is_create else status.HTTP_200_OK,
+        )
+
+    def put(self, request):
+        return self._upsert(request, partial=False)
+
+    def patch(self, request):
+        return self._upsert(request, partial=True)
+
+
+class DashboardProviderPoliciesView(APIView):
+    """GET/PUT /terbet-api/v1/worker/dashboard/providers/ — staff-only per-provider modes & overrides."""
+
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        policy = WorkerFleetPolicy.get_active()
+        return Response(
+            {
+                "providers": _serialize_all_providers(),
+                "config_version": policy.config_version if policy else None,
+            }
+        )
+
+    def put(self, request):
+        raw_items = (
+            request.data.get("providers")
+            if isinstance(request.data, dict)
+            else request.data
+        )
+        if not isinstance(raw_items, list) or not raw_items:
+            return Response(
+                {"detail": "Expected a non-empty list of providers under 'providers'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = DashboardProviderPolicySerializer(data=raw_items, many=True)
+        serializer.is_valid(raise_exception=True)
+
+        seen: set[str] = set()
+        for item in serializer.validated_data:
+            pid = item["provider"]
+            if pid in seen:
+                return Response(
+                    {"detail": f"Duplicate provider entry: {pid!r}."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            seen.add(pid)
+
+        actor = getattr(request.user, "username", None) or str(request.user)
+        provider_diffs: dict[str, dict] = {}
+        new_version = None
+
+        with transaction.atomic():
+            for item in serializer.validated_data:
+                pid = item["provider"]
+                default_g1, default_g2 = DEFAULT_PROVIDER_GAMES[pid]
+                previous = WorkerProviderPolicy.objects.filter(provider=pid).first()
+                defaults = {
+                    "enabled": item.get("enabled", True),
+                    "mode": item.get("mode", "OBSERVE_ONLY"),
+                    "game_1": item.get("game_1", default_g1),
+                    "game_2": item.get("game_2", default_g2),
+                    "override_base_stake": item.get("override_base_stake"),
+                    "override_profit_lock": item.get("override_profit_lock"),
+                    "override_account_stop_loss": item.get("override_account_stop_loss"),
+                    "override_max_steps": item.get("override_max_steps"),
+                }
+                obj, created = WorkerProviderPolicy.objects.update_or_create(
+                    provider=pid,
+                    defaults=defaults,
+                )
+                if created:
+                    provider_diffs[f"provider:{pid}"] = {"old": None, "new": obj.to_payload()}
+                else:
+                    changed = {}
+                    for k in ("enabled", "mode", "game_1", "game_2", "override_base_stake", "override_profit_lock", "override_account_stop_loss", "override_max_steps"):
+                        old_v = getattr(previous, k)
+                        new_v = getattr(obj, k)
+                        if old_v != new_v:
+                            changed[k] = {
+                                "old": str(old_v) if old_v is not None else None,
+                                "new": str(new_v) if new_v is not None else None,
+                            }
+                    if changed:
+                        provider_diffs[f"provider:{pid}"] = changed
+
+            active_policy = WorkerFleetPolicy.get_active()
+            if active_policy is not None:
+                new_version = int(active_policy.config_version) + 1
+                WorkerFleetPolicy.objects.filter(pk=active_policy.pk).update(
+                    config_version=new_version,
+                    updated_by=actor,
+                    updated_at=timezone.now(),
+                )
+                WorkerPolicyAuditLog.objects.create(
+                    policy=active_policy,
+                    config_version=new_version,
+                    diff_json=provider_diffs or {"providers": "saved"},
+                    changed_by=actor,
+                )
+                policy_id = active_policy.pk
+                transaction.on_commit(
+                    lambda: publish_fleet_event(
+                        "CONFIG_UPDATED",
+                        {
+                            "policy_id": policy_id,
+                            "config_version": new_version,
+                            "is_active": True,
+                            "changed_fields": sorted(provider_diffs.keys()) or ["providers"],
+                        },
+                    )
+                )
+            else:
+                transaction.on_commit(
+                    lambda: publish_fleet_event(
+                        "CONFIG_UPDATED",
+                        {
+                            "policy_id": None,
+                            "config_version": None,
+                            "is_active": False,
+                            "changed_fields": sorted(provider_diffs.keys()) or ["providers"],
+                        },
+                    )
+                )
+
+        return Response(
+            {
+                "providers": _serialize_all_providers(),
+                "config_version": new_version,
+            },
+            status=status.HTTP_200_OK,
         )

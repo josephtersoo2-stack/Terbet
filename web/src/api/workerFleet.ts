@@ -142,3 +142,202 @@ export async function fetchAuthorizedSnapshotBlobUrl(imageUrl: string): Promise<
   const blob = await res.blob();
   return URL.createObjectURL(blob);
 }
+
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { API_BASE_URL } from './client';
+
+export interface DashboardFleetPolicy {
+  name: string;
+  base_stake: string;
+  progression_multiplier: string;
+  max_steps: number;
+  per_provider_profit_lock: string;
+  fleet_daily_profit_target: string;
+  account_daily_stop_loss: string;
+  fleet_daily_stop_loss: string;
+  max_concurrent_ladders: number;
+  max_deep_ladders_step4_plus: number;
+  deep_ladder_start_step: number;
+  trigger_threshold_multiplier: string;
+  trigger_consecutive_rounds: number;
+  snapshot_auto_step_threshold: number;
+  timezone_name: string;
+  max_base_stake: string;
+  max_steps_ceiling: number;
+  max_single_bet_cap: string;
+  max_account_daily_stop_loss: string;
+  max_fleet_daily_stop_loss: string;
+  max_concurrent_ladders_ceiling: number;
+  max_deep_ladders_ceiling: number;
+  cold_wave_enabled: boolean;
+  cold_wave_trigger_step: number;
+  cold_wave_observation_window: number;
+  cold_wave_threshold: string;
+  cold_wave_min_cold_count: number;
+  cold_wave_pause_sec: number;
+  cold_wave_discard_triggers: boolean;
+  cold_wave_require_manual_resume: boolean;
+  heartbeat_interval_sec: number;
+  worker_offline_threshold_sec: number;
+  ws_stale_threshold_sec: number;
+  connection_overlay_threshold_sec: number;
+  max_tab_reload_attempts: number;
+  reload_cooldown_sec: number;
+  is_active?: boolean;
+  config_version: number;
+  updated_by: string;
+  updated_at: string | null;
+  effective_schedule: string[];
+  max_single_ladder_exposure: string;
+}
+
+export type DashboardFleetPolicyInput = Omit<
+  DashboardFleetPolicy,
+  'is_active' | 'config_version' | 'updated_by' | 'updated_at' | 'effective_schedule' | 'max_single_ladder_exposure'
+>;
+
+export interface DashboardPolicyResponse {
+  configured: boolean;
+  policy: DashboardFleetPolicy | null;
+  defaults?: DashboardFleetPolicy;
+}
+
+export interface DashboardProviderPolicy {
+  provider: string;
+  enabled: boolean;
+  mode: WorkerProviderMode;
+  game_1: string;
+  game_2: string;
+  override_base_stake: string | null;
+  override_profit_lock: string | null;
+  override_account_stop_loss: string | null;
+  override_max_steps: number | null;
+  updated_at?: string | null;
+}
+
+export interface DashboardProvidersResponse {
+  providers: DashboardProviderPolicy[];
+  config_version: number | null;
+}
+
+export class PolicyValidationError extends Error {
+  status: number;
+  fieldErrors: Record<string, string[]>;
+
+  constructor(message: string, status: number, fieldErrors: Record<string, string[]>) {
+    super(message);
+    this.name = 'PolicyValidationError';
+    this.status = status;
+    this.fieldErrors = fieldErrors;
+  }
+}
+
+async function policyApiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const token = getAccessToken();
+  const res = await fetch(`${API_BASE_URL}${path}`, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(options.headers || {}),
+    },
+  });
+  const text = await res.text();
+  let body: Record<string, unknown> = {};
+  try {
+    body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch {
+    body = {};
+  }
+
+  if (!res.ok) {
+    const fieldErrors: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(body)) {
+      if (Array.isArray(v)) {
+        fieldErrors[k] = v.map((item) =>
+          typeof item === 'string' ? item : JSON.stringify(item)
+        );
+      } else if (typeof v === 'string' && k !== 'detail') {
+        fieldErrors[k] = [v];
+      }
+    }
+    const detail =
+      typeof body.detail === 'string'
+        ? body.detail
+        : fieldErrors.non_field_errors?.[0] || `Validation failed (${res.status})`;
+    throw new PolicyValidationError(detail, res.status, fieldErrors);
+  }
+  return body as T;
+}
+
+export function fetchDashboardPolicy(): Promise<DashboardPolicyResponse> {
+  return apiRequest<DashboardPolicyResponse>('/worker/dashboard/policy/');
+}
+
+export function saveDashboardPolicy(
+  payload: Partial<DashboardFleetPolicyInput>,
+  method: 'PUT' | 'PATCH' = 'PUT'
+): Promise<DashboardPolicyResponse> {
+  return policyApiRequest<DashboardPolicyResponse>('/worker/dashboard/policy/', {
+    method,
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchDashboardProviders(): Promise<DashboardProvidersResponse> {
+  return apiRequest<DashboardProvidersResponse>('/worker/dashboard/providers/');
+}
+
+export function saveDashboardProviders(
+  providers: DashboardProviderPolicy[]
+): Promise<DashboardProvidersResponse> {
+  return policyApiRequest<DashboardProvidersResponse>('/worker/dashboard/providers/', {
+    method: 'PUT',
+    body: JSON.stringify({ providers }),
+  });
+}
+
+export function useDashboardPolicyQuery(enabled = true) {
+  return useQuery({
+    queryKey: ['worker-dashboard-policy'],
+    queryFn: fetchDashboardPolicy,
+    enabled,
+  });
+}
+
+export function useSaveDashboardPolicyMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      payload,
+      method = 'PUT',
+    }: {
+      payload: Partial<DashboardFleetPolicyInput>;
+      method?: 'PUT' | 'PATCH';
+    }) => saveDashboardPolicy(payload, method),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['worker-dashboard-policy'] });
+      void queryClient.invalidateQueries({ queryKey: ['worker-dashboard-overview'] });
+    },
+  });
+}
+
+export function useDashboardProvidersQuery(enabled = true) {
+  return useQuery({
+    queryKey: ['worker-dashboard-providers'],
+    queryFn: fetchDashboardProviders,
+    enabled,
+  });
+}
+
+export function useSaveDashboardProvidersMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (providers: DashboardProviderPolicy[]) => saveDashboardProviders(providers),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['worker-dashboard-providers'] });
+      void queryClient.invalidateQueries({ queryKey: ['worker-dashboard-policy'] });
+      void queryClient.invalidateQueries({ queryKey: ['worker-dashboard-overview'] });
+    },
+  });
+}
