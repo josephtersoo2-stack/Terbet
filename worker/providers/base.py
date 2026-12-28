@@ -1,0 +1,645 @@
+"""Provider adapter abstractions, OBSERVE_ONLY/PAPER/LIVE execution, and risk wiring."""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import logging
+from typing import Any
+import uuid
+
+from terbet_risk_core import (
+    ColdWavePolicy,
+    EffectiveRiskConfig,
+    FleetRiskManager,
+    FleetRiskSnapshot,
+    JournalStatus,
+    ProviderMode,
+    ProviderWalletLock,
+    TabState,
+    TabStateMachine,
+    Trigger,
+    TriggerStatus,
+    WatchdogConfig,
+    evaluate_cold_wave,
+    evaluate_round_trigger,
+    resolve_simultaneous_triggers,
+)
+from worker.browsers.ws_sniffer import (
+    DecodedRoundEvent,
+    FrameParser,
+    WebSocketSniffer,
+    parse_crash_multiplier,
+)
+from worker.persistence.bet_journal import BetJournalRepository, UnknownWagerRetryError
+from worker.persistence.outbox import OutboxRepository
+from worker.persistence.sqlite_db import SqliteDatabase
+
+logger = logging.getLogger(__name__)
+
+
+def make_json_crash_parser(
+    *,
+    expected_provider: str | None = None,
+    round_keys: tuple[str, ...] = ("round_id", "roundId", "id"),
+    multiplier_keys: tuple[str, ...] = ("crash_multiplier", "multiplier", "crash", "point"),
+    next_round_keys: tuple[str, ...] = ("next_round_id", "nextRoundId"),
+    ts_keys: tuple[str, ...] = ("source_ts", "ts", "timestamp"),
+) -> FrameParser:
+    """Build a strict JSON WebSocket frame parser returning Decimal multipliers."""
+
+    def _parse(payload: str | bytes) -> DecodedRoundEvent | None:
+        text = payload.decode("utf-8", errors="strict") if isinstance(payload, bytes) else payload
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            return None
+        if expected_provider and data.get("provider") and str(data["provider"]) != expected_provider:
+            return None
+
+        msg_type = str(data.get("type") or data.get("phase") or "round").upper()
+        if msg_type in ("HEARTBEAT", "PING", "TICK", "FLYING"):
+            round_id = ""
+            for k in round_keys:
+                if data.get(k) is not None:
+                    round_id = str(data[k])
+                    break
+            return DecodedRoundEvent(
+                round_id=round_id,
+                phase="HEARTBEAT" if msg_type in ("HEARTBEAT", "PING") else "FLYING",
+                raw=data,
+            )
+
+        if msg_type in ("BETTING_OPEN", "WINDOW_OPEN", "NEW_ROUND"):
+            round_id = ""
+            for k in round_keys:
+                if data.get(k) is not None:
+                    round_id = str(data[k])
+                    break
+            if not round_id:
+                return None
+            return DecodedRoundEvent(round_id=round_id, phase="BETTING_OPEN", raw=data)
+
+        round_id = ""
+        for k in round_keys:
+            if data.get(k) is not None:
+                round_id = str(data[k]).strip()
+                break
+        if not round_id:
+            return None
+
+        raw_mult = None
+        for k in multiplier_keys:
+            if k in data and data[k] is not None:
+                raw_mult = data[k]
+                break
+        mult = parse_crash_multiplier(raw_mult)
+        if mult is None:
+            return None
+
+        next_round = None
+        for k in next_round_keys:
+            if data.get(k):
+                next_round = str(data[k])
+                break
+
+        source_ts = None
+        for k in ts_keys:
+            if data.get(k) is not None:
+                source_ts = str(data[k])
+                break
+
+        return DecodedRoundEvent(
+            round_id=round_id,
+            crash_multiplier=mult,
+            source_ts=source_ts,
+            phase="SETTLED",
+            next_round_id=next_round,
+            raw=data,
+        )
+
+    return _parse
+
+
+@dataclass(frozen=True)
+class ProviderTabSpec:
+    """Configurable DOM selectors, URL, and frame parser for one game tab."""
+
+    provider: str
+    game: str
+    url: str
+    parser: FrameParser
+    stake_input_selector: str = "#stake-input"
+    bet_button_selector: str = "#bet-button"
+    balance_selector: str = "#balance"
+    connection_overlay_marker: str = "Connection..."
+    extra_blocked_patterns: tuple[str, ...] = ()
+
+
+@dataclass
+class ActivePaperBet:
+    idempotency_key: str
+    ladder_id: str
+    game: str
+    round_id: str
+    step: int
+    stake_ngn: Decimal
+    target_odds: Decimal
+
+
+@dataclass
+class ProviderRuntimeTab:
+    spec: ProviderTabSpec
+    fsm: TabStateMachine = field(default_factory=lambda: TabStateMachine(TabState.STARTING))
+    recent_multipliers: deque[Decimal] = field(default_factory=lambda: deque(maxlen=50))
+    pending_trigger: Trigger | None = None
+    active_bet: ActivePaperBet | None = None
+    active_ladder_id: str | None = None
+    current_step: int = 0
+    ladder_total_staked_ngn: Decimal = Decimal("0.00")
+    sniffer: WebSocketSniffer | None = None
+
+
+AlertHandler = Callable[[str, str, TabState, str, bytes | None], Awaitable[None]]
+SnapshotProvider = Callable[[str, str], Awaitable[bytes | None]]
+RiskSnapshotBuilder = Callable[[str], FleetRiskSnapshot]
+
+
+class BaseProviderAdapter:
+    """Connects one isolated provider context (2 tabs) to risk core + SQLite WAL persistence."""
+
+    provider_id: str = ""
+    default_game_1: str = ""
+    default_game_2: str = ""
+
+    def __init__(
+        self,
+        *,
+        tabs: tuple[ProviderTabSpec, ProviderTabSpec],
+        mode: ProviderMode,
+        db: SqliteDatabase,
+        risk_manager: FleetRiskManager,
+        wallet_lock: ProviderWalletLock,
+        watchdog: WatchdogConfig,
+        cold_wave_policy: ColdWavePolicy | None = None,
+        starting_balance_ngn: Decimal = Decimal("50000.00"),
+        journal: BetJournalRepository | None = None,
+        outbox: OutboxRepository | None = None,
+        risk_snapshot_builder: RiskSnapshotBuilder | None = None,
+        capture_jpeg: SnapshotProvider | None = None,
+        on_alert: AlertHandler | None = None,
+    ) -> None:
+        self.provider_id = tabs[0].provider
+        self.mode = mode
+        self.db = db
+        self.risk_manager = risk_manager
+        self.wallet_lock = wallet_lock
+        self.watchdog = watchdog
+        self.cold_wave_policy = cold_wave_policy or ColdWavePolicy()
+        self.balance_ngn = starting_balance_ngn
+        self.daily_pnl_ngn = Decimal("0.00")
+        self.outbox = outbox or OutboxRepository(db)
+        self.journal = journal or BetJournalRepository(db, outbox=self.outbox)
+        self.risk_snapshot_builder = risk_snapshot_builder
+        self.capture_jpeg = capture_jpeg
+        self.on_alert = on_alert
+        self.auth_ok = True
+        self.provider_halted_state: TabState | None = None
+
+        self.tabs: dict[str, ProviderRuntimeTab] = {
+            tabs[0].game: ProviderRuntimeTab(spec=tabs[0]),
+            tabs[1].game: ProviderRuntimeTab(spec=tabs[1]),
+        }
+        self._game_priority: tuple[str, str] = (tabs[0].game, tabs[1].game)
+        self._pages: dict[str, Any] = {}
+
+    @property
+    def effective_config(self) -> EffectiveRiskConfig:
+        return self.risk_manager.effective
+
+    def attach_pages(self, page_tab1: Any, page_tab2: Any) -> None:
+        """Attach WebSocket sniffers to the provider's 2 isolated tabs."""
+        g1, g2 = self._game_priority
+        self._pages = {g1: page_tab1, g2: page_tab2}
+
+        for game, page in self._pages.items():
+            rt = self.tabs[game]
+            if rt.fsm.state == TabState.STARTING:
+                rt.fsm.transition(TabState.CONNECTING)
+                rt.fsm.transition(TabState.OBSERVING)
+
+            async def _on_round(ev: DecodedRoundEvent, g: str = game) -> None:
+                await self.handle_round_event(g, ev)
+
+            async def _on_window(round_id: str, g: str = game) -> None:
+                await self.handle_betting_window(g, round_id)
+
+            async def _on_alert(provider: str, gname: str, state: TabState, reason: str, jpeg: bytes | None) -> None:
+                await self._handle_watchdog_alert(provider, gname, state, reason, jpeg)
+
+            sniffer = WebSocketSniffer(
+                provider=self.provider_id,
+                game=game,
+                parser=rt.spec.parser,
+                watchdog=self.watchdog,
+                on_round=_on_round,
+                on_betting_window=_on_window,
+                on_alert=_on_alert,
+                capture_jpeg=self.capture_jpeg,
+            )
+            sniffer.attach(page)
+            rt.sniffer = sniffer
+
+    async def _handle_watchdog_alert(
+        self,
+        provider: str,
+        game: str,
+        state: TabState,
+        reason: str,
+        jpeg: bytes | None,
+    ) -> None:
+        if state == TabState.AUTH_REQUIRED:
+            self.auth_ok = False
+            self.provider_halted_state = TabState.AUTH_REQUIRED
+            for rt in self.tabs.values():
+                if rt.fsm.state != TabState.AUTH_REQUIRED:
+                    rt.fsm.transition(TabState.AUTH_REQUIRED)
+        else:
+            rt = self.tabs[game]
+            if rt.fsm.state != state:
+                rt.fsm.transition(state)
+
+        self.outbox.enqueue_event(
+            "state_change",
+            {
+                "provider": provider,
+                "game": game,
+                "state": state.value,
+                "reason": reason,
+                "has_snapshot": jpeg is not None,
+            },
+        )
+        if self.on_alert is not None:
+            await self.on_alert(provider, game, state, reason, jpeg)
+
+    async def handle_round_event(self, game: str, event: DecodedRoundEvent) -> None:
+        """Persist every observed round (including skipped) and advance OBSERVE_ONLY/PAPER/LIVE."""
+        assert event.crash_multiplier is not None
+        rt = self.tabs[game]
+
+        with self.db.transaction() as conn:
+            inserted = self.db.record_round(
+                provider=self.provider_id,
+                game=game,
+                round_id=event.round_id,
+                crash_multiplier=event.crash_multiplier,
+                source_ts=event.source_ts,
+                data_source="ws",
+                validity_status="VALID",
+                conn=conn,
+            )
+            if inserted:
+                self.outbox.enqueue_event(
+                    "round",
+                    {
+                        "provider": self.provider_id,
+                        "game": game,
+                        "round_id": event.round_id,
+                        "crash_multiplier": str(event.crash_multiplier),
+                        "source_ts": event.source_ts or "",
+                        "data_source": "ws",
+                        "validity_status": "VALID",
+                    },
+                    conn=conn,
+                )
+
+        if not inserted:
+            return
+
+        rt.recent_multipliers.append(event.crash_multiplier)
+
+        # Settle active simulated/live bet if one was open for this round
+        if rt.active_bet is not None and rt.active_bet.round_id == event.round_id:
+            await self._settle_active_bet(rt, event.crash_multiplier)
+
+        # In OBSERVE_ONLY mode, never generate entry actions or place bets
+        if self.mode == ProviderMode.OBSERVE_ONLY or self.provider_halted_state is not None:
+            return
+
+        # Evaluate round-bound trigger for the NEXT round (if provided)
+        next_round_id = event.next_round_id
+        if next_round_id and rt.active_bet is None and rt.active_ladder_id is None:
+            trig = evaluate_round_trigger(
+                provider_id=self.provider_id,
+                game_id=game,
+                recent_multipliers=list(rt.recent_multipliers),
+                target_round_id=next_round_id,
+                effective=self.effective_config,
+                created_at=datetime.now(timezone.utc),
+            )
+            if trig is not None:
+                rt.pending_trigger = trig
+                self.db.record_trigger(
+                    provider=self.provider_id,
+                    game=game,
+                    target_round_id=trig.target_round_id,
+                    expiry_round_id=trig.expiry_round_id,
+                    streak_count=trig.streak_count,
+                    status=trig.status.value,
+                )
+                if rt.fsm.state == TabState.OBSERVING:
+                    rt.fsm.transition(TabState.TRIGGER_READY)
+
+    async def resolve_pending_triggers_for_round(self, round_id: str) -> Trigger | None:
+        """Atomically arbitrate simultaneous triggers on the same provider & round."""
+        candidates: list[Trigger] = []
+        for game in self._game_priority:
+            rt = self.tabs[game]
+            if rt.pending_trigger is None:
+                continue
+            evaluated = rt.pending_trigger.evaluate_window(
+                round_id,
+                is_stale=rt.fsm.state == TabState.STALE_FEED,
+            )
+            if evaluated.status == TriggerStatus.TRIGGER_EXPIRED:
+                rt.pending_trigger = None
+                self.db.record_trigger(
+                    provider=self.provider_id,
+                    game=game,
+                    target_round_id=evaluated.target_round_id,
+                    expiry_round_id=evaluated.expiry_round_id,
+                    streak_count=evaluated.streak_count,
+                    status=evaluated.status.value,
+                    tie_break_reason=evaluated.tie_break_reason,
+                )
+                if rt.fsm.state == TabState.TRIGGER_READY:
+                    rt.fsm.transition(TabState.OBSERVING)
+                continue
+            candidates.append(evaluated)
+
+        if not candidates:
+            return None
+
+        winners, losers = resolve_simultaneous_triggers(
+            candidates,
+            game_priority_by_provider={self.provider_id: self._game_priority},
+        )
+        for loser in losers:
+            lrt = self.tabs[loser.game_id]
+            lrt.pending_trigger = None
+            self.db.record_trigger(
+                provider=self.provider_id,
+                game=loser.game_id,
+                target_round_id=loser.target_round_id,
+                expiry_round_id=loser.expiry_round_id,
+                streak_count=loser.streak_count,
+                status=TriggerStatus.TRIGGER_EXPIRED.value,
+                tie_break_reason=loser.tie_break_reason,
+            )
+            if lrt.fsm.state == TabState.TRIGGER_READY:
+                lrt.fsm.transition(TabState.OBSERVING)
+
+        if not winners:
+            return None
+
+        winner = winners[0]
+        self.db.record_trigger(
+            provider=self.provider_id,
+            game=winner.game_id,
+            target_round_id=winner.target_round_id,
+            expiry_round_id=winner.expiry_round_id,
+            streak_count=winner.streak_count,
+            status=TriggerStatus.TRIGGER_READY.value,
+            tie_break_reason=winner.tie_break_reason,
+        )
+        return winner
+
+    async def handle_betting_window(self, game: str, round_id: str) -> None:
+        """Attempt entry strictly on matching target_round_id (zero late entry)."""
+        if self.mode == ProviderMode.OBSERVE_ONLY or self.provider_halted_state is not None:
+            return
+
+        rt = self.tabs[game]
+        if rt.pending_trigger is None and rt.active_ladder_id is None:
+            return
+
+        target_step = rt.current_step + 1 if rt.active_ladder_id else 1
+        if rt.active_ladder_id is None:
+            winner = await self.resolve_pending_triggers_for_round(round_id)
+            if winner is None or winner.game_id != game:
+                return
+            ladder_id = f"{self.provider_id}-{game}-{uuid.uuid4().hex[:8]}"
+            if not self.wallet_lock.acquire(self.provider_id, game, ladder_id):
+                rt.pending_trigger = None
+                return
+            rt.active_ladder_id = ladder_id
+            rt.current_step = 0
+            rt.ladder_total_staked_ngn = Decimal("0.00")
+            rt.pending_trigger = None
+        else:
+            ladder_id = rt.active_ladder_id
+
+        # Step-3 (or configured) Cold-Wave policy check
+        cw_eval = evaluate_cold_wave(
+            policy=self.cold_wave_policy,
+            current_step=target_step,
+            recent_multipliers=list(rt.recent_multipliers),
+            now=datetime.now(timezone.utc),
+        )
+        if cw_eval.should_pause:
+            rt.pending_trigger = None
+            if rt.fsm.state in (TabState.TRIGGER_READY, TabState.IN_LADDER, TabState.OBSERVING):
+                rt.fsm.transition(TabState.PAUSED)
+            self.outbox.enqueue_event(
+                "state_change",
+                {
+                    "provider": self.provider_id,
+                    "game": game,
+                    "state": TabState.PAUSED.value,
+                    "reason": cw_eval.reason,
+                },
+            )
+            return
+
+        if rt.fsm.state in (TabState.TRIGGER_READY, TabState.IN_LADDER):
+            rt.fsm.transition(TabState.RISK_VALIDATION)
+
+        if self.risk_snapshot_builder is not None:
+            snapshot = self.risk_snapshot_builder(self.provider_id)
+            decision = self.risk_manager.authorize_entry(
+                provider_id=self.provider_id,
+                game_id=game,
+                target_step=target_step,
+                snapshot=snapshot,
+                existing_ladder_id=ladder_id if target_step > 1 else "",
+            )
+            if not decision.allowed:
+                if target_step == 1:
+                    self.wallet_lock.release(self.provider_id, ladder_id)
+                    rt.active_ladder_id = None
+                if decision.halt_state and rt.fsm.state != decision.halt_state:
+                    rt.fsm.transition(decision.halt_state)
+                elif rt.fsm.state == TabState.RISK_VALIDATION:
+                    rt.fsm.transition(TabState.OBSERVING)
+                return
+            stake_ngn = decision.candidate_stake_ngn
+        else:
+            from terbet_risk_core import stake_for_step
+            stake_ngn = stake_for_step(target_step, self.effective_config)
+
+        await self._execute_wager(rt, ladder_id=ladder_id, round_id=round_id, step=target_step, stake_ngn=stake_ngn)
+
+    async def _execute_wager(
+        self,
+        rt: ProviderRuntimeTab,
+        *,
+        ladder_id: str,
+        round_id: str,
+        step: int,
+        stake_ngn: Decimal,
+    ) -> None:
+        idempotency_key = f"{self.provider_id}:{rt.spec.game}:{round_id}:s{step}"
+        self.db.upsert_ladder(
+            ladder_id=ladder_id,
+            provider=self.provider_id,
+            game=rt.spec.game,
+            current_step=step,
+            total_staked_ngn=rt.ladder_total_staked_ngn + stake_ngn,
+            status="OPEN",
+        )
+        try:
+            # Mandatory: durably commit PREPARED before any bet click/action
+            self.journal.prepare(
+                idempotency_key=idempotency_key,
+                ladder_id=ladder_id,
+                provider=self.provider_id,
+                game=rt.spec.game,
+                round_id=round_id,
+                step=step,
+                stake_ngn=stake_ngn,
+                pre_balance_ngn=self.balance_ngn,
+            )
+        except UnknownWagerRetryError:
+            self.provider_halted_state = TabState.RECONCILIATION_REQUIRED
+            rt.fsm.transition(TabState.RECONCILIATION_REQUIRED)
+            return
+
+        rt.fsm.transition(TabState.BET_PENDING)
+        self.journal.mark_submitting(idempotency_key)
+
+        if self.mode == ProviderMode.PAPER:
+            self.journal.mark_accepted(idempotency_key)
+            rt.fsm.transition(TabState.BET_ACCEPTED)
+            self.balance_ngn -= stake_ngn
+            rt.ladder_total_staked_ngn += stake_ngn
+            rt.current_step = step
+            rt.active_bet = ActivePaperBet(
+                idempotency_key=idempotency_key,
+                ladder_id=ladder_id,
+                game=rt.spec.game,
+                round_id=round_id,
+                step=step,
+                stake_ngn=stake_ngn,
+                target_odds=self.effective_config.trigger_threshold_multiplier,
+            )
+            rt.fsm.transition(TabState.IN_LADDER)
+            return
+
+        # LIVE mode — gated strictly by ProviderMode.LIVE and journal commit
+        page = self._pages.get(rt.spec.game)
+        try:
+            await self._submit_live_bet_dom(page, rt.spec, stake_ngn)
+        except Exception as exc:
+            # Never blindly retry an UNKNOWN wager after submit failure/disconnect
+            self.journal.mark_unknown(idempotency_key, reason=f"submit_error:{type(exc).__name__}:{exc}")
+            self.provider_halted_state = TabState.RECONCILIATION_REQUIRED
+            rt.fsm.transition(TabState.BET_UNKNOWN)
+            rt.fsm.transition(TabState.RECONCILIATION_REQUIRED)
+            if self.on_alert is not None:
+                jpeg = await self.capture_jpeg(self.provider_id, rt.spec.game) if self.capture_jpeg else None
+                await self.on_alert(
+                    self.provider_id,
+                    rt.spec.game,
+                    TabState.RECONCILIATION_REQUIRED,
+                    f"mid_submit_disconnect:{exc}",
+                    jpeg,
+                )
+            return
+
+        self.journal.mark_accepted(idempotency_key)
+        rt.fsm.transition(TabState.BET_ACCEPTED)
+        self.balance_ngn -= stake_ngn
+        rt.ladder_total_staked_ngn += stake_ngn
+        rt.current_step = step
+        rt.active_bet = ActivePaperBet(
+            idempotency_key=idempotency_key,
+            ladder_id=ladder_id,
+            game=rt.spec.game,
+            round_id=round_id,
+            step=step,
+            stake_ngn=stake_ngn,
+            target_odds=self.effective_config.trigger_threshold_multiplier,
+        )
+        rt.fsm.transition(TabState.IN_LADDER)
+
+    async def _submit_live_bet_dom(self, page: Any, spec: ProviderTabSpec, stake_ngn: Decimal) -> None:
+        """Humanized DOM stake entry and Bet click (isolated per provider selector spec)."""
+        if page is None:
+            raise RuntimeError(f"No browser page attached for {spec.provider}/{spec.game}")
+        stake_el = page.locator(spec.stake_input_selector)
+        await stake_el.fill(str(stake_ngn))
+        bet_btn = page.locator(spec.bet_button_selector)
+        await bet_btn.click()
+
+    async def _settle_active_bet(self, rt: ProviderRuntimeTab, crash_multiplier: Decimal) -> None:
+        bet = rt.active_bet
+        assert bet is not None
+        rt.fsm.transition(TabState.SETTLING)
+        won = crash_multiplier >= bet.target_odds
+        if won:
+            payout = (bet.stake_ngn * bet.target_odds).quantize(Decimal("0.01"))
+            pnl = payout - bet.stake_ngn
+            self.balance_ngn += payout
+        else:
+            pnl = -bet.stake_ngn
+
+        self.daily_pnl_ngn += pnl
+        self.journal.mark_settled(
+            bet.idempotency_key,
+            post_balance_ngn=self.balance_ngn,
+            outbox_payload={
+                "idempotency_key": bet.idempotency_key,
+                "provider": self.provider_id,
+                "game": bet.game,
+                "execution_mode": self.mode.value,
+                "stake_ngn": str(bet.stake_ngn),
+                "target_odds": str(bet.target_odds),
+                "crash_multiplier": str(crash_multiplier),
+                "result": "WIN" if won else "LOSS",
+                "pnl_ngn": str(pnl),
+                "post_balance_ngn": str(self.balance_ngn),
+                "step": bet.step,
+            },
+        )
+        rt.active_bet = None
+        if won or bet.step >= self.effective_config.max_steps:
+            self.db.upsert_ladder(
+                ladder_id=bet.ladder_id,
+                provider=self.provider_id,
+                game=bet.game,
+                current_step=bet.step,
+                total_staked_ngn=rt.ladder_total_staked_ngn,
+                status="CLOSED",
+                closed_at=datetime.now(timezone.utc).isoformat(),
+                realized_pnl_ngn=self.daily_pnl_ngn,
+            )
+            self.wallet_lock.release(self.provider_id, bet.ladder_id)
+            rt.active_ladder_id = None
+            rt.current_step = 0
+            rt.ladder_total_staked_ngn = Decimal("0.00")
+            rt.fsm.transition(TabState.OBSERVING)
+        else:
+            rt.fsm.transition(TabState.IN_LADDER)
