@@ -1,6 +1,8 @@
 from django.urls import path
 
 from worker_fleet.views import (
+    DashboardFleetPolicyView,
+    DashboardProviderPoliciesView,
     DashboardRealtimeTokenView,
     DashboardWorkerCommandView,
     DashboardWorkerOverviewView,
@@ -29,6 +31,8 @@ urlpatterns = [
     ),
     # Dashboard-facing staff-authenticated endpoints for web/ (never uses worker bearer token)
     path("dashboard/overview/", DashboardWorkerOverviewView.as_view(), name="worker-dashboard-overview"),
+    path("dashboard/policy/", DashboardFleetPolicyView.as_view(), name="worker-dashboard-policy"),
+    path("dashboard/providers/", DashboardProviderPoliciesView.as_view(), name="worker-dashboard-providers"),
     path("dashboard/commands/", DashboardWorkerCommandView.as_view(), name="worker-dashboard-commands"),
     path(
         "dashboard/snapshots/<int:snapshot_id>/image/",

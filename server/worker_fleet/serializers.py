@@ -68,3 +68,321 @@ class WorkerSnapshotUploadSerializer(serializers.Serializer):
     game = serializers.CharField(max_length=64, required=False, allow_blank=True, default="")
     trigger_reason = serializers.ChoiceField(choices=SNAPSHOT_REASON_CHOICES, default="MANUAL")
     image = serializers.FileField(validators=[validate_jpeg_snapshot])
+
+
+from django.core.exceptions import ValidationError as DjangoValidationError
+from terbet_risk_core import (
+    BackendCeilings,
+    ColdWavePolicy,
+    RiskConfig,
+    WatchdogConfig,
+    build_schedule,
+    max_ladder_exposure,
+    resolve_effective_config,
+)
+from worker_fleet.models import WorkerFleetPolicy, WorkerProviderPolicy
+
+_POLICY_ERROR_FIELD_MAP: tuple[tuple[str, str], ...] = (
+    ("min_cold_count", "cold_wave_min_cold_count"),
+    ("observation_window", "cold_wave_observation_window"),
+    ("cold_threshold", "cold_wave_threshold"),
+    ("pause_duration_sec", "cold_wave_pause_sec"),
+    ("trigger_step", "cold_wave_trigger_step"),
+    ("worker_offline_threshold_sec", "worker_offline_threshold_sec"),
+    ("heartbeat_interval_sec", "heartbeat_interval_sec"),
+    ("ws_stale_threshold_sec", "ws_stale_threshold_sec"),
+    ("connection_overlay_threshold_sec", "connection_overlay_threshold_sec"),
+    ("max_tab_reload_attempts", "max_tab_reload_attempts"),
+    ("reload_cooldown_sec", "reload_cooldown_sec"),
+    ("max_single_bet_cap", "max_single_bet_cap"),
+    ("max_base_stake", "max_base_stake"),
+    ("max_steps_ceiling", "max_steps_ceiling"),
+    ("max_account_daily_stop_loss", "max_account_daily_stop_loss"),
+    ("max_fleet_daily_stop_loss", "max_fleet_daily_stop_loss"),
+    ("max_concurrent_ladders_ceiling", "max_concurrent_ladders_ceiling"),
+    ("max_deep_ladders_ceiling", "max_deep_ladders_ceiling"),
+    ("per_provider_profit_lock", "per_provider_profit_lock"),
+    ("fleet_daily_profit_target", "fleet_daily_profit_target"),
+    ("account_daily_stop_loss", "account_daily_stop_loss"),
+    ("fleet_daily_stop_loss", "fleet_daily_stop_loss"),
+    ("max_deep_ladders_step4_plus", "max_deep_ladders_step4_plus"),
+    ("max_concurrent_ladders", "max_concurrent_ladders"),
+    ("deep_ladder_start_step", "deep_ladder_start_step"),
+    ("trigger_threshold_multiplier", "trigger_threshold_multiplier"),
+    ("trigger_consecutive_rounds", "trigger_consecutive_rounds"),
+    ("snapshot_auto_step_threshold", "snapshot_auto_step_threshold"),
+    ("timezone_name", "timezone_name"),
+    ("base_stake", "base_stake"),
+    ("multiplier", "progression_multiplier"),
+    ("max_steps", "max_steps"),
+)
+
+FLEET_POLICY_EDITABLE_FIELDS = (
+    "name",
+    "base_stake",
+    "progression_multiplier",
+    "max_steps",
+    "per_provider_profit_lock",
+    "fleet_daily_profit_target",
+    "account_daily_stop_loss",
+    "fleet_daily_stop_loss",
+    "max_concurrent_ladders",
+    "max_deep_ladders_step4_plus",
+    "deep_ladder_start_step",
+    "trigger_threshold_multiplier",
+    "trigger_consecutive_rounds",
+    "snapshot_auto_step_threshold",
+    "timezone_name",
+    "max_base_stake",
+    "max_steps_ceiling",
+    "max_single_bet_cap",
+    "max_account_daily_stop_loss",
+    "max_fleet_daily_stop_loss",
+    "max_concurrent_ladders_ceiling",
+    "max_deep_ladders_ceiling",
+    "cold_wave_enabled",
+    "cold_wave_trigger_step",
+    "cold_wave_observation_window",
+    "cold_wave_threshold",
+    "cold_wave_min_cold_count",
+    "cold_wave_pause_sec",
+    "cold_wave_discard_triggers",
+    "cold_wave_require_manual_resume",
+    "heartbeat_interval_sec",
+    "worker_offline_threshold_sec",
+    "ws_stale_threshold_sec",
+    "connection_overlay_threshold_sec",
+    "max_tab_reload_attempts",
+    "reload_cooldown_sec",
+)
+
+
+def build_default_policy_payload() -> dict:
+    """Build initial policy defaults strictly from terbet_risk_core dataclasses."""
+    rc = RiskConfig()
+    bc = BackendCeilings()
+    cw = ColdWavePolicy()
+    wd = WatchdogConfig()
+    eff = resolve_effective_config(rc, bc, config_version=1)
+    schedule = [str(s) for s in build_schedule(eff, enforce_single_bet_cap=True)]
+    exposure_cap = str(max_ladder_exposure(eff, enforce_single_bet_cap=True))
+    return {
+        "name": "Default Fleet Policy",
+        "base_stake": str(rc.base_stake),
+        "progression_multiplier": str(rc.multiplier),
+        "max_steps": rc.max_steps,
+        "per_provider_profit_lock": str(rc.per_provider_profit_lock),
+        "fleet_daily_profit_target": str(rc.fleet_daily_profit_target),
+        "account_daily_stop_loss": str(rc.account_daily_stop_loss),
+        "fleet_daily_stop_loss": str(rc.fleet_daily_stop_loss),
+        "max_concurrent_ladders": rc.max_concurrent_ladders,
+        "max_deep_ladders_step4_plus": rc.max_deep_ladders_step4_plus,
+        "deep_ladder_start_step": rc.deep_ladder_start_step,
+        "trigger_threshold_multiplier": str(rc.trigger_threshold_multiplier),
+        "trigger_consecutive_rounds": rc.trigger_consecutive_rounds,
+        "snapshot_auto_step_threshold": rc.snapshot_auto_step_threshold,
+        "timezone_name": rc.timezone_name,
+        "max_base_stake": str(bc.max_base_stake),
+        "max_steps_ceiling": bc.max_steps_ceiling,
+        "max_single_bet_cap": str(bc.max_single_bet_cap),
+        "max_account_daily_stop_loss": str(bc.max_account_daily_stop_loss),
+        "max_fleet_daily_stop_loss": str(bc.max_fleet_daily_stop_loss),
+        "max_concurrent_ladders_ceiling": bc.max_concurrent_ladders_ceiling,
+        "max_deep_ladders_ceiling": bc.max_deep_ladders_ceiling,
+        "cold_wave_enabled": cw.enabled,
+        "cold_wave_trigger_step": cw.trigger_step,
+        "cold_wave_observation_window": cw.observation_window,
+        "cold_wave_threshold": str(cw.cold_threshold),
+        "cold_wave_min_cold_count": cw.min_cold_count,
+        "cold_wave_pause_sec": cw.pause_duration_sec,
+        "cold_wave_discard_triggers": cw.discard_triggers_on_resume,
+        "cold_wave_require_manual_resume": cw.require_manual_resume,
+        "heartbeat_interval_sec": wd.heartbeat_interval_sec,
+        "worker_offline_threshold_sec": wd.worker_offline_threshold_sec,
+        "ws_stale_threshold_sec": wd.ws_stale_threshold_sec,
+        "connection_overlay_threshold_sec": wd.connection_overlay_threshold_sec,
+        "max_tab_reload_attempts": wd.max_tab_reload_attempts,
+        "reload_cooldown_sec": wd.reload_cooldown_sec,
+        "config_version": 0,
+        "updated_by": "",
+        "updated_at": None,
+        "effective_schedule": schedule,
+        "max_single_ladder_exposure": exposure_cap,
+    }
+
+
+def _map_policy_validation_error(exc: DjangoValidationError) -> dict[str, list[str]]:
+    mapped: dict[str, list[str]] = {}
+
+    def _assign_message(raw_msg: str) -> None:
+        matched_field = None
+        for needle, field_name in _POLICY_ERROR_FIELD_MAP:
+            if needle in raw_msg:
+                matched_field = field_name
+                break
+        key = matched_field or "non_field_errors"
+        mapped.setdefault(key, []).append(raw_msg)
+
+    if hasattr(exc, "message_dict"):
+        for field_key, messages in exc.message_dict.items():
+            for raw_msg in messages:
+                msg = str(raw_msg)
+                if field_key == "__all__":
+                    _assign_message(msg)
+                else:
+                    mapped.setdefault(field_key, []).append(msg)
+        return mapped
+
+    messages = [str(m) for m in (exc.messages if hasattr(exc, "messages") else [exc])]
+    for msg in messages:
+        _assign_message(msg)
+    return mapped
+
+
+class DashboardFleetPolicySerializer(serializers.ModelSerializer):
+    """Full staff-editable WorkerFleetPolicy serializer backed by terbet_risk_core validation."""
+
+    effective_schedule = serializers.SerializerMethodField(read_only=True)
+    max_single_ladder_exposure = serializers.SerializerMethodField(read_only=True)
+
+    # Explicitly keep every DecimalField serialized as an exact string (never JS float)
+    base_stake = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
+    progression_multiplier = serializers.DecimalField(max_digits=8, decimal_places=4, coerce_to_string=True)
+    per_provider_profit_lock = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
+    fleet_daily_profit_target = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
+    account_daily_stop_loss = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
+    fleet_daily_stop_loss = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
+    trigger_threshold_multiplier = serializers.DecimalField(max_digits=10, decimal_places=2, coerce_to_string=True)
+    max_base_stake = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
+    max_single_bet_cap = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
+    max_account_daily_stop_loss = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
+    max_fleet_daily_stop_loss = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
+    cold_wave_threshold = serializers.DecimalField(max_digits=10, decimal_places=2, coerce_to_string=True)
+
+    class Meta:
+        model = WorkerFleetPolicy
+        fields = [
+            *FLEET_POLICY_EDITABLE_FIELDS,
+            "is_active",
+            "config_version",
+            "updated_by",
+            "updated_at",
+            "effective_schedule",
+            "max_single_ladder_exposure",
+        ]
+        read_only_fields = (
+            "is_active",
+            "config_version",
+            "updated_by",
+            "updated_at",
+            "effective_schedule",
+            "max_single_ladder_exposure",
+        )
+
+    def get_effective_schedule(self, obj: WorkerFleetPolicy) -> list[str]:
+        eff = obj.resolve_effective()
+        return [str(s) for s in build_schedule(eff, enforce_single_bet_cap=True)]
+
+    def get_max_single_ladder_exposure(self, obj: WorkerFleetPolicy) -> str:
+        eff = obj.resolve_effective()
+        return str(max_ladder_exposure(eff, enforce_single_bet_cap=True))
+
+    def validate(self, attrs: dict) -> dict:
+        candidate = WorkerFleetPolicy()
+        if self.instance is not None:
+            for field in FLEET_POLICY_EDITABLE_FIELDS:
+                setattr(candidate, field, getattr(self.instance, field))
+            candidate.config_version = self.instance.config_version
+            candidate.is_active = self.instance.is_active
+        else:
+            defaults = build_default_policy_payload()
+            for field in FLEET_POLICY_EDITABLE_FIELDS:
+                if field in defaults and field not in attrs:
+                    setattr(candidate, field, defaults[field])
+            candidate.config_version = 1
+            candidate.is_active = True
+
+        for key, value in attrs.items():
+            setattr(candidate, key, value)
+
+        try:
+            candidate.full_clean(exclude=["updated_by", "updated_at"])
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(_map_policy_validation_error(exc)) from exc
+
+        return attrs
+
+
+DEFAULT_PROVIDER_GAMES: dict[str, tuple[str, str]] = {
+    "bcgame": ("crash", "game_2"),
+    "football": ("super_hero", "game_2"),
+    "ilotbet": ("best_aviator", "game_2"),
+}
+
+_NULLABLE_OVERRIDE_FIELDS = (
+    "override_base_stake",
+    "override_profit_lock",
+    "override_account_stop_loss",
+    "override_max_steps",
+)
+
+
+class DashboardProviderPolicySerializer(serializers.ModelSerializer):
+    """Staff-editable WorkerProviderPolicy serializer normalizing empty overrides to None."""
+
+    override_base_stake = serializers.DecimalField(
+        max_digits=14, decimal_places=2, required=False, allow_null=True, coerce_to_string=True
+    )
+    override_profit_lock = serializers.DecimalField(
+        max_digits=14, decimal_places=2, required=False, allow_null=True, coerce_to_string=True
+    )
+    override_account_stop_loss = serializers.DecimalField(
+        max_digits=14, decimal_places=2, required=False, allow_null=True, coerce_to_string=True
+    )
+    override_max_steps = serializers.IntegerField(min_value=1, required=False, allow_null=True)
+
+    class Meta:
+        model = WorkerProviderPolicy
+        fields = [
+            "provider",
+            "enabled",
+            "mode",
+            "game_1",
+            "game_2",
+            "override_base_stake",
+            "override_profit_lock",
+            "override_account_stop_loss",
+            "override_max_steps",
+            "updated_at",
+        ]
+        read_only_fields = ("updated_at",)
+        extra_kwargs = {
+            # Upsert view handles existing provider uniqueness cleanly
+            "provider": {"validators": []},
+        }
+
+    def to_internal_value(self, data):
+        if isinstance(data, dict):
+            normalized = dict(data)
+            for field_name in _NULLABLE_OVERRIDE_FIELDS:
+                if field_name in normalized and isinstance(normalized[field_name], str):
+                    if not normalized[field_name].strip():
+                        normalized[field_name] = None
+            data = normalized
+        return super().to_internal_value(data)
+
+    def validate_provider(self, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in DEFAULT_PROVIDER_GAMES:
+            raise serializers.ValidationError(
+                f"Unsupported provider {value!r}. Expected one of: {', '.join(DEFAULT_PROVIDER_GAMES)}."
+            )
+        return cleaned
+
+    def validate(self, attrs: dict) -> dict:
+        for dec_field in ("override_base_stake", "override_profit_lock", "override_account_stop_loss"):
+            val = attrs.get(dec_field)
+            if val is not None and val <= Decimal("0.00"):
+                raise serializers.ValidationError({dec_field: "Override must be greater than 0."})
+        return attrs
+

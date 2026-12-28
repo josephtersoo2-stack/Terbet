@@ -525,3 +525,149 @@ def test_worker_health_endpoint_auth_404_and_status(settings):
     assert resp_off.json()["heartbeat_age_sec"] > 45
 
 
+@pytest.mark.django_db
+def test_dashboard_policy_and_providers_crud_validation_and_audit(settings, django_capture_on_commit_callbacks):
+    settings.TERBET_WORKER_API_TOKEN = WORKER_TOKEN
+    user_model = get_user_model()
+    normal_user = user_model.objects.create_user("sub_user", "s@example.com", "pw123456")
+    staff = user_model.objects.create_superuser("boss", "boss@example.com", "pw123456")
+
+    policy_url = reverse("worker-dashboard-policy")
+    providers_url = reverse("worker-dashboard-providers")
+    client = APIClient()
+
+    # 1. Auth enforcement: unauthenticated, worker bearer token, and non-staff rejected
+    assert client.get(policy_url).status_code == 401
+    assert client.get(providers_url).status_code == 401
+    assert client.get(policy_url, **_worker_headers()).status_code == 401
+    assert client.put(providers_url, {"providers": []}, format="json").status_code == 401
+
+    client.force_authenticate(user=normal_user)
+    assert client.get(policy_url).status_code == 403
+    assert client.put(policy_url, {}, format="json").status_code == 403
+    assert client.get(providers_url).status_code == 403
+    assert client.put(providers_url, {"providers": []}, format="json").status_code == 403
+
+    # 2. Staff GET when unconfigured returns defaults from terbet_risk_core
+    client.force_authenticate(user=staff)
+    get_unconf = client.get(policy_url)
+    assert get_unconf.status_code == 200
+    body0 = get_unconf.json()
+    assert body0["configured"] is False
+    assert body0["policy"] is None
+    assert body0["defaults"]["base_stake"] == "50.00"
+    assert body0["defaults"]["max_single_ladder_exposure"] == "18200.00"
+    assert len(body0["defaults"]["effective_schedule"]) == 6
+
+    # 3. PUT creates active WorkerFleetPolicy (config_version=1, audit log written, Decimal strings)
+    create_payload = dict(body0["defaults"])
+    for ro in ("config_version", "updated_by", "updated_at", "effective_schedule", "max_single_ladder_exposure"):
+        create_payload.pop(ro, None)
+    with patch("worker_fleet.models.publish_fleet_event") as mock_pub:
+        with django_capture_on_commit_callbacks(execute=True):
+            put_res = client.put(policy_url, create_payload, format="json")
+    assert put_res.status_code == 201
+    created_policy = put_res.json()["policy"]
+    assert put_res.json()["configured"] is True
+    assert created_policy["config_version"] == 1
+    assert created_policy["base_stake"] == "50.00"
+    assert isinstance(created_policy["base_stake"], str)
+    assert created_policy["effective_schedule"] == ["50.00", "150.00", "450.00", "1350.00", "4050.00", "12150.00"]
+    assert created_policy["max_single_ladder_exposure"] == "18200.00"
+    assert WorkerPolicyAuditLog.objects.filter(config_version=1, changed_by="boss").count() == 1
+    assert mock_pub.called
+
+    # 4. PATCH updates fields cleanly (config_version=2, schedule recomputed)
+    with patch("worker_fleet.models.publish_fleet_event") as mock_pub_patch:
+        with django_capture_on_commit_callbacks(execute=True):
+            patch_res = client.patch(
+                policy_url,
+                {"base_stake": "100.00", "progression_multiplier": "2", "max_steps": 5},
+                format="json",
+            )
+    assert patch_res.status_code == 200
+    patched_policy = patch_res.json()["policy"]
+    assert patched_policy["config_version"] == 2
+    assert patched_policy["effective_schedule"] == ["100.00", "200.00", "400.00", "800.00", "1600.00"]
+    assert patched_policy["max_single_ladder_exposure"] == "3100.00"
+    assert WorkerPolicyAuditLog.objects.filter(config_version=2, changed_by="boss").count() == 1
+    assert mock_pub_patch.called
+
+    # 5. Invalid risk combinations return HTTP 400 with field errors
+    bad_cap = client.patch(policy_url, {"base_stake": "50.00", "progression_multiplier": "3", "max_steps": 6, "max_single_bet_cap": "5000.00"}, format="json")
+    assert bad_cap.status_code == 400
+    assert "max_single_bet_cap" in bad_cap.json()
+
+    bad_wd = client.patch(policy_url, {"heartbeat_interval_sec": 30, "worker_offline_threshold_sec": 15}, format="json")
+    assert bad_wd.status_code == 400
+    assert "worker_offline_threshold_sec" in bad_wd.json()
+
+    bad_cw = client.patch(policy_url, {"cold_wave_observation_window": 3, "cold_wave_min_cold_count": 5}, format="json")
+    assert bad_cw.status_code == 400
+    assert "cold_wave_min_cold_count" in bad_cw.json()
+
+    # 6. GET /dashboard/providers/ fills defaults for all 3 providers
+    prov_get = client.get(providers_url)
+    assert prov_get.status_code == 200
+    provs = prov_get.json()["providers"]
+    assert [p["provider"] for p in provs] == ["bcgame", "football", "ilotbet"]
+    assert all(p["mode"] == "OBSERVE_ONLY" and p["enabled"] is True for p in provs)
+
+    # 7. PUT /dashboard/providers/ upserts all 3, maps empty strings to None, bumps config_version -> 3
+    prov_payload = {
+        "providers": [
+            {
+                "provider": "bcgame",
+                "enabled": True,
+                "mode": "PAPER",
+                "game_1": "crash",
+                "game_2": "limbo",
+                "override_base_stake": "75.00",
+                "override_profit_lock": "",
+                "override_account_stop_loss": "   ",
+                "override_max_steps": "",
+            },
+            {
+                "provider": "football",
+                "enabled": True,
+                "mode": "OBSERVE_ONLY",
+                "game_1": "super_hero",
+                "game_2": "game_2",
+                "override_base_stake": "",
+                "override_profit_lock": "2000.00",
+                "override_account_stop_loss": None,
+                "override_max_steps": 5,
+            },
+            {
+                "provider": "ilotbet",
+                "enabled": False,
+                "mode": "LIVE",
+                "game_1": "best_aviator",
+                "game_2": "game_2",
+                "override_base_stake": None,
+                "override_profit_lock": None,
+                "override_account_stop_loss": None,
+                "override_max_steps": None,
+            },
+        ]
+    }
+    with patch("worker_fleet.views.publish_fleet_event") as mock_pub_prov:
+        with django_capture_on_commit_callbacks(execute=True):
+            prov_put = client.put(providers_url, prov_payload, format="json")
+    assert prov_put.status_code == 200
+    assert prov_put.json()["config_version"] == 3
+    assert mock_pub_prov.called
+    saved_map = {p["provider"]: p for p in prov_put.json()["providers"]}
+    assert saved_map["bcgame"]["mode"] == "PAPER"
+    assert saved_map["bcgame"]["override_base_stake"] == "75.00"
+    assert saved_map["bcgame"]["override_profit_lock"] is None
+    assert saved_map["bcgame"]["override_account_stop_loss"] is None
+    assert saved_map["bcgame"]["override_max_steps"] is None
+    assert saved_map["football"]["override_max_steps"] == 5
+    assert saved_map["ilotbet"]["enabled"] is False
+    assert saved_map["ilotbet"]["mode"] == "LIVE"
+    assert WorkerProviderPolicy.objects.count() == 3
+    assert WorkerPolicyAuditLog.objects.filter(config_version=3, changed_by="boss").count() == 1
+
+
+
