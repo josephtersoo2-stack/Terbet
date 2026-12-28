@@ -95,6 +95,7 @@ class WorkerSupervisor:
         self.django = DjangoClient(
             base_url=env_config.api_base_url,
             worker_token=env_config.worker_api_token,
+            user_agent=env_config.http_user_agent,
         )
         self.pool = ApostateBrowserPool(
             cache_dir=env_config.apostate_cache_dir,

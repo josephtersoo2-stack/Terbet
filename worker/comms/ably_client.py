@@ -64,7 +64,8 @@ class RealAblyTransport:
         from ably.pubsub.server import create_realtime_client
 
         self._client = create_realtime_client(key=self._api_key, client_id=client_id)
-        await self._client.connect()
+        # In ably-pubsub-server>=4.0.0, connect() is synchronous and returns None.
+        self._client.connect()
         self._channel = self._client.channels.get(channel_name)
         await self._channel.attach()
         await self._channel.presence.enter(presence_data)
