@@ -2,8 +2,6 @@ name: Build TerBet Release APK
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main, master ]
 
 jobs:
   build-release-apk:
