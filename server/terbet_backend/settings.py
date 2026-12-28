@@ -35,6 +35,7 @@ INSTALLED_APPS = [
     "drf_spectacular",
     # Local
     "api",
+    "worker_fleet",
 ]
 
 MIDDLEWARE = [
@@ -235,3 +236,9 @@ TOKENROUTER_BASE_URL = os.environ.get(
     "https://api.tokenrouter.com/v1",
 )
 AGENT_HTTP_TIMEOUT_SECONDS = float(os.environ.get("AGENT_HTTP_TIMEOUT_SECONDS", "25.0"))
+
+# VPS Worker Fleet Control Plane (Phase 2)
+TERBET_WORKER_API_TOKEN = os.environ.get("TERBET_WORKER_API_TOKEN", "")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+

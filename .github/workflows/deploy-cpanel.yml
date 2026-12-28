@@ -5,6 +5,7 @@ on:
     branches: ["main"]
     paths:
       - "server/**"
+      - "shared/terbet_risk_core/**"
       - ".github/workflows/deploy-cpanel.yml"
       - ".cpanel.yml"
   workflow_dispatch:
@@ -28,6 +29,7 @@ jobs:
         working-directory: ./server
         run: |
           pip install -r requirements.txt --quiet
+          pip install --no-deps ../shared/terbet_risk_core --quiet
           python manage.py check
           python manage.py makemigrations --check --dry-run
           pytest -v
@@ -72,7 +74,15 @@ jobs:
             --exclude='staticfiles/' \
             --exclude='private_media/' \
             --exclude='tmp/' \
+            --exclude='vendor/' \
             ./server/ "${CPANEL_USER}@${CPANEL_HOST}:${CPANEL_APP_DIR}/"
+          rsync -avz --delete \
+            -e "ssh -i ~/.ssh/deploy_key -p $PORT" \
+            --exclude='tests/' \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
+            --exclude='*.egg-info/' \
+            ./shared/terbet_risk_core/ "${CPANEL_USER}@${CPANEL_HOST}:${CPANEL_APP_DIR}/vendor/terbet_risk_core/"
 
       - name: Install Packages, Migrate DB, Collect Static & Restart Passenger
         if: env.SKIP_DEPLOY != 'true'
@@ -85,4 +95,4 @@ jobs:
         run: |
           PORT="${CPANEL_SSH_PORT:-22}"
           ssh -i ~/.ssh/deploy_key -p "$PORT" "${CPANEL_USER}@${CPANEL_HOST}" \
-            "set -e && cd '${CPANEL_APP_DIR}' && source '${CPANEL_VENV_ACTIVATE}' && pip install -r requirements.txt --quiet && python manage.py migrate --noinput && python manage.py collectstatic --noinput && mkdir -p tmp && touch tmp/restart.txt"
+            "set -e && cd '${CPANEL_APP_DIR}' && source '${CPANEL_VENV_ACTIVATE}' && pip install -r requirements.txt --quiet && pip install --no-deps ./vendor/terbet_risk_core --quiet && python manage.py migrate --noinput && python manage.py collectstatic --noinput && mkdir -p tmp && touch tmp/restart.txt"
