@@ -491,8 +491,10 @@ class BaseProviderAdapter:
 
         rt = self.tabs[game]
         async with rt.lock:
-            # Defensive guard: never place or validate a new step mid-bet or mid-settlement
-            if rt.active_bet is not None or rt.fsm.state == TabState.SETTLING:
+            # Defensive guard: only allow entry/continuation from TRIGGER_READY or IN_LADDER
+            # (never from PAUSED, SLICE_LOCKED, FLEET_LOCKED, STALE_FEED, AUTH_REQUIRED,
+            # CONFIG_STALE, EMERGENCY_STOP, RECONCILIATION_REQUIRED, BET_UNKNOWN, SETTLING, etc.)
+            if rt.active_bet is not None or rt.fsm.state not in (TabState.TRIGGER_READY, TabState.IN_LADDER):
                 return
             if rt.pending_trigger is None and rt.active_ladder_id is None:
                 return
@@ -573,15 +575,19 @@ class BaseProviderAdapter:
         stake_ngn: Decimal,
     ) -> None:
         idempotency_key = f"{self.provider_id}:{rt.spec.game}:{round_id}:s{step}"
-        self.db.upsert_ladder(
-            ladder_id=ladder_id,
-            provider=self.provider_id,
-            game=rt.spec.game,
-            current_step=step,
-            total_staked_ngn=rt.ladder_total_staked_ngn + stake_ngn,
-            status="OPEN",
-        )
+        prev_state = rt.fsm.state
+        prev_history_len = len(rt.fsm.history)
+        # Validate FSM transition BEFORE persisting any PREPARED row so illegal states never orphan DB entries
+        rt.fsm.transition(TabState.BET_PENDING)
         try:
+            self.db.upsert_ladder(
+                ladder_id=ladder_id,
+                provider=self.provider_id,
+                game=rt.spec.game,
+                current_step=step,
+                total_staked_ngn=rt.ladder_total_staked_ngn + stake_ngn,
+                status="OPEN",
+            )
             # Mandatory: durably commit PREPARED before any bet click/action
             self.journal.prepare(
                 idempotency_key=idempotency_key,
@@ -597,8 +603,12 @@ class BaseProviderAdapter:
             self.provider_halted_state = TabState.RECONCILIATION_REQUIRED
             rt.fsm.transition(TabState.RECONCILIATION_REQUIRED)
             return
+        except Exception:
+            # Pre-SUBMITTING failure only: restore prev_state so the tab never gets stuck in BET_PENDING
+            rt.fsm._state = prev_state
+            del rt.fsm._history[prev_history_len:]
+            raise
 
-        rt.fsm.transition(TabState.BET_PENDING)
         self.journal.mark_submitting(idempotency_key)
 
         if self.mode == ProviderMode.PAPER:

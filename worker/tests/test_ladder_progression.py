@@ -333,3 +333,117 @@ async def test_boot_lock_remains_enforced_until_explicitly_reconciled(tmp_path: 
         assert sup._build_risk_snapshot("bcgame").providers[0].has_reconciliation_required is False
     finally:
         sup.db.close()
+
+
+@pytest.mark.asyncio
+async def test_step3_cold_wave_pause_blocks_subsequent_windows_and_resumes_cleanly(tmp_path: Path) -> None:
+    from terbet_risk_core import ResumeContext, StateTransitionError
+
+    sup = _make_supervisor(tmp_path)
+    try:
+        cw = ColdWavePolicy(
+            enabled=True,
+            trigger_step=3,
+            observation_window=4,
+            cold_threshold=Decimal("1.50"),
+            min_cold_count=3,
+            pause_duration_sec=120,
+            discard_triggers_on_resume=True,
+            require_manual_resume=False,
+        )
+        bc, _, _ = _attach_adapters(sup, cold_wave=cw)
+        rt = bc.tabs["crash"]
+
+        # Trigger -> Step 1 LOSS (50.00) -> Step 2 LOSS (150.00) -> 4 consecutive <1.50x rounds in history
+        await bc.handle_round_event("crash", DecodedRoundEvent(round_id="c1", crash_multiplier=Decimal("1.10"), phase="SETTLED"))
+        await bc.handle_round_event("crash", DecodedRoundEvent(round_id="c2", crash_multiplier=Decimal("1.20"), phase="SETTLED", next_round_id="c3"))
+        await bc.handle_betting_window("crash", "c3")
+        ladder_id = rt.active_ladder_id
+        assert ladder_id is not None
+        await bc.handle_round_event("crash", DecodedRoundEvent(round_id="c3", crash_multiplier=Decimal("1.08"), phase="SETTLED"))
+
+        await bc.handle_betting_window("crash", "c4")
+        assert rt.active_bet is not None and rt.active_bet.step == 2
+        await bc.handle_round_event("crash", DecodedRoundEvent(round_id="c4", crash_multiplier=Decimal("1.15"), phase="SETTLED"))
+        assert rt.fsm.state == TabState.IN_LADDER
+        assert rt.current_step == 2
+
+        # Step 3 window hits Cold-Wave -> transitions cleanly to PAUSED
+        await bc.handle_betting_window("crash", "c5")
+        assert rt.fsm.state == TabState.PAUSED
+        assert rt.active_bet is None
+
+        # Fire multiple subsequent betting windows while PAUSED (must NOT raise or insert PREPARED rows)
+        for rid in ("c6", "c7", "c8", "c9"):
+            await bc.handle_betting_window("crash", rid)
+            assert rt.fsm.state == TabState.PAUSED
+            assert rt.active_bet is None
+
+        prepared_rows = sup.db.connection.execute(
+            "SELECT COUNT(*) FROM in_flight_bet_journal WHERE status = 'PREPARED'"
+        ).fetchone()[0]
+        assert prepared_rows == 0
+        total_bets_while_paused = sup.db.connection.execute(
+            "SELECT COUNT(*) FROM in_flight_bet_journal WHERE ladder_id = ?",
+            (ladder_id,),
+        ).fetchone()[0]
+        assert total_bets_while_paused == 2
+
+        # Halted states other than PAUSED also return cleanly without calling _execute_wager
+        rt.fsm.transition(TabState.SLICE_LOCKED)
+        await bc.handle_betting_window("crash", "c10")
+        assert rt.fsm.state == TabState.SLICE_LOCKED
+        assert rt.active_bet is None
+
+        # Verify calling _execute_wager directly from an illegal state fails BEFORE creating PREPARED rows
+        rt.fsm.transition(TabState.PAUSED)
+        with pytest.raises(StateTransitionError):
+            await bc._execute_wager(rt, ladder_id=ladder_id, round_id="c11", step=3, stake_ngn=Decimal("450.00"))
+        assert (
+            sup.db.connection.execute(
+                "SELECT COUNT(*) FROM in_flight_bet_journal WHERE status = 'PREPARED'"
+            ).fetchone()[0]
+            == 0
+        )
+
+        # Resume cleanly after cold-wave clears (PAUSED -> RECONCILING -> IN_LADDER) and finish Step 3 WIN
+        bc.cold_wave_policy = ColdWavePolicy(enabled=False)
+        rt.fsm.transition(TabState.RECONCILING)
+        rt.fsm.transition(TabState.IN_LADDER, context=ResumeContext(reconciliation_succeeded=True))
+        await bc.handle_betting_window("crash", "c12")
+        assert rt.active_bet is not None
+        assert rt.active_bet.step == 3
+        assert rt.active_bet.stake_ngn == Decimal("450.00")
+
+        await bc.handle_round_event("crash", DecodedRoundEvent(round_id="c12", crash_multiplier=Decimal("2.50"), phase="SETTLED"))
+        assert rt.active_bet is None
+        assert rt.active_ladder_id is None
+        assert rt.fsm.state == TabState.OBSERVING
+        assert bc.daily_pnl_ngn == Decimal("25.00")
+    finally:
+        sup.db.close()
+
+
+@pytest.mark.asyncio
+async def test_execute_wager_restores_prev_state_on_pre_submit_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sup = _make_supervisor(tmp_path)
+    try:
+        bc, _, _ = _attach_adapters(sup)
+        rt = bc.tabs["crash"]
+        rt.fsm.transition(TabState.TRIGGER_READY)
+        rt.fsm.transition(TabState.RISK_VALIDATION)
+
+        def _boom(**_kwargs):
+            raise RuntimeError("sqlite busy before SUBMITTING")
+
+        monkeypatch.setattr(sup.journal, "prepare", _boom)
+        with pytest.raises(RuntimeError, match="sqlite busy before SUBMITTING"):
+            await bc._execute_wager(rt, ladder_id="bcgame-crash-err", round_id="e1", step=1, stake_ngn=Decimal("50.00"))
+
+        assert rt.fsm.state == TabState.RISK_VALIDATION
+        assert (
+            sup.db.connection.execute("SELECT COUNT(*) FROM in_flight_bet_journal").fetchone()[0] == 0
+        )
+    finally:
+        sup.db.close()
+
