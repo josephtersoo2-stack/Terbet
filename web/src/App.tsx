@@ -15,6 +15,7 @@ import {
   LogOut,
   Menu,
   Radio,
+  Server,
   ShieldCheck,
   Smartphone,
   X,
@@ -36,6 +37,7 @@ import { AppConfigPage } from './pages/AppConfigPage';
 import { FleetMonitorPage } from './pages/FleetMonitorPage';
 import { LoginPage } from './pages/LoginPage';
 import { UserDetailPage } from './pages/UserDetailPage';
+import { VpsFleetPage } from './pages/VpsFleetPage';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -163,6 +165,10 @@ function AuthenticatedShell({
             <Radio className="h-4 w-4" />
             Live Fleet Monitor
           </NavLink>
+          <NavLink to="/vps-fleet" className={navLinkClass} onClick={() => setSidebarOpen(false)}>
+            <Server className="h-4 w-4" />
+            VPS Worker Fleet
+          </NavLink>
           <NavLink to="/analytics" className={navLinkClass} onClick={() => setSidebarOpen(false)}>
             <BarChart3 className="h-4 w-4" />
             Analytics &amp; CSV
@@ -229,6 +235,7 @@ function AuthenticatedShell({
         <main className="mx-auto w-full max-w-7xl flex-1 p-4 lg:p-6">
           <Routes>
             <Route path="/" element={<FleetMonitorPage lastEvent={lastEvent} />} />
+            <Route path="/vps-fleet" element={<VpsFleetPage />} />
             <Route path="/users/:userId" element={<UserDetailPage />} />
             <Route path="/analytics" element={<AnalyticsPage />} />
             <Route path="/ai-settings" element={<AiSettingsPage />} />

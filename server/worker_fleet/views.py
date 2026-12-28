@@ -1,0 +1,658 @@
+"""Synchronous REST API views for the TerBet VPS worker fleet control plane."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from decimal import Decimal
+import logging
+import time
+
+from django.contrib.auth import get_user_model
+from django.db import transaction
+from django.db.models import Q
+from django.http import FileResponse, Http404
+from django.urls import reverse
+from django.utils import timezone
+from rest_framework import status
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from api.models import CloudBetLedger
+from api.realtime.publisher import get_realtime_publisher
+from terbet_risk_core import build_schedule, max_ladder_exposure
+from worker_fleet.auth import WorkerBearerTokenAuthentication
+from worker_fleet.models import (
+    ProviderRoundHistory,
+    WorkerAccountState,
+    WorkerCommand,
+    WorkerEventSync,
+    WorkerFleetPolicy,
+    WorkerInstance,
+    WorkerProviderPolicy,
+    WorkerSnapshot,
+    publish_fleet_event,
+)
+from worker_fleet.serializers import (
+    WorkerCommandAckSerializer,
+    WorkerHeartbeatSerializer,
+    WorkerOutboxBatchSerializer,
+    WorkerSnapshotUploadSerializer,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _resolve_ledger_user(worker: WorkerInstance, payload: dict):
+    """Resolve owning user for synced CloudBetLedger rows."""
+    user_model = get_user_model()
+    if payload.get("user_id"):
+        u = user_model.objects.filter(pk=payload["user_id"]).first()
+        if u is not None:
+            return u
+    if payload.get("username"):
+        u = user_model.objects.filter(username=payload["username"]).first()
+        if u is not None:
+            return u
+    if worker.ledger_user_id:
+        return worker.ledger_user
+    return user_model.objects.filter(is_superuser=True).order_by("id").first() or (
+        user_model.objects.filter(is_staff=True).order_by("id").first()
+    )
+
+
+def _route_outbox_event(worker: WorkerInstance, event_id: str, event_type: str, payload: dict) -> None:
+    """Route validated outbox events to ProviderRoundHistory or CloudBetLedger."""
+    if event_type == "round":
+        ProviderRoundHistory.objects.get_or_create(
+            provider=str(payload["provider"]),
+            game=str(payload["game"]),
+            round_id=str(payload["round_id"]),
+            defaults={
+                "crash_multiplier": Decimal(str(payload["crash_multiplier"])),
+                "source_ts": str(payload.get("source_ts") or ""),
+                "receive_ts": str(payload.get("receive_ts") or ""),
+                "data_source": str(payload.get("data_source") or "ws"),
+                "validity_status": str(payload.get("validity_status") or "VALID"),
+            },
+        )
+        return
+
+    if event_type == "bet_settled":
+        mode = str(payload.get("execution_mode") or "PAPER").upper()[:8]
+        # Route LIVE (or explicitly flagged) settled bets into existing CloudBetLedger
+        if mode != "LIVE" and not payload.get("write_to_ledger"):
+            return
+        ledger_user = _resolve_ledger_user(worker, payload)
+        if ledger_user is None:
+            logger.warning(
+                "Skipping CloudBetLedger write for event %s: no ledger_user configured",
+                event_id,
+            )
+            return
+        ledger_id = str(payload.get("idempotency_key") or event_id)[:64]
+        CloudBetLedger.objects.get_or_create(
+            id=ledger_id,
+            defaults={
+                "user": ledger_user,
+                "tab_id": str(payload.get("tab_id") or f"{payload.get('provider','')}:{payload.get('game','')}")[:64],
+                "provider_id": str(payload.get("provider") or payload.get("provider_id") or "")[:64],
+                "game_id": str(payload.get("game") or payload.get("game_id") or "")[:64],
+                "strategy_id": str(payload.get("strategy_id") or "vps-worker")[:64],
+                "strategy_name": str(payload.get("strategy_name") or "VPS Worker")[:128],
+                "target_split_id": payload.get("target_split_id"),
+                "execution_mode": mode,
+                "timestamp": int(payload.get("timestamp_ms") or int(time.time() * 1000)),
+                "stake": Decimal(str(payload.get("stake_ngn") or payload.get("stake") or "0.00")),
+                "target_odds": Decimal(str(payload.get("target_odds") or "1.50")),
+                "crash_multiplier": Decimal(str(payload.get("crash_multiplier") or "0.00")),
+                "result": str(payload.get("result") or "LOSS").upper()[:8],
+                "pnl": Decimal(str(payload.get("pnl_ngn") or payload.get("pnl") or "0.00")),
+                "balance_after": Decimal(
+                    str(payload.get("post_balance_ngn") or payload.get("balance_after") or "0.00")
+                ),
+                "martingale_step": int(payload.get("step") or payload.get("martingale_step") or 1),
+            },
+        )
+        return
+
+    if event_type == "reconciliation_alert":
+        publish_fleet_event(
+            "RECONCILIATION_ALERT",
+            {"worker_id": worker.worker_id, "event_id": event_id, **payload},
+        )
+
+
+class BaseWorkerAPIView(APIView):
+    authentication_classes = [WorkerBearerTokenAuthentication]
+    permission_classes = [IsAuthenticated]
+    throttle_classes = []
+
+
+class WorkerConfigView(BaseWorkerAPIView):
+    """GET /terbet-api/v1/worker/config/ — returns active policy, resolved schedule, and provider modes."""
+
+    def get(self, request):
+        policy = WorkerFleetPolicy.get_active()
+        if policy is None:
+            return Response(
+                {"detail": "No active WorkerFleetPolicy configured."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        risk_cfg = policy.to_risk_config()
+        ceilings = policy.to_backend_ceilings()
+        watchdog = policy.to_watchdog_config()
+        cold_wave = policy.to_cold_wave_policy()
+        effective = policy.resolve_effective()
+        schedule = [str(s) for s in build_schedule(effective, enforce_single_bet_cap=True)]
+        exposure_cap = str(max_ladder_exposure(effective, enforce_single_bet_cap=True))
+
+        providers = [p.to_payload() for p in WorkerProviderPolicy.objects.all().order_by("provider")]
+
+        return Response(
+            {
+                "config_version": policy.config_version,
+                "policy_name": policy.name,
+                "updated_at": policy.updated_at.isoformat(),
+                "risk_config": risk_cfg.to_dict(),
+                "backend_ceilings": ceilings.to_dict(),
+                "effective_config": effective.to_dict(),
+                "effective_schedule_ngn": schedule,
+                "max_ladder_exposure_ngn": exposure_cap,
+                "watchdog_config": watchdog.to_dict(),
+                "cold_wave_policy": cold_wave.to_dict(),
+                "providers": providers,
+            }
+        )
+
+
+class WorkerHeartbeatView(BaseWorkerAPIView):
+    """POST /terbet-api/v1/worker/heartbeat/ — atomically updates WorkerInstance and account states."""
+
+    def post(self, request):
+        serializer = WorkerHeartbeatSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        now = timezone.now()
+
+        with transaction.atomic():
+            worker, _ = WorkerInstance.objects.update_or_create(
+                worker_id=data["worker_id"],
+                defaults={
+                    "hostname": data["hostname"],
+                    "git_commit": data["git_commit"],
+                    "config_version": data["config_version"],
+                    "status": data["status"],
+                    "last_heartbeat_at": now,
+                    "cpu_pct": data["cpu_pct"],
+                    "ram_used_mb": data["ram_used_mb"],
+                    "disk_used_pct": data["disk_used_pct"],
+                    "uptime_sec": data["uptime_sec"],
+                    "is_emergency_stopped": data["is_emergency_stopped"],
+                },
+            )
+
+            for acc in data.get("accounts", []):
+                WorkerAccountState.objects.update_or_create(
+                    worker=worker,
+                    provider=acc["provider"],
+                    defaults={
+                        "mode": acc["mode"],
+                        "tab1_game": acc["tab1_game"],
+                        "tab2_game": acc["tab2_game"],
+                        "auth_ok": acc["auth_ok"],
+                        "proxy_exit_ip": acc["proxy_exit_ip"],
+                        "balance_ngn": acc["balance_ngn"],
+                        "daily_pnl_ngn": acc["daily_pnl_ngn"],
+                        "active_step": acc["active_step"],
+                        "state": acc["state"],
+                        "tab1_ws_age_sec": acc.get("tab1_ws_age_sec"),
+                        "tab2_ws_age_sec": acc.get("tab2_ws_age_sec"),
+                    },
+                )
+
+        policy = WorkerFleetPolicy.get_active()
+        return Response(
+            {
+                "ok": True,
+                "worker_id": worker.worker_id,
+                "server_time": now.isoformat(),
+                "active_config_version": policy.config_version if policy else None,
+            }
+        )
+
+
+class WorkerOutboxBatchView(BaseWorkerAPIView):
+    """POST /terbet-api/v1/worker/outbox/batch/ — idempotent batch ingestion."""
+
+    def post(self, request):
+        serializer = WorkerOutboxBatchSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        worker, _ = WorkerInstance.objects.get_or_create(
+            worker_id=data["worker_id"],
+            defaults={"status": "ONLINE", "last_heartbeat_at": timezone.now()},
+        )
+
+        acked_ids: list[str] = []
+        for item in data["events"]:
+            event_id = item["event_id"]
+            event_type = item["event_type"]
+            payload = item["payload"]
+            with transaction.atomic():
+                _, created = WorkerEventSync.objects.get_or_create(
+                    event_id=event_id,
+                    defaults={
+                        "worker": worker,
+                        "event_type": event_type,
+                        "payload_json": payload,
+                    },
+                )
+                if created:
+                    _route_outbox_event(worker, event_id, event_type, payload)
+            acked_ids.append(event_id)
+
+        return Response({"acked_event_ids": acked_ids})
+
+
+class WorkerCommandAckView(BaseWorkerAPIView):
+    """POST /terbet-api/v1/worker/commands/ack/ — records command execution result and latency."""
+
+    def post(self, request):
+        serializer = WorkerCommandAckSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        cmd = WorkerCommand.objects.select_related("worker").filter(
+            command_id=data["command_id"],
+            worker__worker_id=data["worker_id"],
+        ).first()
+        if cmd is None:
+            return Response(
+                {"detail": "Command not found for worker."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        now = timezone.now()
+        round_trip_ms = data.get("round_trip_ms")
+        if round_trip_ms is None and cmd.issued_at is not None:
+            round_trip_ms = max(0, int((now - cmd.issued_at).total_seconds() * 1000))
+
+        cmd.status = data["status"]
+        cmd.acked_at = now
+        cmd.ack_payload_json = data["ack_payload"]
+        cmd.round_trip_ms = round_trip_ms
+        cmd.save(update_fields=["status", "acked_at", "ack_payload_json", "round_trip_ms"])
+
+        return Response(
+            {
+                "ok": True,
+                "command_id": str(cmd.command_id),
+                "status": cmd.status,
+                "round_trip_ms": cmd.round_trip_ms,
+            }
+        )
+
+
+class WorkerSnapshotUploadView(BaseWorkerAPIView):
+    """POST /terbet-api/v1/worker/snapshots/ — authenticated multipart JPEG upload."""
+
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request):
+        serializer = WorkerSnapshotUploadSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        worker, _ = WorkerInstance.objects.get_or_create(
+            worker_id=data["worker_id"],
+            defaults={"status": "ONLINE", "last_heartbeat_at": timezone.now()},
+        )
+        snapshot = WorkerSnapshot.objects.create(
+            worker=worker,
+            provider=data["provider"],
+            game=data["game"],
+            trigger_reason=data["trigger_reason"],
+            image=data["image"],
+        )
+        image_path = reverse("worker-snapshot-image", kwargs={"snapshot_id": snapshot.pk})
+        image_url = request.build_absolute_uri(image_path)
+        return Response(
+            {
+                "id": snapshot.pk,
+                "worker_id": worker.worker_id,
+                "provider": snapshot.provider,
+                "game": snapshot.game,
+                "trigger_reason": snapshot.trigger_reason,
+                "url": image_url,
+                "captured_at": snapshot.captured_at.isoformat(),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class WorkerSnapshotImageView(APIView):
+    """Staff-only authenticated preview endpoint for diagnostic JPEG snapshots."""
+
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, snapshot_id: int):
+        snapshot = WorkerSnapshot.objects.filter(pk=snapshot_id).first()
+        if snapshot is None or not snapshot.image:
+            raise Http404("Snapshot not found.")
+        return FileResponse(snapshot.image.open("rb"), content_type="image/jpeg")
+
+
+class WorkerPendingCommandsView(BaseWorkerAPIView):
+    """GET /terbet-api/v1/worker/commands/pending/ — REST fallback queue complementing Ably push."""
+
+    def get(self, request):
+        worker_id = (request.query_params.get("worker_id") or "").strip()
+        if not worker_id:
+            return Response({"commands": []})
+        now = timezone.now()
+        cmds = (
+            WorkerCommand.objects.select_related("worker")
+            .filter(worker__worker_id=worker_id, status="PENDING")
+            .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
+            .order_by("issued_at")[:25]
+        )
+        return Response(
+            {
+                "commands": [
+                    {
+                        "command_id": str(c.command_id),
+                        "worker_id": c.worker.worker_id,
+                        "command_type": c.command_type,
+                        "payload": c.payload_json,
+                        "issued_at": c.issued_at.isoformat() if c.issued_at else None,
+                        "expires_at": c.expires_at.isoformat() if c.expires_at else None,
+                    }
+                    for c in cmds
+                ]
+            }
+        )
+
+
+def _serialize_command(cmd: WorkerCommand) -> dict:
+    return {
+        "command_id": str(cmd.command_id),
+        "worker_id": cmd.worker.worker_id,
+        "command_type": cmd.command_type,
+        "payload_json": cmd.payload_json,
+        "status": cmd.status,
+        "issued_by": cmd.issued_by,
+        "issued_at": cmd.issued_at.isoformat() if cmd.issued_at else None,
+        "expires_at": cmd.expires_at.isoformat() if cmd.expires_at else None,
+        "acked_at": cmd.acked_at.isoformat() if cmd.acked_at else None,
+        "ack_payload_json": cmd.ack_payload_json,
+        "round_trip_ms": cmd.round_trip_ms,
+    }
+
+
+class DashboardWorkerOverviewView(APIView):
+    """GET /terbet-api/v1/worker/dashboard/overview/ — staff-only React VPS Fleet hydration."""
+
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        now = timezone.now()
+        policy = WorkerFleetPolicy.get_active()
+        offline_threshold_sec = policy.worker_offline_threshold_sec if policy else 45
+
+        policy_payload = None
+        if policy is not None:
+            effective = policy.resolve_effective()
+            schedule = [str(s) for s in build_schedule(effective, enforce_single_bet_cap=True)]
+            exposure_cap = str(max_ladder_exposure(effective, enforce_single_bet_cap=True))
+            policy_payload = {
+                "name": policy.name,
+                "config_version": policy.config_version,
+                "updated_at": policy.updated_at.isoformat(),
+                "effective_fleet_daily_stop_loss": str(effective.fleet_daily_stop_loss),
+                "effective_fleet_daily_profit_target": str(effective.fleet_daily_profit_target),
+                "effective_per_provider_profit_lock": str(effective.per_provider_profit_lock),
+                "effective_account_daily_stop_loss": str(effective.account_daily_stop_loss),
+                "effective_max_steps": effective.max_steps,
+                "effective_schedule_ngn": schedule,
+                "max_ladder_exposure_ngn": exposure_cap,
+                "worker_offline_threshold_sec": offline_threshold_sec,
+                "ws_stale_threshold_sec": policy.ws_stale_threshold_sec,
+                "providers": [p.to_payload() for p in WorkerProviderPolicy.objects.all().order_by("provider")],
+            }
+
+        workers_payload = []
+        accounts_payload = []
+        fleet_daily_pnl = Decimal("0.00")
+        fleet_loss_used = Decimal("0.00")
+
+        for worker in WorkerInstance.objects.prefetch_related("accounts").all():
+            hb_age_sec = (
+                max(0.0, (now - worker.last_heartbeat_at).total_seconds())
+                if worker.last_heartbeat_at is not None
+                else None
+            )
+            is_online = (hb_age_sec is not None) and (hb_age_sec <= offline_threshold_sec)
+            computed_status = "OFFLINE" if not is_online else worker.status
+            workers_payload.append(
+                {
+                    "worker_id": worker.worker_id,
+                    "hostname": worker.hostname,
+                    "git_commit": worker.git_commit,
+                    "config_version": worker.config_version,
+                    "status": worker.status,
+                    "computed_status": computed_status,
+                    "is_online": is_online,
+                    "heartbeat_age_sec": round(hb_age_sec, 2) if hb_age_sec is not None else None,
+                    "last_heartbeat_at": worker.last_heartbeat_at.isoformat() if worker.last_heartbeat_at else None,
+                    "cpu_pct": str(worker.cpu_pct),
+                    "ram_used_mb": worker.ram_used_mb,
+                    "disk_used_pct": str(worker.disk_used_pct),
+                    "uptime_sec": worker.uptime_sec,
+                    "is_emergency_stopped": worker.is_emergency_stopped,
+                }
+            )
+            for acc in worker.accounts.all():
+                fleet_daily_pnl += acc.daily_pnl_ngn
+                if acc.daily_pnl_ngn < Decimal("0.00"):
+                    fleet_loss_used += -acc.daily_pnl_ngn
+                accounts_payload.append(
+                    {
+                        "worker_id": worker.worker_id,
+                        "provider": acc.provider,
+                        "mode": acc.mode,
+                        "tab1_game": acc.tab1_game,
+                        "tab2_game": acc.tab2_game,
+                        "auth_ok": acc.auth_ok,
+                        "proxy_exit_ip": acc.proxy_exit_ip,
+                        "balance_ngn": str(acc.balance_ngn),
+                        "daily_pnl_ngn": str(acc.daily_pnl_ngn),
+                        "active_step": acc.active_step,
+                        "state": acc.state,
+                        "tab1_ws_age_sec": str(acc.tab1_ws_age_sec) if acc.tab1_ws_age_sec is not None else None,
+                        "tab2_ws_age_sec": str(acc.tab2_ws_age_sec) if acc.tab2_ws_age_sec is not None else None,
+                        "updated_at": acc.updated_at.isoformat(),
+                    }
+                )
+
+        recent_commands = [
+            _serialize_command(c)
+            for c in WorkerCommand.objects.select_related("worker").all()[:30]
+        ]
+
+        recent_snapshots = []
+        for snap in WorkerSnapshot.objects.select_related("worker").all()[:24]:
+            img_path = reverse("worker-dashboard-snapshot-image", kwargs={"snapshot_id": snap.pk})
+            recent_snapshots.append(
+                {
+                    "id": snap.pk,
+                    "worker_id": snap.worker.worker_id,
+                    "provider": snap.provider,
+                    "game": snap.game,
+                    "trigger_reason": snap.trigger_reason,
+                    "image_url": img_path,
+                    "captured_at": snap.captured_at.isoformat(),
+                }
+            )
+
+        return Response(
+            {
+                "server_time": now.isoformat(),
+                "policy": policy_payload,
+                "fleet_summary": {
+                    "fleet_daily_pnl_ngn": str(fleet_daily_pnl),
+                    "exposure_used_ngn": str(fleet_loss_used),
+                },
+                "workers": workers_payload,
+                "accounts": accounts_payload,
+                "commands": recent_commands,
+                "snapshots": recent_snapshots,
+            }
+        )
+
+
+ALLOWED_DASHBOARD_COMMANDS = frozenset(
+    {
+        "PING_WORKER",
+        "PAUSE_SINGLE_TAB",
+        "PAUSE_ACCOUNT",
+        "RESET_TAB_STEP",
+        "FORCE_FLEET_PAUSE",
+        "EMERGENCY_STOP",
+        "CAPTURE_SNAPSHOT",
+        "SET_MODE",
+        "RESUME",
+        "CONFIG_UPDATED",
+    }
+)
+
+
+class DashboardWorkerCommandView(APIView):
+    """POST /terbet-api/v1/worker/dashboard/commands/ — create and publish a worker command."""
+
+    permission_classes = [IsAdminUser]
+
+    def post(self, request):
+        worker_id = str(request.data.get("worker_id") or "").strip()
+        command_type = str(request.data.get("command_type") or "").strip().upper()
+        payload = request.data.get("payload_json") or {}
+        if not isinstance(payload, dict):
+            return Response({"detail": "payload_json must be an object."}, status=status.HTTP_400_BAD_REQUEST)
+        ttl_sec = max(10, min(600, int(request.data.get("ttl_sec") or 120)))
+
+        if command_type not in ALLOWED_DASHBOARD_COMMANDS:
+            return Response(
+                {"detail": f"Unsupported command_type: {command_type!r}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        worker = WorkerInstance.objects.filter(worker_id=worker_id).first()
+        if worker is None:
+            return Response({"detail": "Worker not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        now = timezone.now()
+        issued_by = getattr(request.user, "username", "admin") or "admin"
+        cmd = WorkerCommand.objects.create(
+            worker=worker,
+            command_type=command_type,
+            payload_json=payload,
+            status="PENDING",
+            issued_by=issued_by,
+            issued_at=now,
+            expires_at=now + timedelta(seconds=ttl_sec),
+        )
+        if command_type == "EMERGENCY_STOP":
+            worker.is_emergency_stopped = True
+            worker.save(update_fields=["is_emergency_stopped", "updated_at"])
+
+        publish_fleet_event(
+            "WORKER_COMMAND",
+            {
+                "command_id": str(cmd.command_id),
+                "worker_id": worker.worker_id,
+                "command_type": command_type,
+                "payload": cmd.payload_json,
+                "issued_at": now.isoformat(),
+                "expires_at": cmd.expires_at.isoformat() if cmd.expires_at else None,
+            },
+        )
+        return Response(_serialize_command(cmd), status=status.HTTP_201_CREATED)
+
+
+class DashboardRealtimeTokenView(APIView):
+    """POST /terbet-api/v1/worker/dashboard/realtime-token/ — scoped Ably token for terbet:worker-fleet."""
+
+    permission_classes = [IsAdminUser]
+
+    def post(self, request):
+        client_id = f"admin-vps:{request.user.pk}"
+        capability = {"terbet:worker-fleet": ["subscribe", "presence"]}
+        publisher = get_realtime_publisher()
+        if (request.data or {}).get("exchange"):
+            try:
+                return Response(
+                    publisher.request_token_details(client_id=client_id, capability=capability),
+                    status=status.HTTP_200_OK,
+                )
+            except Exception:
+                logger.exception("Failed Ably token exchange for %s", client_id)
+        return Response(
+            publisher.create_token_request(client_id=client_id, capability=capability),
+            status=status.HTTP_200_OK,
+        )
+
+
+class WorkerHealthView(BaseWorkerAPIView):
+    """GET /terbet-api/v1/worker/health/<worker_id>/ — deploy & uptime health check."""
+
+    def get(self, request, worker_id: str):
+        worker = (
+            WorkerInstance.objects.prefetch_related("accounts")
+            .filter(worker_id=worker_id)
+            .first()
+        )
+        if worker is None:
+            return Response(
+                {"detail": f"Worker {worker_id!r} not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        now = timezone.now()
+        policy = WorkerFleetPolicy.get_active()
+        offline_threshold_sec = policy.worker_offline_threshold_sec if policy else 45
+
+        if worker.last_heartbeat_at is None:
+            hb_age_sec = None
+            computed_status = "OFFLINE"
+        else:
+            hb_age_sec = round(max(0.0, (now - worker.last_heartbeat_at).total_seconds()), 2)
+            if hb_age_sec > offline_threshold_sec:
+                computed_status = "OFFLINE"
+            else:
+                computed_status = worker.status if worker.status in ("ONLINE", "DEGRADED", "OFFLINE") else "ONLINE"
+
+        provider_states = [
+            {
+                "provider": acc.provider,
+                "mode": acc.mode,
+                "state": acc.state,
+                "auth_ok": acc.auth_ok,
+            }
+            for acc in worker.accounts.all().order_by("provider")
+        ]
+
+        return Response(
+            {
+                "worker_id": worker.worker_id,
+                "status": computed_status,
+                "git_commit": worker.git_commit,
+                "config_version": worker.config_version,
+                "last_heartbeat_at": worker.last_heartbeat_at.isoformat() if worker.last_heartbeat_at else None,
+                "heartbeat_age_sec": hb_age_sec,
+                "is_emergency_stopped": worker.is_emergency_stopped,
+                "provider_states": provider_states,
+            }
+        )

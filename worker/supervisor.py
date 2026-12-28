@@ -1,0 +1,696 @@
+"""Async VPS worker supervisor coordinating Apostate browsers, reconciliation, heartbeats, outbox, and commands."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from decimal import Decimal
+import logging
+import os
+import socket
+import time
+from typing import Any
+
+import psutil
+
+from terbet_risk_core import (
+    BackendCeilings,
+    ColdWavePolicy,
+    FleetRiskManager,
+    FleetRiskSnapshot,
+    ProviderMode,
+    ProviderRiskSnapshot,
+    ProviderWalletLock,
+    ResumeContext,
+    RiskConfig,
+    StateTransitionError,
+    TabState,
+    WatchdogConfig,
+    resolve_effective_config,
+    validate_resume,
+)
+from worker.browsers import ApostateBrowserPool, ProviderBrowserConfig
+from worker.comms import AblyFleetClient, DjangoClient, DjangoClientError, SnapshotService
+from worker.config import (
+    ProviderRuntimeConfig,
+    RemoteConfigBundle,
+    WorkerEnvConfig,
+    apply_hot_reload,
+    fail_closed_state,
+)
+from worker.core import BootGateState, ReconciliationGate
+from worker.persistence import BetJournalRepository, OutboxRepository, SqliteDatabase
+from worker.providers.base import BaseProviderAdapter
+from worker.providers.bcgame import BcGameAdapter, default_bcgame_tabs
+from worker.providers.football import FootballAdapter, default_football_tabs
+from worker.providers.ilotbet import IlotBetAdapter, default_ilotbet_tabs
+
+logger = logging.getLogger(__name__)
+
+
+def _build_provider_tabs(provider: str, mock_base_url: str | None):
+    if mock_base_url:
+        base = mock_base_url.rstrip("/")
+        if provider == "bcgame":
+            return default_bcgame_tabs(
+                crash_url=f"{base}/games/bcgame/crash",
+                game2_url=f"{base}/games/bcgame/game_2",
+            )
+        if provider == "football":
+            return default_football_tabs(
+                super_hero_url=f"{base}/games/football/super_hero",
+                game2_url=f"{base}/games/football/game_2",
+            )
+        return default_ilotbet_tabs(
+            aviator_url=f"{base}/games/ilotbet/best_aviator",
+            game2_url=f"{base}/games/ilotbet/game_2",
+        )
+    if provider == "bcgame":
+        return default_bcgame_tabs()
+    if provider == "football":
+        return default_football_tabs()
+    return default_ilotbet_tabs()
+
+
+class WorkerSupervisor:
+    """Runs the 24/7 TerBet VPS worker loop with fail-closed safety and SIGTERM cleanup."""
+
+    def __init__(
+        self,
+        env_config: WorkerEnvConfig,
+        *,
+        ably_transport: Any = None,
+    ) -> None:
+        self.env = env_config
+        self._started_monotonic = time.monotonic()
+        self._stop_event = asyncio.Event()
+        self._hostname = socket.gethostname()
+
+        self.db = SqliteDatabase(env_config.db_path)
+        self.outbox = OutboxRepository(self.db)
+        self.journal = BetJournalRepository(self.db, outbox=self.outbox)
+        self.reconciler = ReconciliationGate(db=self.db, journal=self.journal, outbox=self.outbox)
+        self.wallet_lock = ProviderWalletLock()
+
+        self.django = DjangoClient(
+            base_url=env_config.api_base_url,
+            worker_token=env_config.worker_api_token,
+        )
+        self.pool = ApostateBrowserPool(
+            cache_dir=env_config.apostate_cache_dir,
+        )
+        self.snapshots = SnapshotService(
+            worker_id=env_config.worker_id,
+            django_client=self.django,
+            capture_fn=self.pool.capture_jpeg,
+        )
+        self.ably = AblyFleetClient(
+            worker_id=env_config.worker_id,
+            db=self.db,
+            api_key=env_config.ably_api_key,
+            transport=ably_transport,
+            ack_callback=self._ack_command_to_django,
+        )
+
+        # Placeholder until remote policy is verified; config_verified stays False until fetch succeeds!
+        placeholder_effective = resolve_effective_config(
+            RiskConfig(), BackendCeilings(), config_version=1
+        )
+        self.risk_manager = FleetRiskManager(placeholder_effective)
+        self.config_bundle: RemoteConfigBundle | None = None
+        self.pending_bundle: RemoteConfigBundle | None = None
+        self.config_verified = False
+        self.boot_state: BootGateState | None = None
+        self.adapters: dict[str, BaseProviderAdapter] = {}
+        self._bg_tasks: list[asyncio.Task[Any]] = []
+        self._config_lock = asyncio.Lock()
+
+    @property
+    def watchdog(self) -> WatchdogConfig:
+        if self.config_bundle is not None:
+            return self.config_bundle.watchdog_config
+        return WatchdogConfig()
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+    async def _ack_command_to_django(
+        self,
+        command_id: str,
+        status: str,
+        ack_payload: dict[str, Any],
+        round_trip_ms: int,
+    ) -> None:
+        try:
+            await self.django.ack_command(
+                worker_id=self.env.worker_id,
+                command_id=command_id,
+                status=status,
+                ack_payload=ack_payload,
+                round_trip_ms=round_trip_ms,
+            )
+        except DjangoClientError as exc:
+            logger.warning("Failed to ACK command %s to Django: %s", command_id, exc)
+
+    async def sync_remote_config(self, *, is_boot: bool = False) -> bool:
+        """Fetch and verify remote policy from Django; fail closed to CONFIG_STALE on error."""
+        async with self._config_lock:
+            try:
+                raw = await self.django.fetch_config()
+                bundle = RemoteConfigBundle.from_api_payload(raw)
+            except Exception as exc:
+                logger.error("Config sync failed (fail-closed CONFIG_STALE): %s", exc)
+                self.config_verified = False
+                for adapter in self.adapters.values():
+                    if adapter.provider_halted_state is None:
+                        adapter.provider_halted_state = fail_closed_state()
+                    for rt in adapter.tabs.values():
+                        if rt.fsm.state not in (
+                            TabState.EMERGENCY_STOP,
+                            TabState.RECONCILIATION_REQUIRED,
+                            TabState.BET_UNKNOWN,
+                            TabState.CONFIG_STALE,
+                        ):
+                            try:
+                                rt.fsm.transition(TabState.CONFIG_STALE)
+                            except StateTransitionError:
+                                pass
+                return False
+
+            has_in_flight = any(a.has_active_in_flight_bet() for a in self.adapters.values())
+            applied, deferred = apply_hot_reload(
+                current_bundle=self.config_bundle,
+                incoming_bundle=bundle,
+                has_active_in_flight_bet=has_in_flight,
+            )
+            if deferred:
+                self.pending_bundle = bundle
+                logger.info("Deferred progression policy v%d until in-flight bet settles", bundle.config_version)
+                return True
+
+            self.config_bundle = applied
+            self.pending_bundle = None
+            self.config_verified = True
+            self.risk_manager.update_config(applied.effective_config)
+            self.reconciler.save_config_version(applied.config_version)
+
+            for provider_id, adapter in self.adapters.items():
+                adapter.update_runtime_policies(
+                    watchdog=applied.watchdog_config,
+                    cold_wave_policy=applied.cold_wave_policy,
+                )
+                pcfg = applied.providers.get(provider_id)
+                if pcfg is not None:
+                    adapter.mode = pcfg.mode
+                if not is_boot and adapter.provider_halted_state == TabState.CONFIG_STALE:
+                    adapter.provider_halted_state = None
+            return True
+
+    def _build_risk_snapshot(self, _provider_id: str) -> FleetRiskSnapshot:
+        unresolved = set(self.reconciler.unresolved_providers())
+        providers_snap: list[ProviderRiskSnapshot] = []
+        for pid, adapter in self.adapters.items():
+            providers_snap.append(
+                ProviderRiskSnapshot(
+                    provider_id=pid,
+                    settled_daily_pnl_ngn=adapter.daily_pnl_ngn,
+                    unresolved_journal_count=1 if pid in unresolved else 0,
+                    has_reconciliation_required=(
+                        pid in unresolved
+                        or adapter.provider_halted_state == TabState.RECONCILIATION_REQUIRED
+                    ),
+                    has_bet_unknown=any(
+                        rt.fsm.state == TabState.BET_UNKNOWN for rt in adapter.tabs.values()
+                    ),
+                    auth_ok=adapter.auth_ok,
+                    mode=adapter.mode,
+                )
+            )
+        return FleetRiskSnapshot(
+            trading_day=self.risk_manager.effective.trading_day(),
+            providers=tuple(providers_snap),
+            active_ladders=(),
+            config_verified=self.config_verified,
+            emergency_stopped=self.reconciler.is_emergency_stopped(),
+        )
+
+    async def _on_provider_alert(
+        self,
+        provider: str,
+        game: str,
+        state: TabState,
+        reason: str,
+        jpeg: bytes | None,
+    ) -> None:
+        trigger_reason = (
+            "CAPTCHA"
+            if state == TabState.AUTH_REQUIRED
+            else "STOP_LOSS"
+            if state in (TabState.SLICE_LOCKED, TabState.FLEET_LOCKED)
+            else "ERROR"
+        )
+        if jpeg is not None:
+            await self.snapshots.capture_and_upload(
+                provider=provider,
+                game=game,
+                trigger_reason=trigger_reason,
+                jpeg_bytes=jpeg,
+            )
+        await self.ably.publish_event(
+            state.value,
+            {"provider": provider, "game": game, "state": state.value, "reason": reason},
+        )
+
+    async def _on_provider_event(self, event_name: str, data: dict[str, Any]) -> None:
+        await self.ably.publish_event(event_name, data)
+
+    async def _on_multiplier_tick(
+        self,
+        provider: str,
+        game: str,
+        round_id: str,
+        multiplier: Decimal,
+        state: TabState,
+        ws_age_sec: Decimal,
+    ) -> None:
+        await self.ably.publish_multiplier_tick(
+            provider=provider,
+            game=game,
+            round_id=round_id,
+            multiplier=str(multiplier),
+            state=state.value,
+            ws_age_sec=str(ws_age_sec),
+        )
+
+    async def _on_auto_snapshot(self, provider: str, game: str, reason: str) -> None:
+        await self.snapshots.capture_and_upload(provider=provider, game=game, trigger_reason=reason)
+
+    async def _init_browsers_and_adapters(self) -> None:
+        assert self.boot_state is not None
+        adapter_cls_map = {
+            "bcgame": BcGameAdapter,
+            "football": FootballAdapter,
+            "ilotbet": IlotBetAdapter,
+        }
+        default_provider_cfgs: dict[str, ProviderRuntimeConfig] = {
+            "bcgame": ProviderRuntimeConfig("bcgame", True, ProviderMode.OBSERVE_ONLY, "crash", "game_2"),
+            "football": ProviderRuntimeConfig("football", True, ProviderMode.OBSERVE_ONLY, "super_hero", "game_2"),
+            "ilotbet": ProviderRuntimeConfig("ilotbet", True, ProviderMode.OBSERVE_ONLY, "best_aviator", "game_2"),
+        }
+        provider_cfgs = self.config_bundle.providers if self.config_bundle else default_provider_cfgs
+
+        for pid in ("bcgame", "football", "ilotbet"):
+            pcfg = provider_cfgs.get(pid, default_provider_cfgs[pid])
+            if not pcfg.enabled:
+                continue
+            tabs = _build_provider_tabs(pid, self.env.mock_base_url)
+            managed = await self.pool.launch_provider(
+                ProviderBrowserConfig(
+                    provider=pid,
+                    user_data_dir=self.env.profiles_dir / pid,
+                    game_1=tabs[0].game,
+                    game_2=tabs[1].game,
+                    proxy=self.env.proxy_by_provider.get(pid),
+                    headless=self.env.headless,
+                )
+            )
+            adapter_cls = adapter_cls_map[pid]
+            adapter = adapter_cls(
+                tabs=tabs,
+                mode=pcfg.mode,
+                db=self.db,
+                risk_manager=self.risk_manager,
+                wallet_lock=self.wallet_lock,
+                watchdog=self.watchdog,
+                cold_wave_policy=(
+                    self.config_bundle.cold_wave_policy if self.config_bundle else ColdWavePolicy()
+                ),
+                journal=self.journal,
+                outbox=self.outbox,
+                risk_snapshot_builder=self._build_risk_snapshot,
+                capture_jpeg=self.pool.capture_jpeg,
+                on_alert=self._on_provider_alert,
+                on_event=self._on_provider_event,
+                on_multiplier_tick=self._on_multiplier_tick,
+                on_auto_snapshot=self._on_auto_snapshot,
+            )
+            adapter.attach_pages(managed.tab_1, managed.tab_2)
+            self.adapters[pid] = adapter
+
+            # Apply boot safety gates BEFORE navigating/opening live rounds
+            if self.boot_state.emergency_stopped:
+                adapter.provider_halted_state = TabState.EMERGENCY_STOP
+                for rt in adapter.tabs.values():
+                    if rt.fsm.state != TabState.EMERGENCY_STOP:
+                        rt.fsm.transition(TabState.EMERGENCY_STOP)
+            elif pid in self.boot_state.locked_providers:
+                adapter.provider_halted_state = TabState.RECONCILIATION_REQUIRED
+                for rt in adapter.tabs.values():
+                    if rt.fsm.state != TabState.RECONCILIATION_REQUIRED:
+                        rt.fsm.transition(TabState.RECONCILIATION_REQUIRED)
+            elif not self.config_verified:
+                adapter.provider_halted_state = TabState.CONFIG_STALE
+                for rt in adapter.tabs.values():
+                    if rt.fsm.state != TabState.CONFIG_STALE:
+                        rt.fsm.transition(TabState.CONFIG_STALE)
+
+            # Navigate both tabs cleanly
+            await asyncio.gather(
+                managed.tab_1.goto(tabs[0].url, wait_until="domcontentloaded"),
+                managed.tab_2.goto(tabs[1].url, wait_until="domcontentloaded"),
+            )
+
+    def build_heartbeat_payload(self, status: str = "ONLINE") -> dict[str, Any]:
+        vm = psutil.virtual_memory()
+        disk = psutil.disk_usage("/")
+        accounts: list[dict[str, Any]] = []
+        for pid, adapter in self.adapters.items():
+            g1, g2 = adapter._game_priority
+            rt1 = adapter.tabs[g1]
+            rt2 = adapter.tabs[g2]
+            ws1 = str(rt1.sniffer.status.ws_frame_age_sec()) if rt1.sniffer else None
+            ws2 = str(rt2.sniffer.status.ws_frame_age_sec()) if rt2.sniffer else None
+            # Prefer highest-severity halt state if either tab is halted
+            tab_state = (
+                adapter.provider_halted_state.value
+                if adapter.provider_halted_state is not None
+                else rt1.fsm.state.value
+            )
+            accounts.append(
+                {
+                    "provider": pid,
+                    "mode": adapter.mode.value,
+                    "tab1_game": g1,
+                    "tab2_game": g2,
+                    "auth_ok": adapter.auth_ok,
+                    "proxy_exit_ip": "direct" if not self.env.proxy_by_provider.get(pid) else "proxy",
+                    "balance_ngn": str(adapter.balance_ngn),
+                    "daily_pnl_ngn": str(adapter.daily_pnl_ngn),
+                    "active_step": max(rt1.current_step, rt2.current_step),
+                    "state": tab_state,
+                    "tab1_ws_age_sec": ws1,
+                    "tab2_ws_age_sec": ws2,
+                }
+            )
+        return {
+            "worker_id": self.env.worker_id,
+            "hostname": self._hostname,
+            "git_commit": self.env.git_commit,
+            "config_version": self.config_bundle.config_version if self.config_bundle else 0,
+            "status": status,
+            "cpu_pct": f"{psutil.cpu_percent(interval=None):.2f}",
+            "ram_used_mb": int(vm.used / (1024 * 1024)),
+            "disk_used_pct": f"{disk.percent:.2f}",
+            "uptime_sec": int(max(0.0, time.monotonic() - self._started_monotonic)),
+            "is_emergency_stopped": self.reconciler.is_emergency_stopped(),
+            "accounts": accounts,
+        }
+
+    async def send_heartbeat_once(self) -> None:
+        try:
+            resp = await self.django.send_heartbeat(self.build_heartbeat_payload())
+            active_ver = resp.get("active_config_version")
+            if (
+                active_ver is not None
+                and self.config_bundle is not None
+                and int(active_ver) != self.config_bundle.config_version
+            ):
+                await self.sync_remote_config()
+        except DjangoClientError as exc:
+            logger.warning("Heartbeat failed: %s", exc)
+
+    async def flush_outbox_once(self) -> int:
+        events = self.outbox.claim_unsynced_batch(limit=self.env.outbox_batch_limit)
+        if not events:
+            return 0
+        payload_items = [
+            {
+                "event_id": ev.event_id,
+                "event_type": ev.event_type,
+                "payload": ev.payload,
+            }
+            for ev in events
+        ]
+        try:
+            acked = await self.django.flush_outbox_batch(self.env.worker_id, payload_items)
+            return self.outbox.mark_synced(acked)
+        except DjangoClientError as exc:
+            logger.warning("Outbox flush failed (%d events queued): %s", len(events), exc)
+            self.outbox.record_failure(
+                [ev.event_id for ev in events],
+                backoff_sec=self.env.outbox_backoff_sec,
+            )
+            return 0
+
+    async def handle_command(self, cmd: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        ctype = str(cmd.get("command_type") or "").upper()
+        payload = cmd.get("payload") or cmd.get("payload_json") or {}
+
+        if ctype == "PING_WORKER":
+            return "ACKED", {
+                "pong": True,
+                "worker_id": self.env.worker_id,
+                "config_version": self.config_bundle.config_version if self.config_bundle else 0,
+                "emergency_stopped": self.reconciler.is_emergency_stopped(),
+            }
+
+        if ctype == "CAPTURE_SNAPSHOT":
+            uploaded_ids: list[int] = []
+            target_provider = str(payload.get("provider") or "").strip()
+            target_game = str(payload.get("game") or "").strip()
+            all_tabs = bool(payload.get("all_tabs", not target_provider))
+            for pid, adapter in self.adapters.items():
+                if not all_tabs and pid != target_provider:
+                    continue
+                for gname in adapter.tabs:
+                    if target_game and gname != target_game:
+                        continue
+                    res = await self.snapshots.capture_and_upload(
+                        provider=pid,
+                        game=gname,
+                        trigger_reason="MANUAL",
+                    )
+                    if res and res.get("id") is not None:
+                        uploaded_ids.append(int(res["id"]))
+            return "ACKED", {"snapshot_ids": uploaded_ids, "count": len(uploaded_ids)}
+
+        if ctype == "FORCE_FLEET_PAUSE":
+            for adapter in self.adapters.values():
+                for rt in adapter.tabs.values():
+                    if rt.fsm.state not in (TabState.EMERGENCY_STOP, TabState.RECONCILIATION_REQUIRED, TabState.BET_UNKNOWN, TabState.PAUSED):
+                        try:
+                            rt.fsm.transition(TabState.PAUSED)
+                        except StateTransitionError:
+                            pass
+            return "ACKED", {"paused": True}
+
+        if ctype == "PAUSE_ACCOUNT":
+            pid = str(payload.get("provider") or "")
+            adapter = self.adapters.get(pid)
+            if adapter is None:
+                return "REJECTED", {"reason": f"unknown_provider:{pid}"}
+            for rt in adapter.tabs.values():
+                if rt.fsm.state != TabState.PAUSED:
+                    try:
+                        rt.fsm.transition(TabState.PAUSED)
+                    except StateTransitionError:
+                        pass
+            return "ACKED", {"provider": pid, "paused": True}
+
+        if ctype == "PAUSE_SINGLE_TAB":
+            pid = str(payload.get("provider") or "")
+            game = str(payload.get("game") or "")
+            adapter = self.adapters.get(pid)
+            if adapter is None or game not in adapter.tabs:
+                return "REJECTED", {"reason": f"unknown_tab:{pid}/{game}"}
+            rt = adapter.tabs[game]
+            try:
+                if rt.fsm.state != TabState.PAUSED:
+                    rt.fsm.transition(TabState.PAUSED)
+            except StateTransitionError as exc:
+                return "REJECTED", {"reason": str(exc)}
+            return "ACKED", {"provider": pid, "game": game, "paused": True}
+
+        if ctype == "RESET_TAB_STEP":
+            pid = str(payload.get("provider") or "")
+            game = str(payload.get("game") or "")
+            adapter = self.adapters.get(pid)
+            if adapter is None or game not in adapter.tabs:
+                return "REJECTED", {"reason": f"unknown_tab:{pid}/{game}"}
+            rt = adapter.tabs[game]
+            if rt.active_bet is not None or rt.fsm.state in (TabState.BET_UNKNOWN, TabState.RECONCILIATION_REQUIRED):
+                return "REJECTED", {"reason": "cannot_reset_with_active_or_unresolved_bet"}
+            rt.current_step = 0
+            rt.pending_trigger = None
+            rt.ladder_total_staked_ngn = Decimal("0.00")
+            return "ACKED", {"provider": pid, "game": game, "step": 0}
+
+        if ctype == "EMERGENCY_STOP":
+            reason = str(payload.get("reason") or "remote_command")
+            self.reconciler.set_emergency_stop(True, reason=reason)
+            for adapter in self.adapters.values():
+                adapter.provider_halted_state = TabState.EMERGENCY_STOP
+                for rt in adapter.tabs.values():
+                    if rt.fsm.state != TabState.EMERGENCY_STOP:
+                        try:
+                            rt.fsm.transition(TabState.EMERGENCY_STOP)
+                        except StateTransitionError:
+                            pass
+            await self.ably.publish_event("EMERGENCY_STOP", {"reason": reason})
+            return "ACKED", {"emergency_stop": True}
+
+        if ctype == "SET_MODE":
+            pid = str(payload.get("provider") or "")
+            raw_mode = str(payload.get("mode") or "").upper()
+            adapter = self.adapters.get(pid)
+            if adapter is None:
+                return "REJECTED", {"reason": f"unknown_provider:{pid}"}
+            try:
+                adapter.mode = ProviderMode(raw_mode)
+            except ValueError:
+                return "REJECTED", {"reason": f"invalid_mode:{raw_mode}"}
+            return "ACKED", {"provider": pid, "mode": adapter.mode.value}
+
+        if ctype == "RESUME":
+            pid = str(payload.get("provider") or "").strip()
+            targets = [self.adapters[pid]] if pid in self.adapters else list(self.adapters.values())
+            if pid and pid not in self.adapters:
+                return "REJECTED", {"reason": f"unknown_provider:{pid}"}
+
+            blocked_reasons: list[str] = []
+            for adapter in targets:
+                blockers = self.reconciler.build_resume_blockers(adapter.provider_id)
+                ctx = ResumeContext(
+                    emergency_stopped=blockers["emergency_stopped"],
+                    has_unresolved_reconciliation=blockers["has_unresolved_reconciliation"],
+                    has_bet_unknown=blockers["has_bet_unknown"],
+                    auth_ok=adapter.auth_ok,
+                    config_verified=self.config_verified,
+                    manual_resume_approved=bool(payload.get("manual_resume_approved", False)),
+                )
+                for rt in adapter.tabs.values():
+                    try:
+                        validate_resume(rt.fsm.state, ctx)
+                    except StateTransitionError as exc:
+                        blocked_reasons.append(f"{adapter.provider_id}/{rt.spec.game}: {exc}")
+
+            if blocked_reasons:
+                return "REJECTED", {"reason": "; ".join(blocked_reasons)}
+
+            for adapter in targets:
+                adapter.provider_halted_state = None
+                for rt in adapter.tabs.values():
+                    if rt.fsm.state != TabState.OBSERVING:
+                        rt.fsm.resume(
+                            ResumeContext(
+                                auth_ok=adapter.auth_ok,
+                                config_verified=self.config_verified,
+                                manual_resume_approved=bool(payload.get("manual_resume_approved", False)),
+                            )
+                        )
+            return "ACKED", {"resumed": True}
+
+        if ctype == "CONFIG_UPDATED":
+            ok = await self.sync_remote_config()
+            return ("ACKED", {"config_version": self.config_bundle.config_version if self.config_bundle else 0}) if ok else ("REJECTED", {"reason": "config_sync_failed"})
+
+        return "REJECTED", {"reason": f"unsupported_command:{ctype}"}
+
+    async def _heartbeat_loop(self) -> None:
+        while not self._stop_event.is_set():
+            await self.send_heartbeat_once()
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.watchdog.heartbeat_interval_sec)
+            except asyncio.TimeoutError:
+                continue
+
+    async def _outbox_loop(self) -> None:
+        while not self._stop_event.is_set():
+            await self.flush_outbox_once()
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.env.outbox_flush_interval_sec)
+            except asyncio.TimeoutError:
+                continue
+
+    async def _command_poll_loop(self) -> None:
+        """Reliable REST fallback polling for pending commands (supplements Ably push)."""
+        while not self._stop_event.is_set():
+            try:
+                commands = await self.django.fetch_pending_commands(self.env.worker_id)
+                for cmd in commands:
+                    await self.ably.process_command(cmd)
+            except DjangoClientError as exc:
+                logger.debug("Command poll failed: %s", exc)
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.env.command_poll_interval_sec)
+            except asyncio.TimeoutError:
+                continue
+
+    async def start(self) -> None:
+        # 1. Boot reconciliation gate BEFORE opening any betting loop
+        self.boot_state = self.reconciler.run_boot_gate()
+        # 2. Fetch remote policy (fail-closed CONFIG_STALE if unreachable)
+        await self.sync_remote_config(is_boot=True)
+        # 3. Launch 3 isolated persistent Apostate browsers + adapters
+        await self._init_browsers_and_adapters()
+        # 4. Connect Ably Realtime + Presence
+        await self.ably.start(
+            on_command=self.handle_command,
+            on_config_updated=lambda _data: self.sync_remote_config(),
+            presence_data={
+                "git_commit": self.env.git_commit,
+                "config_version": self.config_bundle.config_version if self.config_bundle else 0,
+                "emergency_stopped": self.boot_state.emergency_stopped,
+            },
+        )
+        # 5. Send immediate boot heartbeat & outbox flush (e.g., reconciliation alerts)
+        await self.flush_outbox_once()
+        await self.send_heartbeat_once()
+
+        # 6. Start background tasks
+        self._bg_tasks = [
+            asyncio.create_task(self._heartbeat_loop(), name="heartbeat"),
+            asyncio.create_task(self._outbox_loop(), name="outbox"),
+            asyncio.create_task(self._command_poll_loop(), name="command_poll"),
+        ]
+        for adapter in self.adapters.values():
+            for rt in adapter.tabs.values():
+                if rt.sniffer is not None:
+                    self._bg_tasks.append(
+                        asyncio.create_task(
+                            rt.sniffer.run_watchdog(),
+                            name=f"watchdog:{adapter.provider_id}:{rt.spec.game}",
+                        )
+                    )
+
+    async def run_forever(self) -> None:
+        await self.start()
+        try:
+            await self._stop_event.wait()
+        finally:
+            await self.shutdown()
+
+    async def shutdown(self) -> None:
+        self._stop_event.set()
+        for task in self._bg_tasks:
+            task.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        self._bg_tasks.clear()
+        try:
+            await self.flush_outbox_once()
+        except Exception:
+            pass
+        try:
+            await self.ably.close()
+        except Exception:
+            pass
+        try:
+            await self.pool.close_all()
+        except Exception:
+            pass
+        try:
+            await self.django.close()
+        except Exception:
+            pass
+        self.db.close()
