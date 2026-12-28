@@ -603,3 +603,56 @@ class DashboardRealtimeTokenView(APIView):
             publisher.create_token_request(client_id=client_id, capability=capability),
             status=status.HTTP_200_OK,
         )
+
+
+class WorkerHealthView(BaseWorkerAPIView):
+    """GET /terbet-api/v1/worker/health/<worker_id>/ — deploy & uptime health check."""
+
+    def get(self, request, worker_id: str):
+        worker = (
+            WorkerInstance.objects.prefetch_related("accounts")
+            .filter(worker_id=worker_id)
+            .first()
+        )
+        if worker is None:
+            return Response(
+                {"detail": f"Worker {worker_id!r} not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        now = timezone.now()
+        policy = WorkerFleetPolicy.get_active()
+        offline_threshold_sec = policy.worker_offline_threshold_sec if policy else 45
+
+        if worker.last_heartbeat_at is None:
+            hb_age_sec = None
+            computed_status = "OFFLINE"
+        else:
+            hb_age_sec = round(max(0.0, (now - worker.last_heartbeat_at).total_seconds()), 2)
+            if hb_age_sec > offline_threshold_sec:
+                computed_status = "OFFLINE"
+            else:
+                computed_status = worker.status if worker.status in ("ONLINE", "DEGRADED", "OFFLINE") else "ONLINE"
+
+        provider_states = [
+            {
+                "provider": acc.provider,
+                "mode": acc.mode,
+                "state": acc.state,
+                "auth_ok": acc.auth_ok,
+            }
+            for acc in worker.accounts.all().order_by("provider")
+        ]
+
+        return Response(
+            {
+                "worker_id": worker.worker_id,
+                "status": computed_status,
+                "git_commit": worker.git_commit,
+                "config_version": worker.config_version,
+                "last_heartbeat_at": worker.last_heartbeat_at.isoformat() if worker.last_heartbeat_at else None,
+                "heartbeat_age_sec": hb_age_sec,
+                "is_emergency_stopped": worker.is_emergency_stopped,
+                "provider_states": provider_states,
+            }
+        )

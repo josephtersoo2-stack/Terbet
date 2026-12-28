@@ -471,3 +471,57 @@ def test_dashboard_endpoints_auth_overview_commands_and_snapshot(settings, tmp_p
     assert img_res["Content-Type"] == "image/jpeg"
     assert b"".join(img_res.streaming_content).startswith(b"\xff\xd8\xff")
 
+
+@pytest.mark.django_db
+def test_worker_health_endpoint_auth_404_and_status(settings):
+    settings.TERBET_WORKER_API_TOKEN = WORKER_TOKEN
+    WorkerFleetPolicy.objects.create(worker_offline_threshold_sec=45)
+    client = APIClient()
+
+    # Auth enforced (missing / invalid token rejected)
+    unknown_url = reverse("worker-health", kwargs={"worker_id": "does-not-exist"})
+    assert client.get(unknown_url).status_code == 401
+    assert client.get(unknown_url, **_worker_headers("wrong-token")).status_code == 401
+
+    # Unknown worker -> 404
+    assert client.get(unknown_url, **_worker_headers()).status_code == 404
+
+    # Online worker with provider summary
+    worker = WorkerInstance.objects.create(
+        worker_id="terbet-vps-01",
+        git_commit="deadbeef1234",
+        config_version=3,
+        status="ONLINE",
+        last_heartbeat_at=timezone.now() - timedelta(seconds=10),
+        is_emergency_stopped=False,
+    )
+    WorkerAccountState.objects.create(
+        worker=worker,
+        provider="bcgame",
+        mode="OBSERVE_ONLY",
+        state="OBSERVING",
+        auth_ok=True,
+    )
+    health_url = reverse("worker-health", kwargs={"worker_id": "terbet-vps-01"})
+    resp = client.get(health_url, **_worker_headers())
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["worker_id"] == "terbet-vps-01"
+    assert body["status"] == "ONLINE"
+    assert body["git_commit"] == "deadbeef1234"
+    assert body["config_version"] == 3
+    assert body["heartbeat_age_sec"] is not None and body["heartbeat_age_sec"] <= 45
+    assert body["is_emergency_stopped"] is False
+    assert body["provider_states"] == [
+        {"provider": "bcgame", "mode": "OBSERVE_ONLY", "state": "OBSERVING", "auth_ok": True}
+    ]
+
+    # Stale heartbeat -> server computes OFFLINE
+    worker.last_heartbeat_at = timezone.now() - timedelta(seconds=120)
+    worker.save(update_fields=["last_heartbeat_at"])
+    resp_off = client.get(health_url, **_worker_headers())
+    assert resp_off.status_code == 200
+    assert resp_off.json()["status"] == "OFFLINE"
+    assert resp_off.json()["heartbeat_age_sec"] > 45
+
+

@@ -1,0 +1,165 @@
+name: Deploy TerBet VPS Worker
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "shared/terbet_risk_core/**"
+      - "worker/**"
+      - "deploy/**"
+      - ".github/workflows/deploy_worker.yml"
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Test Gate (Risk Core, Persistence & Deploy Scripts)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "worker/requirements.txt"
+
+      - name: Install Test Dependencies
+        run: |
+          pip install --upgrade pip --quiet
+          pip install -e ./shared/terbet_risk_core pytest pytest-asyncio --quiet
+
+      - name: Validate Shell Scripts & Python Tests
+        run: |
+          bash -n deploy/*.sh
+          PYTHONPATH=. pytest -v -W error -c worker/pytest.ini \
+            shared/terbet_risk_core/tests/ \
+            worker/tests/test_persistence.py \
+            worker/tests/test_deploy_scripts.py
+
+  deploy:
+    name: Deploy to Contabo VPS with Health Check & Auto-Rollback
+    needs: test
+    if: (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && vars.ENABLE_VPS_DEPLOY == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Required Deployment Secrets
+        id: check_secrets
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          TERBET_API_BASE_URL: ${{ secrets.TERBET_API_BASE_URL }}
+          TERBET_WORKER_API_TOKEN: ${{ secrets.TERBET_WORKER_API_TOKEN }}
+          TERBET_WORKER_ID: ${{ secrets.TERBET_WORKER_ID }}
+        run: |
+          missing=()
+          for var in VPS_HOST VPS_USER VPS_SSH_KEY TERBET_API_BASE_URL TERBET_WORKER_API_TOKEN TERBET_WORKER_ID; do
+            if [ -z "${!var}" ]; then
+              missing+=("$var")
+            fi
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "SKIP_DEPLOY=true" >> "$GITHUB_ENV"
+            echo "Missing VPS deploy secrets (${missing[*]}); skipping deploy."
+            exit 0
+          fi
+          echo "SKIP_DEPLOY=false" >> "$GITHUB_ENV"
+
+      - name: Prepare Ephemeral SSH Key
+        if: env.SKIP_DEPLOY == 'false'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT }}
+        run: |
+          PORT="${VPS_SSH_PORT:-22}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/terbet_vps_key
+          chmod 600 ~/.ssh/terbet_vps_key
+          ssh-keyscan -T 10 -p "$PORT" "$VPS_HOST" > ~/.ssh/known_hosts
+
+      - name: Backup SQLite, Deploy Commit & Restart Worker
+        id: deploy_step
+        if: env.SKIP_DEPLOY == 'false'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          PORT="${VPS_SSH_PORT:-22}"
+          PREV_COMMIT="$(ssh -i ~/.ssh/terbet_vps_key -p "$PORT" "${VPS_USER}@${VPS_HOST}" "git -C /opt/terbet rev-parse HEAD")"
+          echo "PREV_COMMIT=${PREV_COMMIT}" >> "$GITHUB_ENV"
+          ssh -i ~/.ssh/terbet_vps_key -p "$PORT" "${VPS_USER}@${VPS_HOST}" bash -s -- "$PREV_COMMIT" "$TARGET_SHA" <<'REMOTE'
+          set -euo pipefail
+          PREV_COMMIT="$1"
+          TARGET_SHA="$2"
+          APP_DIR="/opt/terbet"
+          SHORT_PREV="${PREV_COMMIT:0:8}"
+
+          mkdir -p "${APP_DIR}/backups" "${APP_DIR}/data"
+          if [[ -f "${APP_DIR}/data/worker.db" ]]; then
+            sqlite3 "${APP_DIR}/data/worker.db" ".backup '${APP_DIR}/backups/worker-${SHORT_PREV}.db'"
+          fi
+
+          git -C "$APP_DIR" fetch --all --prune
+          CHANGED="$(git -C "$APP_DIR" diff --name-only "$PREV_COMMIT" "$TARGET_SHA" || true)"
+          git -C "$APP_DIR" checkout --force "$TARGET_SHA"
+
+          if echo "$CHANGED" | grep -qE '^(worker/requirements\.txt|shared/terbet_risk_core/)'; then
+            (cd "${APP_DIR}/worker" && "${APP_DIR}/.venv/bin/pip" install -r requirements.txt --quiet)
+          fi
+
+          echo "TERBET_GIT_COMMIT=${TARGET_SHA}" > "${APP_DIR}/data/release.env"
+          sudo systemctl restart terbet-worker.service
+          REMOTE
+
+      - name: Verify Live Heartbeat & Commit Match
+        id: verify_step
+        if: env.SKIP_DEPLOY == 'false' && steps.deploy_step.outcome == 'success'
+        env:
+          TERBET_API_BASE_URL: ${{ secrets.TERBET_API_BASE_URL }}
+          TERBET_WORKER_API_TOKEN: ${{ secrets.TERBET_WORKER_API_TOKEN }}
+          TERBET_WORKER_ID: ${{ secrets.TERBET_WORKER_ID }}
+        run: |
+          python3 deploy/verify_deploy_health.py \
+            --api-base-url "$TERBET_API_BASE_URL" \
+            --worker-id "$TERBET_WORKER_ID" \
+            --expected-commit "${{ github.sha }}" \
+            --timeout 60
+
+      - name: Automatic Rollback on Failed Health Check
+        if: env.SKIP_DEPLOY == 'false' && steps.deploy_step.outcome == 'success' && steps.verify_step.outcome == 'failure'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT }}
+          PREV_COMMIT: ${{ env.PREV_COMMIT }}
+        run: |
+          PORT="${VPS_SSH_PORT:-22}"
+          echo "Health check failed — printing recent logs and rolling back to ${PREV_COMMIT}..."
+          ssh -i ~/.ssh/terbet_vps_key -p "$PORT" "${VPS_USER}@${VPS_HOST}" bash -s -- "$PREV_COMMIT" <<'REMOTE'
+          set -euo pipefail
+          PREV_COMMIT="$1"
+          APP_DIR="/opt/terbet"
+          sudo journalctl -u terbet-worker.service -n 40 --no-pager || true
+          git -C "$APP_DIR" checkout --force "$PREV_COMMIT"
+          echo "TERBET_GIT_COMMIT=${PREV_COMMIT}" > "${APP_DIR}/data/release.env"
+          sudo systemctl restart terbet-worker.service
+          REMOTE
+          exit 1
+
+      - name: Cleanup Ephemeral SSH Key
+        if: always()
+        run: rm -f ~/.ssh/terbet_vps_key ~/.ssh/known_hosts

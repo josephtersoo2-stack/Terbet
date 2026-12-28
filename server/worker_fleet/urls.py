@@ -6,6 +6,7 @@ from worker_fleet.views import (
     DashboardWorkerOverviewView,
     WorkerCommandAckView,
     WorkerConfigView,
+    WorkerHealthView,
     WorkerHeartbeatView,
     WorkerOutboxBatchView,
     WorkerPendingCommandsView,
@@ -16,6 +17,7 @@ from worker_fleet.views import (
 urlpatterns = [
     path("config/", WorkerConfigView.as_view(), name="worker-config"),
     path("heartbeat/", WorkerHeartbeatView.as_view(), name="worker-heartbeat"),
+    path("health/<str:worker_id>/", WorkerHealthView.as_view(), name="worker-health"),
     path("outbox/batch/", WorkerOutboxBatchView.as_view(), name="worker-outbox-batch"),
     path("commands/pending/", WorkerPendingCommandsView.as_view(), name="worker-commands-pending"),
     path("commands/ack/", WorkerCommandAckView.as_view(), name="worker-commands-ack"),

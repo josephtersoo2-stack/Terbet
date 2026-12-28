@@ -1,0 +1,31 @@
+[Unit]
+Description=TerBet 24/7 VPS Automation Worker
+Requires=terbet-xvfb.service
+After=network-online.target terbet-xvfb.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=terbet
+Group=terbet
+WorkingDirectory=/opt/terbet
+Environment=DISPLAY=:99
+Environment=PYTHONPATH=/opt/terbet
+Environment=APOSTATE_CACHE_DIR=/home/terbet/.cache/apostate
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/opt/terbet/.env
+EnvironmentFile=-/opt/terbet/data/release.env
+ExecStart=/opt/terbet/.venv/bin/python -m worker.main
+Restart=always
+RestartSec=10
+MemoryHigh=7G
+MemoryMax=9G
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
