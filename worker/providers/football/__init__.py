@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
-from worker.browsers.live_parsers import parse_football_super_hero_frame
-from worker.providers.base import BaseProviderAdapter, ProviderTabSpec, make_json_crash_parser
+from worker.browsers.live_parsers import (
+    make_spribe_aviator_parser,
+    parse_football_super_hero_frame,
+)
+from worker.providers.base import BaseProviderAdapter, ProviderTabSpec
 from worker.providers.drivers.spribe_aviator import make_football_aviator_driver
 from worker.providers.drivers.super_hero import SuperHeroDriver
 
 FOOTBALL_SUPER_HERO_PARSER = parse_football_super_hero_frame
-FOOTBALL_GAME2_PARSER = make_json_crash_parser(expected_provider="football")
+FOOTBALL_GAME2_PARSER = make_spribe_aviator_parser("football")
 
 
 def default_football_tabs(
     *,
     super_hero_url: str = "https://www.football.com/ng/games/super-hero",
-    game2_url: str | None = "https://www.football.com/ng/games/aviator",
+    game2_url: str | None = "https://www.football.com/ng/games/turbo-games/aviator",
     game2_name: str | None = None,
 ) -> tuple[ProviderTabSpec, ...]:
     resolved_g2 = game2_name if game2_name is not None else (

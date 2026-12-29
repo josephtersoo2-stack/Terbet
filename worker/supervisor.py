@@ -89,8 +89,13 @@ def _build_provider_tabs(
             game2_name=g2,
         )
     if provider == "football":
+        fb_g2_url = (
+            "https://www.football.com/ng/games/turbo-games/aviator"
+            if g2 == "aviator"
+            else (f"https://www.football.com/ng/games/{g2}" if g2 else None)
+        )
         return default_football_tabs(
-            game2_url=f"https://www.football.com/ng/games/{g2}" if g2 else None,
+            game2_url=fb_g2_url,
             game2_name=g2,
         )
     return default_ilotbet_tabs(

@@ -98,6 +98,84 @@ def test_parse_football_super_hero_real_text_and_gzip_frames():
     assert mock.crash_multiplier == Decimal("3.21")
 
 
+def _encode_sfs_val(val):
+    import struct
+    if val is None:
+        return b"\x00"
+    if isinstance(val, int):
+        return b"\x04" + struct.pack(">i", val)
+    if isinstance(val, float):
+        return b"\x07" + struct.pack(">d", val)
+    if isinstance(val, str):
+        raw = val.encode("utf-8")
+        return b"\x08" + struct.pack(">H", len(raw)) + raw
+    if isinstance(val, dict):
+        out = bytearray(b"\x12" + struct.pack(">H", len(val)))
+        for k, v in val.items():
+            kb = k.encode("utf-8")
+            out += struct.pack(">H", len(kb)) + kb + _encode_sfs_val(v)
+        return bytes(out)
+    raise TypeError(type(val))
+
+
+def _pack_sfs_packet(cmd: str, inner: dict, *, compress: bool = False) -> bytes:
+    import struct, zlib
+    body = _encode_sfs_val({"p": {"c": cmd, "p": inner}})
+    if compress:
+        comp = zlib.compress(body)
+        return b"\xa0" + struct.pack(">H", len(comp)) + comp
+    return b"\x80" + struct.pack(">H", len(body)) + body
+
+
+def test_parse_spribe_aviator_sfs_frames():
+    from worker.browsers.live_parsers import make_spribe_aviator_parser
+
+    parser = make_spribe_aviator_parser("football")
+
+    # Settled crash round (roundChartInfo) — uncompressed
+    settled_pkt = _pack_sfs_packet("roundChartInfo", {"code": 200, "maxMultiplier": 6.36, "roundId": 3902231})
+    ev = parser(settled_pkt)
+    assert ev is not None
+    assert ev.phase == "SETTLED"
+    assert ev.round_id == "3902231"
+    assert ev.crash_multiplier == Decimal("6.36")
+
+    # Zlib-compressed roundChartInfo
+    settled_zlib = _pack_sfs_packet("roundChartInfo", {"code": 200, "maxMultiplier": 1.05, "roundId": 3902232}, compress=True)
+    ev_z = parser(settled_zlib)
+    assert ev_z is not None
+    assert ev_z.phase == "SETTLED"
+    assert ev_z.round_id == "3902232"
+    assert ev_z.crash_multiplier == Decimal("1.05")
+
+    # BETTING_OPEN (changeState newStateId=1)
+    open_pkt = _pack_sfs_packet("changeState", {"newStateId": 1, "roundId": 3902233, "timeLeft": 5000})
+    ev_open = parser(open_pkt)
+    assert ev_open is not None
+    assert ev_open.phase == "BETTING_OPEN"
+    assert ev_open.round_id == "3902233"
+
+    # FLYING live tick (x)
+    x_pkt = _pack_sfs_packet("x", {"code": 200, "x": 1.42})
+    ev_x = parser(x_pkt)
+    assert ev_x is not None
+    assert ev_x.phase == "FLYING"
+    assert ev_x.raw is not None
+    assert ev_x.raw["live_multiplier"] == "1.42"
+
+    # HEARTBEAT (onlinePlayers)
+    hb_pkt = _pack_sfs_packet("onlinePlayers", {"code": 200, "onlinePlayers": 417})
+    ev_hb = parser(hb_pkt)
+    assert ev_hb is not None
+    assert ev_hb.phase == "HEARTBEAT"
+
+    # Mock JSON fallback preserved
+    mock = parser('{"provider":"football","round_id":"av-1","crash_multiplier":"2.88"}')
+    assert mock is not None
+    assert mock.phase == "SETTLED"
+    assert mock.crash_multiplier == Decimal("2.88")
+
+
 @pytest.mark.asyncio
 async def test_supervisor_launch_setup_start_and_stop_commands(tmp_path: Path):
     env_cfg = WorkerEnvConfig(

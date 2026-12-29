@@ -11,7 +11,9 @@ from decimal import Decimal, InvalidOperation
 import gzip
 import json
 import re
+import struct
 from typing import Any
+import zlib
 
 from worker.browsers.ws_sniffer import DecodedRoundEvent, parse_crash_multiplier
 
@@ -302,7 +304,219 @@ def parse_football_super_hero_frame(payload: str | bytes) -> DecodedRoundEvent |
     return _parse_json_mock_frame(text, expected_provider="football")
 
 
+def _decode_sfs_value(buf: bytes, pos: int) -> tuple[Any, int]:
+    """Decode one SmartFoxServer 2X (SFS2X) typed binary value strictly to Python primitives / Decimal strings."""
+    if pos >= len(buf):
+        raise ValueError("unexpected end of SFS2X buffer")
+    t = buf[pos]
+    pos += 1
+    if t == 0:  # NULL
+        return None, pos
+    if t == 1:  # BOOL
+        return bool(buf[pos]), pos + 1
+    if t == 2:  # BYTE
+        return struct.unpack_from(">b", buf, pos)[0], pos + 1
+    if t == 3:  # SHORT
+        return struct.unpack_from(">h", buf, pos)[0], pos + 2
+    if t == 4:  # INT
+        return struct.unpack_from(">i", buf, pos)[0], pos + 4
+    if t == 5:  # LONG
+        return struct.unpack_from(">q", buf, pos)[0], pos + 8
+    if t == 6:  # FLOAT (convert immediately to Decimal-ready 2dp string)
+        return f"{struct.unpack_from('>f', buf, pos)[0]:.2f}", pos + 4
+    if t == 7:  # DOUBLE (convert immediately to Decimal-ready 2dp string)
+        return f"{struct.unpack_from('>d', buf, pos)[0]:.2f}", pos + 8
+    if t == 8:  # UTF_STRING
+        n = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+        return buf[pos : pos + n].decode("utf-8", errors="replace"), pos + n
+    if t == 9:  # BOOL_ARRAY
+        n = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+        return [bool(b) for b in buf[pos : pos + n]], pos + n
+    if t == 10:  # BYTE_ARRAY
+        n = struct.unpack_from(">I", buf, pos)[0]
+        pos += 4
+        return buf[pos : pos + n], pos + n
+    if t == 11:  # SHORT_ARRAY
+        n = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+        return list(struct.unpack_from(f">{n}h", buf, pos)), pos + n * 2
+    if t == 12:  # INT_ARRAY
+        n = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+        return list(struct.unpack_from(f">{n}i", buf, pos)), pos + n * 4
+    if t == 13:  # LONG_ARRAY
+        n = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+        return list(struct.unpack_from(f">{n}q", buf, pos)), pos + n * 8
+    if t == 14:  # FLOAT_ARRAY
+        n = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+        vals = [f"{v:.2f}" for v in struct.unpack_from(f">{n}f", buf, pos)]
+        return vals, pos + n * 4
+    if t == 15:  # DOUBLE_ARRAY
+        n = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+        vals = [f"{v:.2f}" for v in struct.unpack_from(f">{n}d", buf, pos)]
+        return vals, pos + n * 8
+    if t == 16:  # UTF_STRING_ARRAY
+        n = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+        out = []
+        for _ in range(n):
+            sl = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+            out.append(buf[pos : pos + sl].decode("utf-8", errors="replace"))
+            pos += sl
+        return out, pos
+    if t == 17:  # SFS_ARRAY
+        n = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+        arr = []
+        for _ in range(n):
+            val, pos = _decode_sfs_value(buf, pos)
+            arr.append(val)
+        return arr, pos
+    if t == 18:  # SFS_OBJECT
+        n = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+        obj: dict[str, Any] = {}
+        for _ in range(n):
+            kl = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+            key = buf[pos : pos + kl].decode("utf-8", errors="replace")
+            pos += kl
+            val, pos = _decode_sfs_value(buf, pos)
+            obj[key] = val
+        return obj, pos
+    if t == 20:  # TEXT (32-bit length UTF string)
+        n = struct.unpack_from(">I", buf, pos)[0]
+        pos += 4
+        return buf[pos : pos + n].decode("utf-8", errors="replace"), pos + n
+    raise ValueError(f"unsupported SFS2X type tag {t}")
+
+
+def _decode_sfs_packet(payload: bytes) -> dict[str, Any] | None:
+    """Decode an SFS2X BlueBox WebSocket binary frame (uncompressed 0x80 or zlib 0xa0)."""
+    if len(payload) < 4:
+        return None
+    hdr = payload[0]
+    if not (hdr & 0x80):
+        return None
+    big_size = bool(hdr & 0x08)
+    compressed = bool(hdr & 0x20)
+    offset = 5 if big_size else 3
+    if len(payload) <= offset:
+        return None
+    raw_body = payload[offset:]
+    if compressed:
+        try:
+            body = zlib.decompress(raw_body)
+        except zlib.error:
+            return None
+    else:
+        body = raw_body
+    try:
+        obj, _ = _decode_sfs_value(body, 0)
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def parse_spribe_aviator_frame(
+    payload: str | bytes,
+    *,
+    expected_provider: str = "football",
+) -> DecodedRoundEvent | None:
+    """Parse live Spribe Aviator SFS2X BlueBox frames (Football.com & iLotBet) or mock JSON.
+
+    Verified live commands on wss://af-south-1-game9.spribegaming.com/BlueBox/websocket:
+      - roundChartInfo: {code: 200, maxMultiplier: '6.36', roundId: 3902231} -> SETTLED
+      - changeState:    {newStateId: 1, roundId: 3902232, timeLeft: 5000}    -> BETTING_OPEN
+      - changeState:    {newStateId: 2, roundId: 3902232}                    -> FLYING
+      - x:              {x: '1.07'}                                          -> FLYING tick
+      - init / onlinePlayers / updateCurrentBets / currentBetsInfo / PING_RESPONSE -> HEARTBEAT
+    """
+    if isinstance(payload, bytes):
+        pkt = _decode_sfs_packet(payload)
+        if pkt is not None:
+            outer = pkt.get("p")
+            if not isinstance(outer, dict):
+                return DecodedRoundEvent(round_id="", phase="HEARTBEAT", raw={"sfs": "ctrl"})
+            cmd = str(outer.get("c") or "")
+            body = outer.get("p")
+            if not isinstance(body, dict):
+                body = {}
+
+            if cmd == "roundChartInfo":
+                rid = body.get("roundId")
+                mult = parse_crash_multiplier(body.get("maxMultiplier") or body.get("crashX"))
+                if rid is not None and mult is not None:
+                    return DecodedRoundEvent(
+                        round_id=str(rid),
+                        crash_multiplier=mult,
+                        phase="SETTLED",
+                        raw={"sfs_cmd": "roundChartInfo"},
+                    )
+                return DecodedRoundEvent(round_id="", phase="HEARTBEAT", raw={"sfs_cmd": cmd})
+
+            if cmd == "changeState":
+                rid = str(body.get("roundId") or "")
+                state_id = body.get("newStateId")
+                if state_id == 1 and rid:
+                    return DecodedRoundEvent(
+                        round_id=rid,
+                        phase="BETTING_OPEN",
+                        raw={"sfs_cmd": "changeState", "state_id": 1},
+                    )
+                if state_id == 2:
+                    return DecodedRoundEvent(
+                        round_id=rid,
+                        phase="FLYING",
+                        raw={"sfs_cmd": "changeState", "state_id": 2},
+                    )
+                # Some Spribe deployments include crashX on state_id == 3
+                if state_id == 3 and rid and body.get("crashX") is not None:
+                    mult = parse_crash_multiplier(body.get("crashX"))
+                    if mult is not None:
+                        return DecodedRoundEvent(
+                            round_id=rid,
+                            crash_multiplier=mult,
+                            phase="SETTLED",
+                            raw={"sfs_cmd": "changeState", "state_id": 3},
+                        )
+                return DecodedRoundEvent(round_id=rid, phase="HEARTBEAT", raw={"sfs_cmd": cmd})
+
+            if cmd == "x":
+                live_x = body.get("x")
+                live_str = str(live_x) if live_x is not None else None
+                if live_str and _PIPE_MULT_RE.match(live_str):
+                    return DecodedRoundEvent(
+                        round_id="",
+                        phase="FLYING",
+                        raw={"sfs_cmd": "x", "live_multiplier": live_str},
+                    )
+                return DecodedRoundEvent(round_id="", phase="HEARTBEAT", raw={"sfs_cmd": "x"})
+
+            # Keep WS liveness fresh for init / bets / players / ping responses
+            return DecodedRoundEvent(round_id="", phase="HEARTBEAT", raw={"sfs_cmd": cmd})
+
+    return _parse_json_mock_frame(payload, expected_provider=expected_provider)
+
+
+def make_spribe_aviator_parser(expected_provider: str):
+    """Build a Spribe Aviator SFS2X parser bound to a specific provider ID."""
+
+    def _parse(payload: str | bytes) -> DecodedRoundEvent | None:
+        return parse_spribe_aviator_frame(payload, expected_provider=expected_provider)
+
+    return _parse
+
+
 __all__ = [
+    "make_spribe_aviator_parser",
     "parse_bcgame_crash_frame",
     "parse_football_super_hero_frame",
+    "parse_spribe_aviator_frame",
 ]
