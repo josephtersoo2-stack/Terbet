@@ -15,6 +15,8 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     stream=sys.stdout,
 )
+# Prevent ably-pubsub-server from logging full WebSocket URLs containing ?key=<ABLY_API_KEY>
+logging.getLogger("ably").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
