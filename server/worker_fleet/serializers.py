@@ -27,6 +27,7 @@ class WorkerAccountHeartbeatSerializer(serializers.Serializer):
     state = serializers.CharField(max_length=32, default="STARTING")
     tab1_ws_age_sec = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, allow_null=True)
     tab2_ws_age_sec = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, allow_null=True)
+    tab_telemetry_json = serializers.DictField(required=False, default=dict)
 
 
 class WorkerHeartbeatSerializer(serializers.Serializer):

@@ -41,6 +41,26 @@ export interface WorkerInstanceSummary {
   is_emergency_stopped: boolean;
 }
 
+export interface TabTelemetry {
+  game: string;
+  browser_running: boolean;
+  game_open: boolean;
+  ws_connected: boolean;
+  ws_frame_count: number;
+  ws_open_count: number;
+  ws_age_sec: string | null;
+  panel_ready: boolean;
+  panel_status: string;
+  panel_detail: string;
+  detected_currency: string;
+  rounds_captured: number;
+  last_round_id: string | null;
+  last_multiplier: string | null;
+  last_feed_at: string | null;
+  current_url: string;
+  state: string;
+}
+
 export interface WorkerAccountSummary {
   worker_id: string;
   provider: string;
@@ -55,6 +75,7 @@ export interface WorkerAccountSummary {
   state: string;
   tab1_ws_age_sec: string | null;
   tab2_ws_age_sec: string | null;
+  tab_telemetry_json?: Record<string, TabTelemetry>;
   updated_at: string;
 }
 
@@ -105,7 +126,93 @@ export type WorkerCommandType =
   | 'CAPTURE_SNAPSHOT'
   | 'SET_MODE'
   | 'RESUME'
-  | 'CONFIG_UPDATED';
+  | 'CONFIG_UPDATED'
+  | 'LAUNCH_BROWSERS'
+  | 'STOP_PROVIDER'
+  | 'SETUP_PANELS'
+  | 'START_WORKING';
+
+export interface WorkerFeedSummary {
+  provider: string;
+  game: string;
+  total_rounds: number;
+  latest_round_id: string | null;
+  latest_multiplier: string | null;
+  last_seen_at: string | null;
+}
+
+export interface WorkerFeedRound {
+  id: number;
+  provider: string;
+  game: string;
+  round_id: string;
+  crash_multiplier: string;
+  source_ts: string;
+  receive_ts: string;
+  data_source: string;
+  validity_status: string;
+  created_at: string;
+}
+
+export interface WorkerFeedsResponse {
+  server_time: string;
+  total_matching: number;
+  limit: number;
+  summary: WorkerFeedSummary[];
+  rounds: WorkerFeedRound[];
+}
+
+export interface WorkerFeedFilters {
+  provider?: string;
+  game?: string;
+  date_from?: string;
+  date_to?: string;
+  limit?: number;
+}
+
+function buildFeedQueryString(filters: WorkerFeedFilters): string {
+  const params = new URLSearchParams();
+  if (filters.provider) params.set('provider', filters.provider);
+  if (filters.game) params.set('game', filters.game);
+  if (filters.date_from) params.set('date_from', filters.date_from);
+  if (filters.date_to) params.set('date_to', filters.date_to);
+  if (filters.limit) params.set('limit', String(filters.limit));
+  return params.toString();
+}
+
+export function fetchWorkerFeeds(filters: WorkerFeedFilters = {}): Promise<WorkerFeedsResponse> {
+  const qs = buildFeedQueryString(filters);
+  return apiRequest<WorkerFeedsResponse>(`/worker/dashboard/feeds/${qs ? `?${qs}` : ''}`);
+}
+
+export async function downloadWorkerFeedsExport(
+  exportFormat: 'csv' | 'json',
+  filters: WorkerFeedFilters = {}
+): Promise<string> {
+  const params = new URLSearchParams(buildFeedQueryString(filters));
+  params.set('export_format', exportFormat);
+  const token = getAccessToken();
+  const url = `${API_BASE_URL}/worker/dashboard/feeds/export/?${params.toString()}`;
+  const res = await fetch(url, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) {
+    throw new Error(`Export failed (${res.status})`);
+  }
+  const cd = res.headers.get('Content-Disposition') || '';
+  const match = cd.match(/filename="([^"]+)"/i);
+  const filename = match ? match[1] : `terbet_feeds.${exportFormat}`;
+  const blob = await res.blob();
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
+  return filename;
+}
 
 export function fetchWorkerDashboardOverview(): Promise<WorkerDashboardOverview> {
   return apiRequest<WorkerDashboardOverview>('/worker/dashboard/overview/');

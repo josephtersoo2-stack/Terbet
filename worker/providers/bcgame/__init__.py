@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from worker.browsers.live_parsers import parse_bcgame_crash_frame
 from worker.providers.base import BaseProviderAdapter, ProviderTabSpec, make_json_crash_parser
 from worker.providers.drivers.bcgame_crash import BcGameCrashDriver
 
-BCGAME_CRASH_PARSER = make_json_crash_parser(expected_provider="bcgame")
+BCGAME_CRASH_PARSER = parse_bcgame_crash_frame
 BCGAME_GAME2_PARSER = make_json_crash_parser(expected_provider="bcgame")
 
 

@@ -489,6 +489,7 @@ class WorkerAccountState(models.Model):
     state = models.CharField(max_length=32, default="STARTING")
     tab1_ws_age_sec = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     tab2_ws_age_sec = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    tab_telemetry_json = models.JSONField(default=dict, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

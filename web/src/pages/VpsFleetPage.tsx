@@ -4,17 +4,21 @@ import {
   Activity,
   Camera,
   Cpu,
+  Database,
   HardDrive,
   LogIn,
   OctagonAlert,
   PauseCircle,
+  Play,
   PlayCircle,
+  Power,
   RefreshCw,
   Server,
   ShieldAlert,
   SlidersHorizontal,
   Wifi,
   WifiOff,
+  Wrench,
   X,
 } from 'lucide-react';
 
@@ -22,10 +26,12 @@ import {
   fetchAuthorizedSnapshotBlobUrl,
   fetchWorkerDashboardOverview,
   sendWorkerDashboardCommand,
+  type TabTelemetry,
   type WorkerAccountSummary,
   type WorkerCommandType,
   type WorkerSnapshotMeta,
 } from '../api/workerFleet';
+import { OddsFeedsPanel } from '../components/OddsFeedsPanel';
 import { ProviderLoginModal } from '../components/ProviderLoginModal';
 import { VpsFleetSettingsPanel } from '../components/VpsFleetSettingsPanel';
 import { useAblyWorkerFleet } from '../hooks/useAblyWorkerFleet';
@@ -119,11 +125,17 @@ function SnapshotThumb({
 
 export function VpsFleetPage() {
   const queryClient = useQueryClient();
-  const [activeTab, setActiveTab] = useState<'monitor' | 'settings'>('monitor');
+  const [activeTab, setActiveTab] = useState<'monitor' | 'feeds' | 'settings'>('monitor');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [preview, setPreview] = useState<{ meta: WorkerSnapshotMeta; url: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [loginProvider, setLoginProvider] = useState<string | null>(null);
+  const [selectedProviders, setSelectedProviders] = useState<Record<string, { selected: boolean; game_1: string; game_2: string }>>({
+    bcgame: { selected: true, game_1: 'crash', game_2: '' },
+    football: { selected: true, game_1: 'super_hero', game_2: 'aviator' },
+    ilotbet: { selected: false, game_1: 'best_aviator', game_2: 'aviator' },
+  });
+  const [selectionSeeded, setSelectionSeeded] = useState(false);
 
   const { relayMode, presentWorkers, liveTicks, lastAck, clearLastAck } = useAblyWorkerFleet(true);
 
@@ -132,6 +144,20 @@ export function VpsFleetPage() {
     queryFn: fetchWorkerDashboardOverview,
     refetchInterval: relayMode === 'connected' ? 15_000 : 4_000,
   });
+
+  useEffect(() => {
+    if (selectionSeeded || !data?.policy?.providers.length) return;
+    const next: Record<string, { selected: boolean; game_1: string; game_2: string }> = {};
+    for (const p of data.policy.providers) {
+      next[p.provider] = {
+        selected: p.enabled,
+        game_1: p.game_1 || '',
+        game_2: p.game_2 || '',
+      };
+    }
+    setSelectedProviders((prev) => ({ ...prev, ...next }));
+    setSelectionSeeded(true);
+  }, [data?.policy?.providers, selectionSeeded]);
 
   const commandMutation = useMutation({
     mutationFn: sendWorkerDashboardCommand,
@@ -173,15 +199,30 @@ export function VpsFleetPage() {
     accountsByProvider.set(acc.provider, acc);
   }
 
+  const handleLaunchSelected = () => {
+    const targets = Object.entries(selectedProviders)
+      .filter(([, cfg]) => cfg.selected)
+      .map(([provider, cfg]) => ({
+        provider,
+        game_1: cfg.game_1,
+        game_2: cfg.game_2,
+      }));
+    if (targets.length === 0) {
+      setToast('Select at least one provider before starting browsers.');
+      return;
+    }
+    dispatch('LAUNCH_BROWSERS', { providers: targets, stop_unselected: false });
+  };
+
   return (
     <div className="space-y-6">
       {/* Top Mobile-Friendly View Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex rounded-xl border border-slate-800 bg-surface p-1">
+        <div className="inline-flex flex-wrap rounded-xl border border-slate-800 bg-surface p-1">
           <button
             type="button"
             onClick={() => setActiveTab('monitor')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition ${
               activeTab === 'monitor'
                 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
                 : 'text-slate-400 hover:text-white border border-transparent'
@@ -192,8 +233,20 @@ export function VpsFleetPage() {
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('feeds')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition ${
+              activeTab === 'feeds'
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                : 'text-slate-400 hover:text-white border border-transparent'
+            }`}
+          >
+            <Database className="h-3.5 w-3.5" />
+            Odds Feeds
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('settings')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition ${
               activeTab === 'settings'
                 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
                 : 'text-slate-400 hover:text-white border border-transparent'
@@ -207,6 +260,8 @@ export function VpsFleetPage() {
 
       {activeTab === 'settings' ? (
         <VpsFleetSettingsPanel />
+      ) : activeTab === 'feeds' ? (
+        <OddsFeedsPanel />
       ) : (
         <>
           {!isLoading && !policy && (
@@ -431,7 +486,111 @@ export function VpsFleetPage() {
         </button>
       </div>
 
-      {/* 6-Tab Live Grid (3 provider cards x 2 game chips) */}
+      {/* Step-by-Step Admin Browser & Panel Workflow (No Terminal Needed) */}
+      <div className="rounded-2xl border border-emerald-500/30 bg-surface p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold text-white">Browser Launch &amp; Panel Setup Workflow</h2>
+            <p className="text-[11px] text-slate-400">
+              1) Select providers &amp; games and launch in background (odds stream &amp; save to DB immediately) → 2) Setup &amp; verify panels with your config → 3) Start working.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('feeds')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-sky-300 hover:bg-sky-500/25"
+          >
+            <Database className="h-3.5 w-3.5" />
+            View &amp; Export Odds Feeds
+          </button>
+        </div>
+
+        <div className="grid gap-3 md:grid-cols-3">
+          {(['bcgame', 'football', 'ilotbet'] as const).map((pid) => {
+            const sel = selectedProviders[pid] ?? { selected: false, game_1: '', game_2: '' };
+            return (
+              <div
+                key={pid}
+                className={`rounded-xl border p-3 transition ${
+                  sel.selected
+                    ? 'border-emerald-500/50 bg-emerald-950/20'
+                    : 'border-slate-800 bg-obsidian/50'
+                }`}
+              >
+                <label className="flex items-center justify-between gap-2 text-xs font-bold uppercase text-white cursor-pointer">
+                  <span className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={sel.selected}
+                      onChange={(e) =>
+                        setSelectedProviders((prev) => ({
+                          ...prev,
+                          [pid]: { ...sel, selected: e.target.checked },
+                        }))
+                      }
+                      className="h-4 w-4 rounded border-slate-600 bg-obsidian text-emerald-500 focus:ring-emerald-500"
+                    />
+                    {pid}
+                  </span>
+                  <span className="text-[10px] font-mono font-normal text-slate-400">
+                    {sel.game_2 ? '2 tabs' : '1 tab'}
+                  </span>
+                </label>
+                <div className="mt-2 flex flex-wrap gap-1.5 font-mono text-[10px]">
+                  {sel.game_1 && (
+                    <span className="rounded border border-slate-700 bg-obsidian px-2 py-0.5 text-emerald-300">
+                      {sel.game_1}
+                    </span>
+                  )}
+                  {sel.game_2 && (
+                    <span className="rounded border border-slate-700 bg-obsidian px-2 py-0.5 text-sky-300">
+                      {sel.game_2}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            disabled={!workerId || commandMutation.isPending}
+            onClick={handleLaunchSelected}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
+          >
+            <Play className="h-3.5 w-3.5" />
+            1. Start Selected Browsers
+          </button>
+          <button
+            type="button"
+            disabled={!workerId || commandMutation.isPending}
+            onClick={() => dispatch('SETUP_PANELS', { sync_config: true })}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/15 px-3.5 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-40"
+          >
+            <Wrench className="h-3.5 w-3.5" />
+            2. Setup Panels &amp; Verify
+          </button>
+          <button
+            type="button"
+            disabled={!workerId || commandMutation.isPending}
+            onClick={() =>
+              dispatch(
+                'START_WORKING',
+                { manual_resume_approved: true },
+                'Start working with your current active policy & provider modes?'
+              )
+            }
+            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/50 bg-emerald-500/20 px-3.5 py-2 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/30 disabled:opacity-40"
+          >
+            <PlayCircle className="h-3.5 w-3.5" />
+            3. Start Working
+          </button>
+        </div>
+      </div>
+
+      {/* Live Provider Cards & Per-Tab Status */}
       {isLoading ? (
         <div className="rounded-2xl border border-slate-800 bg-surface p-8 text-center text-sm text-slate-400">
           Loading VPS fleet telemetry...
@@ -448,32 +607,44 @@ export function VpsFleetPage() {
             const g2 = (acc ? acc.tab2_game : provCfg?.game_2 ?? '').trim();
             const tick1 = g1 ? liveTicks[`${providerId}:${g1}`] : undefined;
             const tick2 = g2 ? liveTicks[`${providerId}:${g2}`] : undefined;
+            const tel1: TabTelemetry | undefined = g1 ? acc?.tab_telemetry_json?.[g1] : undefined;
+            const tel2: TabTelemetry | undefined = g2 ? acc?.tab_telemetry_json?.[g2] : undefined;
             const tabs = [
               ...(g1
-                ? [{ game: g1, wsAge: tick1?.ws_age_sec ?? acc?.tab1_ws_age_sec, mult: tick1?.crash_multiplier, state: tick1?.state ?? acc?.state ?? 'STARTING' }]
+                ? [{ game: g1, wsAge: tick1?.ws_age_sec ?? acc?.tab1_ws_age_sec, mult: tick1?.crash_multiplier ?? tel1?.last_multiplier ?? undefined, state: tick1?.state ?? tel1?.state ?? acc?.state ?? 'STARTING', tel: tel1 }]
                 : []),
               ...(g2
-                ? [{ game: g2, wsAge: tick2?.ws_age_sec ?? acc?.tab2_ws_age_sec, mult: tick2?.crash_multiplier, state: tick2?.state ?? acc?.state ?? 'STARTING' }]
+                ? [{ game: g2, wsAge: tick2?.ws_age_sec ?? acc?.tab2_ws_age_sec, mult: tick2?.crash_multiplier ?? tel2?.last_multiplier ?? undefined, state: tick2?.state ?? tel2?.state ?? acc?.state ?? 'STARTING', tel: tel2 }]
                 : []),
             ];
             const needsLogin =
               acc?.auth_ok === false ||
               acc?.state === 'AUTH_REQUIRED' ||
               acc?.state === 'LOGIN_REQUIRED';
+            const anyRunning = tabs.some((t) => t.tel?.browser_running);
             return (
               <div key={providerId} className="rounded-2xl border border-slate-800 bg-surface p-4 space-y-3">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
-                    <h2 className="text-sm font-bold uppercase tracking-wide text-white">{providerId}</h2>
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-sm font-bold uppercase tracking-wide text-white">{providerId}</h2>
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${modeBadgeClass(
+                          acc?.mode || 'OBSERVE_ONLY'
+                        )}`}
+                      >
+                        {acc?.mode || 'OBSERVE_ONLY'}
+                      </span>
+                    </div>
                     <div className="text-[11px] font-mono text-slate-400">
                       proxy: {acc?.proxy_exit_ip || '—'} • auth: {acc?.auth_ok === false ? 'REQUIRED' : 'OK'}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => setLoginProvider(providerId)}
-                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[10px] font-semibold transition ${
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold transition ${
                         needsLogin
                           ? 'border-amber-400/70 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
                           : 'border-slate-700 bg-obsidian text-slate-200 hover:bg-slate-800'
@@ -482,13 +653,45 @@ export function VpsFleetPage() {
                       <LogIn className="h-3 w-3" />
                       Log In
                     </button>
-                    <span
-                      className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${modeBadgeClass(
-                        acc?.mode || 'OBSERVE_ONLY'
-                      )}`}
+                    <button
+                      type="button"
+                      disabled={!workerId || commandMutation.isPending}
+                      onClick={() =>
+                        dispatch('SETUP_PANELS', { provider: providerId, sync_config: true })
+                      }
+                      title={`Setup panels for ${providerId}`}
+                      className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
                     >
-                      {acc?.mode || 'OBSERVE_ONLY'}
-                    </span>
+                      <Wrench className="h-3 w-3" />
+                      Setup
+                    </button>
+                    {anyRunning ? (
+                      <button
+                        type="button"
+                        disabled={!workerId || commandMutation.isPending}
+                        onClick={() => dispatch('STOP_PROVIDER', { provider: providerId })}
+                        title={`Stop ${providerId} browser`}
+                        className="inline-flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/10 px-2 py-1 text-[10px] font-semibold text-red-300 hover:bg-red-500/20 disabled:opacity-40"
+                      >
+                        <Power className="h-3 w-3" />
+                        Stop
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!workerId || commandMutation.isPending}
+                        onClick={() =>
+                          dispatch('LAUNCH_BROWSERS', {
+                            providers: [{ provider: providerId, game_1: g1, game_2: g2 }],
+                          })
+                        }
+                        title={`Start ${providerId} browser`}
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[10px] font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40"
+                      >
+                        <Play className="h-3 w-3" />
+                        Start
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -510,33 +713,69 @@ export function VpsFleetPage() {
                 </div>
 
                 <div className="space-y-2">
-                  {tabs.map((t) => (
-                    <div
-                      key={t.game}
-                      className="flex items-center justify-between rounded-xl border border-slate-800/90 bg-obsidian/50 px-3 py-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate font-semibold text-slate-200">{t.game}</div>
-                        <div className="font-mono text-[11px] text-slate-400">
-                          {t.mult ? `${t.mult}x` : '—'} • {t.wsAge ? `${t.wsAge}s ago` : 'no frame'}
+                  {tabs.map((t) => {
+                    const tel = t.tel;
+                    const wsOk = Boolean(tel?.ws_connected || (t.wsAge && Number.parseFloat(t.wsAge) < 30));
+                    return (
+                      <div
+                        key={t.game}
+                        className="rounded-xl border border-slate-800/90 bg-obsidian/50 px-3 py-2.5 text-xs space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="truncate font-semibold text-slate-200">{t.game}</div>
+                            <div className="font-mono text-[11px] text-slate-400">
+                              {t.mult ? `${t.mult}x` : '—'} • {t.wsAge ? `${t.wsAge}s ago` : 'no frame'}
+                              {tel ? ` • ${tel.rounds_captured} saved` : ''}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${stateBadgeClass(t.state)}`}>
+                              {t.state}
+                            </span>
+                            <button
+                              type="button"
+                              title={`Pause ${providerId}/${t.game}`}
+                              disabled={!workerId || commandMutation.isPending}
+                              onClick={() => dispatch('PAUSE_SINGLE_TAB', { provider: providerId, game: t.game })}
+                              className="rounded-lg border border-slate-700 p-1 text-slate-400 hover:bg-slate-800 hover:text-amber-300 disabled:opacity-40"
+                            >
+                              <PauseCircle className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         </div>
+
+                        {tel && (
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap gap-1 font-mono text-[9px]">
+                              <span className={`rounded border px-1.5 py-0.5 ${tel.browser_running ? 'border-emerald-500/40 text-emerald-300' : 'border-slate-700 text-slate-500'}`}>
+                                BRW:{tel.browser_running ? 'ON' : 'OFF'}
+                              </span>
+                              <span className={`rounded border px-1.5 py-0.5 ${tel.game_open ? 'border-emerald-500/40 text-emerald-300' : 'border-slate-700 text-slate-500'}`}>
+                                GAME:{tel.game_open ? 'OPEN' : 'NO'}
+                              </span>
+                              <span className={`rounded border px-1.5 py-0.5 ${wsOk ? 'border-emerald-500/40 text-emerald-300' : 'border-amber-500/40 text-amber-300'}`}>
+                                WS:{tel.ws_frame_count}f
+                              </span>
+                              <span className={`rounded border px-1.5 py-0.5 ${tel.panel_ready ? 'border-emerald-500/40 text-emerald-300' : 'border-amber-500/40 text-amber-300'}`}>
+                                PNL:{tel.panel_status}
+                              </span>
+                              {tel.detected_currency && (
+                                <span className="rounded border border-sky-500/40 px-1.5 py-0.5 text-sky-300">
+                                  {tel.detected_currency}
+                                </span>
+                              )}
+                            </div>
+                            {tel.panel_detail && (
+                              <div className="truncate text-[10px] text-slate-500" title={tel.panel_detail}>
+                                {tel.panel_detail}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      <div className="flex items-center gap-2">
-                        <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${stateBadgeClass(t.state)}`}>
-                          {t.state}
-                        </span>
-                        <button
-                          type="button"
-                          title={`Pause ${providerId}/${t.game}`}
-                          disabled={!workerId || commandMutation.isPending}
-                          onClick={() => dispatch('PAUSE_SINGLE_TAB', { provider: providerId, game: t.game })}
-                          className="rounded-lg border border-slate-700 p-1 text-slate-400 hover:bg-slate-800 hover:text-amber-300 disabled:opacity-40"
-                        >
-                          <PauseCircle className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             );
