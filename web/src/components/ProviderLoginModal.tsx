@@ -1,11 +1,19 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardPaste,
   CornerDownLeft,
   Delete,
+  Hand,
+  Keyboard,
   Loader2,
+  Maximize2,
+  Minimize2,
+  MousePointerClick,
   RefreshCw,
+  Scan,
   ShieldAlert,
   X,
 } from 'lucide-react';
@@ -28,11 +36,24 @@ type ModalPhase =
   | 'CONFLICT'
   | 'ERROR';
 
+type ViewMode = 'fit' | 'pan' | 'click';
+
 function formatCountdown(msRemaining: number): string {
   const sec = Math.max(0, Math.ceil(msRemaining / 1000));
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function charToKeysym(ch: string): number {
+  const code = ch.codePointAt(0);
+  if (code === undefined) return 0;
+  if (ch === '\n' || ch === '\r') return 0xff0d;
+  if (ch === '\t') return 0xff09;
+  if (code >= 0x20 && code <= 0x7e) return code;
+  if (code >= 0xa0 && code <= 0xff) return code;
+  // X11 Unicode keysym convention
+  return 0x01000000 | code;
 }
 
 export function ProviderLoginModal({
@@ -58,6 +79,36 @@ export function ProviderLoginModal({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [pasteText, setPasteText] = useState('');
   const [conflictDetail, setConflictDetail] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<ViewMode>('fit');
+  const viewModeRef = useRef<ViewMode>('fit');
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const applyViewMode = useCallback((rfb: RFBType | null, mode: ViewMode) => {
+    if (!rfb) return;
+    if (mode === 'fit') {
+      rfb.scaleViewport = true;
+      rfb.clipViewport = false;
+      rfb.dragViewport = false;
+    } else if (mode === 'pan') {
+      rfb.scaleViewport = false;
+      rfb.clipViewport = true;
+      rfb.dragViewport = true;
+    } else {
+      rfb.scaleViewport = false;
+      rfb.clipViewport = false;
+      rfb.dragViewport = false;
+    }
+  }, []);
+
+  const handleSetViewMode = useCallback(
+    (mode: ViewMode) => {
+      viewModeRef.current = mode;
+      setViewMode(mode);
+      applyViewMode(rfbRef.current, mode);
+    },
+    [applyViewMode]
+  );
 
   const disconnectRfb = useCallback(() => {
     const rfb = rfbRef.current;
@@ -82,13 +133,15 @@ export function ProviderLoginModal({
         const RFB = mod.default;
         if (!containerRef.current || closedRef.current) return;
         const rfb = new RFB(containerRef.current, wsUrl);
-        rfb.scaleViewport = true;
         rfb.resizeSession = false;
+        rfb.qualityLevel = 5;
+        rfb.compressionLevel = 5;
+        applyViewMode(rfb, viewModeRef.current);
 
         rfb.addEventListener('connect', () => {
           if (closedRef.current) return;
           setPhase('CONNECTED');
-          setMessage('Live browser ready. Complete login, 2FA, or CAPTCHA.');
+          setMessage('Live browser ready. Use Pan for zoomed tap control, or rotate sideways for full width.');
         });
         rfb.addEventListener('disconnect', (evt: Event) => {
           if (closedRef.current) return;
@@ -112,7 +165,7 @@ export function ProviderLoginModal({
         setMessage(err instanceof Error ? err.message : 'Failed to initialize noVNC client.');
       }
     },
-    [disconnectRfb]
+    [applyViewMode, disconnectRfb]
   );
 
   const beginSession = useCallback(
@@ -135,7 +188,6 @@ export function ProviderLoginModal({
         setPhase('STARTING');
         setMessage('Waiting for VPS worker to launch Chromium login display...');
 
-        // Poll status until READY (or terminal failure/expiry)
         const deadline = Date.now() + 90_000;
         while (!closedRef.current && Date.now() < deadline) {
           const statusRes = await fetchLoginSessionStatus(provider);
@@ -182,6 +234,9 @@ export function ProviderLoginModal({
     closedRef.current = true;
     setPhase('CLOSING');
     setMessage('Saving cookies and resuming worker browser...');
+    if (document.fullscreenElement) {
+      await document.exitFullscreen().catch(() => {});
+    }
     disconnectRfb();
     wsUrlRef.current = null;
     try {
@@ -203,7 +258,11 @@ export function ProviderLoginModal({
     }
     void beginSession(false);
 
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+
     return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
       closedRef.current = true;
       disconnectRfb();
       wsUrlRef.current = null;
@@ -216,11 +275,18 @@ export function ProviderLoginModal({
     return () => window.clearInterval(id);
   }, [expiresAtMs]);
 
-  const handleSendClipboard = () => {
-    if (!pasteText || !rfbRef.current) return;
-    rfbRef.current.clipboardPasteFrom(pasteText);
-    rfbRef.current.focus();
-    setPasteText('');
+  const toggleFullscreen = async () => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else if (dlg.requestFullscreen) {
+        await dlg.requestFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen denial on browsers without support
+    }
   };
 
   const handleQuickKey = (keysym: number, code: string) => {
@@ -228,6 +294,39 @@ export function ProviderLoginModal({
     rfbRef.current.sendKey(keysym, code, true);
     rfbRef.current.sendKey(keysym, code, false);
     rfbRef.current.focus();
+  };
+
+  const handleCtrlKey = (keysym: number, code: string) => {
+    if (!rfbRef.current) return;
+    rfbRef.current.sendKey(0xffe3, 'ControlLeft', true);
+    rfbRef.current.sendKey(keysym, code, true);
+    rfbRef.current.sendKey(keysym, code, false);
+    rfbRef.current.sendKey(0xffe3, 'ControlLeft', false);
+    rfbRef.current.focus();
+  };
+
+  const handlePasteAndInsert = () => {
+    if (!pasteText || !rfbRef.current) return;
+    rfbRef.current.clipboardPasteFrom(pasteText);
+    // Give X11 clipboard a tick to propagate, then press Ctrl+V into the focused field
+    window.setTimeout(() => {
+      handleCtrlKey(0x0076, 'KeyV');
+    }, 80);
+    setPasteText('');
+  };
+
+  const handleDirectType = () => {
+    const rfb = rfbRef.current;
+    if (!pasteText || !rfb) return;
+    for (const ch of pasteText) {
+      const sym = charToKeysym(ch);
+      if (sym) {
+        rfb.sendKey(sym, '', true);
+        rfb.sendKey(sym, '', false);
+      }
+    }
+    rfb.focus();
+    setPasteText('');
   };
 
   const remainingMs = expiresAtMs ? expiresAtMs - nowMs : null;
@@ -240,52 +339,58 @@ export function ProviderLoginModal({
         e.preventDefault();
         void handleDoneAndClose();
       }}
-      className="m-auto h-[94dvh] w-[96vw] max-w-5xl overflow-hidden rounded-2xl border border-slate-700 bg-obsidian p-0 text-slate-100 shadow-2xl open:flex open:flex-col"
+      className="m-auto h-[100dvh] w-screen max-w-none overflow-hidden rounded-none border-0 bg-black p-0 text-slate-100 shadow-2xl open:flex open:flex-col sm:h-[96dvh] sm:w-[98vw] sm:max-w-[1440px] sm:rounded-2xl sm:border sm:border-slate-700"
     >
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-surface px-4 py-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <h1 id={titleId} className="text-sm font-bold uppercase tracking-wide text-white">
-            {provider} Live Login
-          </h1>
+      {/* Compact single-row header */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800 bg-surface px-2.5 py-2 sm:px-4">
+        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
           <span
-            role="status"
-            aria-live="polite"
-            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+            title={phase}
+            className={`h-2.5 w-2.5 shrink-0 rounded-full ${
               phase === 'CONNECTED'
-                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                ? 'bg-emerald-400'
                 : phase === 'ERROR' || phase === 'CONFLICT'
-                  ? 'border-red-500/40 bg-red-500/15 text-red-300'
-                  : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                  ? 'bg-red-400'
+                  : 'animate-pulse bg-amber-400'
             }`}
-          >
-            {phase}
-          </span>
+          />
+          <h1 id={titleId} className="truncate text-xs font-bold uppercase tracking-wide text-white sm:text-sm">
+            {provider}
+          </h1>
           {remainingMs !== null && (
-            <span className="rounded-full border border-slate-700 bg-obsidian px-2 py-0.5 font-mono text-[10px] text-slate-300">
+            <span className="rounded border border-slate-700 bg-obsidian px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
               {formatCountdown(remainingMs)}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
           {wsUrlRef.current && (phase === 'DISCONNECTED' || phase === 'ERROR') && (
             <button
               type="button"
               onClick={() => wsUrlRef.current && void connectRfb(wsUrlRef.current)}
-              className="inline-flex items-center gap-1 rounded-xl border border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-800"
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              Reconnect
+              <span className="hidden sm:inline">Reconnect</span>
             </button>
           )}
           <button
             type="button"
+            aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+            title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+            onClick={() => void toggleFullscreen()}
+            className="rounded-lg border border-slate-700 p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+          >
+            {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+          </button>
+          <button
+            type="button"
             onClick={() => void handleDoneAndClose()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500 sm:px-3 sm:text-xs"
           >
             <CheckCircle2 className="h-3.5 w-3.5" />
-            Done — Save &amp; Resume
+            <span>Save &amp; Resume</span>
           </button>
           <button
             type="button"
@@ -298,17 +403,15 @@ export function ProviderLoginModal({
         </div>
       </div>
 
-      {/* Status strip */}
-      <div className="border-b border-slate-800/80 bg-obsidian/90 px-4 py-1.5 text-[11px] text-slate-300">
-        {message}
-      </div>
-
-      {/* Viewport */}
-      <div className="relative flex-1 overflow-auto bg-black">
-        <div ref={containerRef} className="h-full w-full" />
+      {/* Main full-bleed VNC viewport */}
+      <div className="relative min-h-0 flex-1 overflow-auto bg-[#111827] touch-auto">
+        <div
+          ref={containerRef}
+          className={`h-full w-full ${viewMode === 'pan' ? 'cursor-grab active:cursor-grabbing' : ''}`}
+        />
 
         {phase !== 'CONNECTED' && (
-          <div className="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-3 bg-obsidian/90 p-6 text-center">
+          <div className="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-3 bg-obsidian/92 p-6 text-center">
             {phase === 'CONFLICT' ? (
               <>
                 <ShieldAlert className="h-8 w-8 text-amber-400" />
@@ -353,62 +456,169 @@ export function ProviderLoginModal({
         )}
       </div>
 
-      {/* Mobile-friendly Clipboard & Quick Keys Toolbar */}
-      <div className="flex flex-col gap-2 border-t border-slate-800 bg-surface px-4 py-3 sm:flex-row sm:items-center">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <label htmlFor={pasteInputId} className="sr-only">
-            Paste password or OTP to send to remote clipboard
-          </label>
-          <input
-            id={pasteInputId}
-            type="text"
-            autoComplete="off"
-            autoCorrect="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            placeholder="Paste password / SMS OTP..."
-            value={pasteText}
-            onChange={(e) => setPasteText(e.target.value)}
-            className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-obsidian px-3 py-2 text-xs text-white outline-none focus:border-emerald-500"
-          />
-          <button
-            type="button"
-            disabled={!pasteText || phase !== 'CONNECTED'}
-            onClick={handleSendClipboard}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-950/40 px-3 py-2 text-xs font-semibold text-sky-200 hover:bg-sky-900/50 disabled:opacity-40"
-          >
-            <ClipboardPaste className="h-3.5 w-3.5" />
-            Send to Clipboard
-          </button>
-        </div>
+      {/* Compact mobile control bar (Fit / Pan / Click + expandable Paste/Type & Keys) */}
+      <div className="shrink-0 border-t border-slate-800 bg-surface">
+        {toolsOpen && (
+          <div className="space-y-2 border-b border-slate-800/80 px-2.5 py-2.5 sm:px-4">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <label htmlFor={pasteInputId} className="sr-only">
+                Type or paste text, password, or SMS OTP into remote browser
+              </label>
+              <input
+                id={pasteInputId}
+                type="text"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                placeholder="Type or paste email / password / OTP..."
+                value={pasteText}
+                onChange={(e) => setPasteText(e.target.value)}
+                className="min-w-[160px] flex-1 rounded-lg border border-slate-700 bg-obsidian px-2.5 py-1.5 text-xs text-white outline-none focus:border-emerald-500"
+              />
+              <button
+                type="button"
+                disabled={!pasteText || phase !== 'CONNECTED'}
+                onClick={handleDirectType}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-emerald-600/90 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+              >
+                <Keyboard className="h-3.5 w-3.5" />
+                Type
+              </button>
+              <button
+                type="button"
+                disabled={!pasteText || phase !== 'CONNECTED'}
+                onClick={handlePasteAndInsert}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-950/40 px-2.5 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-900/50 disabled:opacity-40"
+              >
+                <ClipboardPaste className="h-3.5 w-3.5" />
+                Paste
+              </button>
+            </div>
 
-        <div className="flex items-center justify-end gap-1.5">
-          <button
-            type="button"
-            disabled={phase !== 'CONNECTED'}
-            onClick={() => handleQuickKey(0xff0d, 'Enter')}
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-700 bg-obsidian px-2.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40"
-          >
-            <CornerDownLeft className="h-3.5 w-3.5" />
-            Enter
-          </button>
-          <button
-            type="button"
-            disabled={phase !== 'CONNECTED'}
-            onClick={() => handleQuickKey(0xff09, 'Tab')}
-            className="rounded-xl border border-slate-700 bg-obsidian px-2.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40"
-          >
-            Tab
-          </button>
-          <button
-            type="button"
-            disabled={phase !== 'CONNECTED'}
-            onClick={() => handleQuickKey(0xff08, 'Backspace')}
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-700 bg-obsidian px-2.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40"
-          >
-            <Delete className="h-3.5 w-3.5" />
-            Bksp
-          </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={phase !== 'CONNECTED'}
+                onClick={() => handleQuickKey(0xff1b, 'Escape')}
+                className="rounded-lg border border-slate-700 bg-obsidian px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+              >
+                Esc
+              </button>
+              <button
+                type="button"
+                disabled={phase !== 'CONNECTED'}
+                onClick={() => handleCtrlKey(0x0061, 'KeyA')}
+                className="rounded-lg border border-slate-700 bg-obsidian px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+              >
+                Ctrl+A
+              </button>
+              <button
+                type="button"
+                disabled={phase !== 'CONNECTED'}
+                onClick={() => handleCtrlKey(0x0076, 'KeyV')}
+                className="rounded-lg border border-slate-700 bg-obsidian px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+              >
+                Ctrl+V
+              </button>
+              <button
+                type="button"
+                disabled={phase !== 'CONNECTED'}
+                onClick={() => handleQuickKey(0xff55, 'PageUp')}
+                className="rounded-lg border border-slate-700 bg-obsidian px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+              >
+                PgUp
+              </button>
+              <button
+                type="button"
+                disabled={phase !== 'CONNECTED'}
+                onClick={() => handleQuickKey(0xff56, 'PageDown')}
+                className="rounded-lg border border-slate-700 bg-obsidian px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+              >
+                PgDn
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="flex items-center justify-between gap-1.5 overflow-x-auto px-2.5 py-2 sm:px-4">
+          {/* Viewport interaction mode switcher */}
+          <div className="inline-flex shrink-0 items-center rounded-lg border border-slate-700 bg-obsidian p-0.5">
+            <button
+              type="button"
+              onClick={() => handleSetViewMode('fit')}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition ${
+                viewMode === 'fit' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Scan className="h-3 w-3" />
+              Fit
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSetViewMode('pan')}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition ${
+                viewMode === 'pan' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Hand className="h-3 w-3" />
+              Pan
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSetViewMode('click')}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition ${
+                viewMode === 'click' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <MousePointerClick className="h-3 w-3" />
+              1:1
+            </button>
+          </div>
+
+          {/* Primary quick actions */}
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              aria-expanded={toolsOpen}
+              onClick={() => setToolsOpen((prev) => !prev)}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold ${
+                toolsOpen
+                  ? 'border-sky-500/60 bg-sky-950/50 text-sky-200'
+                  : 'border-slate-700 bg-obsidian text-slate-200 hover:bg-slate-800'
+              }`}
+            >
+              <Keyboard className="h-3.5 w-3.5" />
+              <span>Type</span>
+              {toolsOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronUp className="h-3 w-3" />}
+            </button>
+            <button
+              type="button"
+              disabled={phase !== 'CONNECTED'}
+              onClick={() => handleQuickKey(0xff09, 'Tab')}
+              className="rounded-lg border border-slate-700 bg-obsidian px-2 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+            >
+              Tab
+            </button>
+            <button
+              type="button"
+              disabled={phase !== 'CONNECTED'}
+              onClick={() => handleQuickKey(0xff0d, 'Enter')}
+              aria-label="Enter"
+              className="rounded-lg border border-slate-700 bg-obsidian px-2 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+            >
+              <CornerDownLeft className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={phase !== 'CONNECTED'}
+              onClick={() => handleQuickKey(0xff08, 'Backspace')}
+              aria-label="Backspace"
+              className="rounded-lg border border-slate-700 bg-obsidian px-2 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+            >
+              <Delete className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       </div>
     </dialog>

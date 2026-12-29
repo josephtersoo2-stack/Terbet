@@ -9,7 +9,10 @@ declare module '@novnc/novnc' {
     scaleViewport: boolean;
     resizeSession: boolean;
     clipViewport: boolean;
+    dragViewport: boolean;
     viewOnly: boolean;
+    qualityLevel: number;
+    compressionLevel: number;
 
     constructor(target: HTMLElement, urlOrChannel: string | WebSocket, options?: RFBOptions);
     addEventListener(type: string, listener: EventListenerOrEventListenerObject): void;

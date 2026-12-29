@@ -185,6 +185,11 @@ class LoginSessionManager:
                 "-nopw",
                 "-forever",
                 "-shared",
+                "-noxdamage",
+                "-wait",
+                "10",
+                "-defer",
+                "10",
                 "-quiet",
             ],
             stdout=subprocess.DEVNULL,
@@ -224,7 +229,17 @@ class LoginSessionManager:
             "locale": "en-NG",
             "geoip": resolved_proxy.is_configured,
             "headless": False,
-            "context_options": {"timezone_id": "Africa/Lagos", "locale": "en-NG"},
+            "args": [
+                "--window-position=0,0",
+                "--window-size=1280,800",
+                "--start-maximized",
+                "--disable-infobars",
+            ],
+            "context_options": {
+                "timezone_id": "Africa/Lagos",
+                "locale": "en-NG",
+                "no_viewport": True,
+            },
         }
         pw_proxy = resolved_proxy.to_playwright_proxy()
         if pw_proxy is not None:
