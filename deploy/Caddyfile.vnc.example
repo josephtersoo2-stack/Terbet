@@ -9,25 +9,25 @@
 #   `http.request.headers["origin"] eq "https://admin.tersoo.name.ng"`.
 
 vnc.tersoo.name.ng {
-    @bad_origin {
-        not header Origin https://admin.tersoo.name.ng
-    }
-    respond @bad_origin "Forbidden origin" 403
+    route {
+        @bad_origin {
+            not header Origin https://admin.tersoo.name.ng
+        }
+        respond @bad_origin "Forbidden origin" 403
 
-    @ws_path {
-        path /websockify /websockify*
-    }
-    handle @ws_path {
-        reverse_proxy 127.0.0.1:6080 {
-            flush_interval -1
-            transport http {
-                read_timeout 15m
-                write_timeout 15m
+        @ws_path {
+            path /websockify /websockify*
+        }
+        handle @ws_path {
+            reverse_proxy 127.0.0.1:6080 {
+                flush_interval -1
+                transport http {
+                    read_timeout 15m
+                    write_timeout 15m
+                }
             }
         }
-    }
 
-    handle {
         respond "Not Found" 404
     }
 }
