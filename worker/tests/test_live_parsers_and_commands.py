@@ -108,6 +108,8 @@ async def test_supervisor_launch_setup_start_and_stop_commands(tmp_path: Path):
         profiles_dir=tmp_path / "profiles",
         db_path=tmp_path / "worker.db",
         git_commit="abc123",
+        proxy_by_provider={},
+        apostate_cache_dir=None,
         headless=True,
         mock_base_url="http://127.0.0.1:19999",
         vnc_token_file=tmp_path / "vnc_tokens",
