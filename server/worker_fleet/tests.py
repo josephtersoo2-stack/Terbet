@@ -938,3 +938,145 @@ def test_encrypted_provider_proxy_settings_and_secret_separation(settings, djang
     assert bc.proxy_password_encrypted == ""
     assert bc.has_proxy_password is False
 
+
+@pytest.mark.django_db
+def test_login_session_lifecycle_one_time_claim_and_guards(settings, django_capture_on_commit_callbacks):
+    from datetime import timedelta
+    from cryptography.fernet import Fernet
+    from django.utils import timezone
+    from worker_fleet.models import WorkerLoginSession
+
+    settings.TERBET_WORKER_API_TOKEN = WORKER_TOKEN
+    settings.TERBET_PROXY_ENCRYPTION_KEY = Fernet.generate_key().decode("ascii")
+    settings.TERBET_VNC_PUBLIC_WSS_URL = "wss://vnc.tersoo.name.ng/websockify"
+
+    worker = WorkerInstance.objects.create(
+        worker_id="login-worker-01",
+        status="ONLINE",
+        last_heartbeat_at=timezone.now(),
+    )
+    WorkerAccountState.objects.create(
+        worker=worker,
+        provider="ilotbet",
+        mode="PAPER",
+        tab1_game="best_aviator",
+        tab2_game="aviator",
+        active_step=2,
+        state="IN_LADDER",
+    )
+
+    staff = get_user_model().objects.create_superuser("login_admin", "la@example.com", "pw123456")
+    regular = get_user_model().objects.create_user("viewer", "v@example.com", "pw123456")
+
+    anon_client = APIClient()
+    reg_client = APIClient()
+    reg_client.force_authenticate(user=regular)
+    staff_client = APIClient()
+    staff_client.force_authenticate(user=staff)
+    worker_client = APIClient()
+    worker_client.credentials(HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}")
+
+    start_url = reverse("worker-dashboard-login-session", kwargs={"provider": "ilotbet"})
+    close_url = reverse("worker-dashboard-login-session-close", kwargs={"provider": "ilotbet"})
+
+    # 1. Auth enforcement
+    assert anon_client.post(start_url).status_code in (401, 403)
+    assert reg_client.post(start_url).status_code in (401, 403)
+
+    # 2. Active open ladder blocks login without force_pause=true (HTTP 409)
+    conflict_ladder = staff_client.post(start_url, {"force_pause": False}, format="json")
+    assert conflict_ladder.status_code == 409
+
+    # 3. Starting with force_pause=true succeeds, returns ws_url ONCE, never leaks raw token to Ably/command/GET
+    with patch("worker_fleet.views.publish_fleet_event") as mock_pub:
+        with django_capture_on_commit_callbacks(execute=True):
+            started = staff_client.post(start_url, {"force_pause": True}, format="json")
+    assert started.status_code == 201, started.json()
+    body = started.json()
+    session_id = body["session_id"]
+    ws_url = body["ws_url"]
+    assert ws_url.startswith("wss://vnc.tersoo.name.ng/websockify?token=")
+    raw_token = ws_url.split("token=", 1)[1]
+    assert len(raw_token) >= 20
+
+    # Raw token MUST NOT appear in WorkerCommand or Ably publish payload or DB plaintext
+    cmd = WorkerCommand.objects.filter(command_type="START_LOGIN_SESSION").first()
+    assert cmd is not None
+    assert raw_token not in str(cmd.payload_json)
+    assert raw_token not in str(mock_pub.call_args_list)
+    db_sess = WorkerLoginSession.objects.get(session_id=session_id)
+    assert db_sess.token_encrypted != ""
+    assert raw_token not in db_sess.token_encrypted
+    assert raw_token != db_sess.token_hash
+
+    # GET status never exposes token, token_hash, or token_encrypted
+    status_get = staff_client.get(start_url)
+    assert status_get.status_code == 200
+    assert raw_token not in str(status_get.json())
+    assert db_sess.token_hash not in str(status_get.json())
+    assert db_sess.token_encrypted not in str(status_get.json())
+
+    # Duplicate active session on same provider returns HTTP 409
+    dup = staff_client.post(start_url, {"force_pause": True}, format="json")
+    assert dup.status_code == 409
+
+    # 4. Atomic one-time worker claim requires worker bearer token and wipes token_encrypted immediately
+    claim_url = reverse("worker-login-session-claim", kwargs={"session_id": session_id})
+    status_url = reverse("worker-login-session-status", kwargs={"session_id": session_id})
+    assert anon_client.post(claim_url).status_code in (401, 403)
+    assert staff_client.post(claim_url).status_code in (401, 403)
+
+    claim1 = worker_client.post(claim_url)
+    assert claim1.status_code == 200
+    assert claim1.json()["token"] == raw_token
+    db_sess.refresh_from_db()
+    assert db_sess.claimed_at is not None
+    assert db_sess.token_encrypted == ""
+
+    # Second claim MUST be rejected with HTTP 409
+    claim2 = worker_client.post(claim_url)
+    assert claim2.status_code == 409
+
+    # Status updates work and close endpoint dispatches STOP_LOGIN_SESSION
+    st_ready = worker_client.post(status_url, {"status": "READY", "status_note": "display :103"}, format="json")
+    assert st_ready.status_code == 200
+    assert st_ready.json()["session"]["status"] == "READY"
+
+    with patch("worker_fleet.views.publish_fleet_event") as mock_pub_close:
+        with django_capture_on_commit_callbacks(execute=True):
+            closed_res = staff_client.post(close_url, {}, format="json")
+    assert closed_res.status_code == 200
+    assert closed_res.json()["session"]["status"] == "CLOSING"
+    assert WorkerCommand.objects.filter(command_type="STOP_LOGIN_SESSION").exists()
+    assert mock_pub_close.called
+
+    # Claiming a CLOSING session returns HTTP 410
+    assert worker_client.post(claim_url).status_code == 410
+
+    st_closed = worker_client.post(
+        status_url,
+        {"status": "CLOSED", "auth_verified": True, "status_note": "ok"},
+        format="json",
+    )
+    assert st_closed.status_code == 200
+    assert st_closed.json()["session"]["auth_verified"] is True
+    assert st_closed.json()["session"]["closed_at"] is not None
+
+    # 5. Expiry check wipes unclaimed token_encrypted and returns HTTP 410 on claim
+    start2 = staff_client.post(
+        reverse("worker-dashboard-login-session", kwargs={"provider": "bcgame"}),
+        {},
+        format="json",
+    )
+    assert start2.status_code == 201
+    sid2 = start2.json()["session_id"]
+    WorkerLoginSession.objects.filter(session_id=sid2).update(
+        expires_at=timezone.now() - timedelta(seconds=5)
+    )
+    expired_claim = worker_client.post(reverse("worker-login-session-claim", kwargs={"session_id": sid2}))
+    assert expired_claim.status_code == 410
+    s2 = WorkerLoginSession.objects.get(session_id=sid2)
+    assert s2.status == "EXPIRED"
+    assert s2.token_encrypted == ""
+
+

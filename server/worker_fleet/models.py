@@ -603,3 +603,63 @@ class WorkerEventSync(models.Model):
 
     def __str__(self) -> str:
         return f"{self.event_type} ({self.event_id})"
+
+
+LOGIN_SESSION_STATUS_CHOICES = [
+    ("REQUESTED", "Requested"),
+    ("READY", "Ready"),
+    ("ACTIVE", "Active"),
+    ("CLOSING", "Closing"),
+    ("CLOSED", "Closed"),
+    ("EXPIRED", "Expired"),
+    ("FAILED", "Failed"),
+]
+
+ACTIVE_LOGIN_SESSION_STATUSES = ("REQUESTED", "READY", "ACTIVE", "CLOSING")
+TERMINAL_LOGIN_SESSION_STATUSES = ("CLOSED", "EXPIRED", "FAILED")
+
+
+class WorkerLoginSession(models.Model):
+    """On-demand embedded noVNC login session with one-time Fernet-wrapped WS token claim."""
+
+    session_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    provider = models.CharField(max_length=32, choices=PROVIDER_CHOICES, db_index=True)
+    requested_by = models.CharField(max_length=128, blank=True, default="admin")
+    token_hash = models.CharField(max_length=64, unique=True)
+    token_encrypted = models.TextField(blank=True, default="")
+    claimed_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(
+        max_length=16,
+        choices=LOGIN_SESSION_STATUS_CHOICES,
+        default="REQUESTED",
+        db_index=True,
+    )
+    expires_at = models.DateTimeField()
+    connect_deadline = models.DateTimeField()
+    auth_verified = models.BooleanField(default=False)
+    status_note = models.CharField(max_length=255, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self) -> str:
+        return f"{self.provider} login ({self.status}) [{str(self.session_id)[:8]}]"
+
+    def to_status_payload(self) -> dict:
+        """Public staff-safe status payload (NEVER includes token, token_hash, or token_encrypted)."""
+        return {
+            "session_id": str(self.session_id),
+            "provider": self.provider,
+            "requested_by": self.requested_by,
+            "status": self.status,
+            "claimed_at": self.claimed_at.isoformat() if self.claimed_at else None,
+            "expires_at": self.expires_at.isoformat(),
+            "connect_deadline": self.connect_deadline.isoformat(),
+            "auth_verified": self.auth_verified,
+            "status_note": self.status_note,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "closed_at": self.closed_at.isoformat() if self.closed_at else None,
+        }
+

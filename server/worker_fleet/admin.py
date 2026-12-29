@@ -20,6 +20,7 @@ from worker_fleet.models import (
     WorkerEventSync,
     WorkerFleetPolicy,
     WorkerInstance,
+    WorkerLoginSession,
     WorkerPolicyAuditLog,
     WorkerProviderPolicy,
     WorkerSnapshot,
@@ -346,3 +347,33 @@ class WorkerEventSyncAdmin(ModelAdmin):
     list_filter = ("event_type",)
     search_fields = ("event_id", "worker__worker_id")
     readonly_fields = ("event_id", "worker", "event_type", "payload_json", "processed_at")
+
+
+@admin.register(WorkerLoginSession)
+class WorkerLoginSessionAdmin(ModelAdmin):
+    list_display = (
+        "session_id",
+        "provider",
+        "status",
+        "requested_by",
+        "auth_verified",
+        "claimed_at",
+        "expires_at",
+        "created_at",
+    )
+    list_filter = ("provider", "status", "auth_verified")
+    exclude = ("token_encrypted", "token_hash")
+    readonly_fields = (
+        "session_id",
+        "provider",
+        "requested_by",
+        "status",
+        "claimed_at",
+        "expires_at",
+        "connect_deadline",
+        "auth_verified",
+        "status_note",
+        "created_at",
+        "closed_at",
+    )
+

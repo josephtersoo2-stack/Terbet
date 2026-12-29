@@ -133,6 +133,8 @@ class WorkerEnvConfig:
     outbox_batch_limit: int = 50
     outbox_backoff_sec: int = 5
     http_user_agent: str = "TerBet-Worker/1.0"
+    vnc_token_file: Path = Path("/run/terbet/vnc_tokens")
+    vnc_port_base: int = 5911
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> WorkerEnvConfig:
@@ -167,6 +169,8 @@ class WorkerEnvConfig:
             outbox_batch_limit=int(_get("TERBET_OUTBOX_BATCH_LIMIT", "50")),
             outbox_backoff_sec=int(_get("TERBET_OUTBOX_BACKOFF_SEC", "5")),
             http_user_agent=_get("TERBET_HTTP_USER_AGENT", "TerBet-Worker/1.0"),
+            vnc_token_file=Path(_get("TERBET_VNC_TOKEN_FILE", "/run/terbet/vnc_tokens")),
+            vnc_port_base=int(_get("TERBET_VNC_PORT_BASE", "5911")),
         )
 
 

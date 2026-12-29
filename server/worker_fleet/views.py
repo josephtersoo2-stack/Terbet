@@ -22,7 +22,7 @@ from rest_framework.views import APIView
 from api.models import CloudBetLedger
 from api.realtime.publisher import get_realtime_publisher
 from terbet_risk_core import build_schedule, max_ladder_exposure
-from worker_fleet.auth import WorkerBearerTokenAuthentication
+from worker_fleet.auth import IsWorkerPrincipal, WorkerBearerTokenAuthentication
 from worker_fleet.models import (
     ProviderRoundHistory,
     WorkerAccountState,
@@ -131,7 +131,7 @@ def _route_outbox_event(worker: WorkerInstance, event_id: str, event_type: str, 
 
 class BaseWorkerAPIView(APIView):
     authentication_classes = [WorkerBearerTokenAuthentication]
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsWorkerPrincipal]
     throttle_classes = []
 
 
@@ -542,6 +542,8 @@ ALLOWED_DASHBOARD_COMMANDS = frozenset(
         "SET_MODE",
         "RESUME",
         "CONFIG_UPDATED",
+        "START_LOGIN_SESSION",
+        "STOP_LOGIN_SESSION",
     }
 )
 
@@ -970,4 +972,299 @@ class DashboardParseProxyView(APIView):
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(parsed, status=status.HTTP_200_OK)
+
+
+_VALID_PROVIDERS = frozenset({"bcgame", "football", "ilotbet"})
+_LOGIN_SESSION_IDLE_MINUTES = 10
+_LOGIN_SESSION_CONNECT_SECONDS = 90
+_WORKER_ALLOWED_LOGIN_STATUSES = frozenset({"READY", "ACTIVE", "CLOSING", "CLOSED", "EXPIRED", "FAILED"})
+
+
+def _expire_stale_login_sessions(provider: str, now) -> None:
+    from worker_fleet.models import ACTIVE_LOGIN_SESSION_STATUSES, WorkerLoginSession
+
+    WorkerLoginSession.objects.filter(
+        provider=provider,
+        status__in=ACTIVE_LOGIN_SESSION_STATUSES,
+        expires_at__lte=now,
+    ).update(status="EXPIRED", token_encrypted="", closed_at=now)
+
+
+def _build_vnc_ws_url(raw_token: str) -> str:
+    from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+    from django.conf import settings
+
+    base_url = str(getattr(settings, "TERBET_VNC_PUBLIC_WSS_URL", "wss://vnc.tersoo.name.ng/websockify") or "").strip()
+    parsed = urlparse(base_url)
+    query_items = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    query_items["token"] = raw_token
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, urlencode(query_items), ""))
+
+
+def _dispatch_worker_command(worker: WorkerInstance, command_type: str, payload: dict, issued_by: str, ttl_sec: int = 120):
+    now = timezone.now()
+    cmd = WorkerCommand.objects.create(
+        worker=worker,
+        command_type=command_type,
+        payload_json=payload,
+        status="PENDING",
+        issued_by=issued_by,
+        issued_at=now,
+        expires_at=now + timedelta(seconds=ttl_sec),
+    )
+    transaction.on_commit(
+        lambda: publish_fleet_event(
+            "WORKER_COMMAND",
+            {
+                "command_id": str(cmd.command_id),
+                "worker_id": worker.worker_id,
+                "command_type": command_type,
+                "payload": cmd.payload_json,
+                "issued_at": now.isoformat(),
+                "expires_at": cmd.expires_at.isoformat() if cmd.expires_at else None,
+            },
+        )
+    )
+    return cmd
+
+
+class DashboardProviderLoginSessionView(APIView):
+    """GET/POST /terbet-api/v1/worker/dashboard/providers/<provider>/login-session/."""
+
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, provider: str):
+        from worker_fleet.models import WorkerLoginSession
+
+        pid = provider.strip().lower()
+        if pid not in _VALID_PROVIDERS:
+            return Response({"detail": f"Unknown provider: {pid!r}."}, status=status.HTTP_404_NOT_FOUND)
+        now = timezone.now()
+        _expire_stale_login_sessions(pid, now)
+        session = WorkerLoginSession.objects.filter(provider=pid).order_by("-created_at", "-id").first()
+        return Response({"session": session.to_status_payload() if session else None}, status=status.HTTP_200_OK)
+
+    def post(self, request, provider: str):
+        import hashlib
+        import secrets
+        from worker_fleet.crypto import EncryptionKeyMissingError, encrypt_secret
+        from worker_fleet.models import (
+            ACTIVE_LOGIN_SESSION_STATUSES,
+            WorkerAccountState,
+            WorkerLoginSession,
+        )
+
+        pid = provider.strip().lower()
+        if pid not in _VALID_PROVIDERS:
+            return Response({"detail": f"Unknown provider: {pid!r}."}, status=status.HTTP_404_NOT_FOUND)
+
+        body = request.data or {}
+        force_pause = bool(body.get("force_pause", False))
+        requested_worker_id = str(body.get("worker_id") or "").strip()
+        if requested_worker_id:
+            worker = WorkerInstance.objects.filter(worker_id=requested_worker_id).first()
+        else:
+            worker = WorkerInstance.objects.order_by("-last_heartbeat_at", "-id").first()
+        if worker is None:
+            return Response({"detail": "No VPS worker instance registered yet."}, status=status.HTTP_409_CONFLICT)
+
+        now = timezone.now()
+        actor = getattr(request.user, "username", None) or str(request.user)
+
+        with transaction.atomic():
+            _expire_stale_login_sessions(pid, now)
+
+            if WorkerLoginSession.objects.filter(provider=pid, status__in=ACTIVE_LOGIN_SESSION_STATUSES).exists():
+                return Response(
+                    {"detail": f"A login session is already active for {pid}."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            if not force_pause and WorkerAccountState.objects.filter(provider=pid, active_step__gt=0).exists():
+                return Response(
+                    {"detail": f"{pid} has an active open ladder; pass force_pause=true to pause and open login."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            raw_token = secrets.token_urlsafe(32)
+            token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+            try:
+                token_encrypted = encrypt_secret(raw_token)
+            except EncryptionKeyMissingError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+            expires_at = now + timedelta(minutes=_LOGIN_SESSION_IDLE_MINUTES)
+            connect_deadline = now + timedelta(seconds=_LOGIN_SESSION_CONNECT_SECONDS)
+            session = WorkerLoginSession.objects.create(
+                provider=pid,
+                requested_by=actor,
+                token_hash=token_hash,
+                token_encrypted=token_encrypted,
+                status="REQUESTED",
+                expires_at=expires_at,
+                connect_deadline=connect_deadline,
+            )
+
+            # Command and Ably payload carry ONLY session_id + provider — NEVER the raw token.
+            _dispatch_worker_command(
+                worker,
+                "START_LOGIN_SESSION",
+                {"session_id": str(session.session_id), "provider": pid, "force_pause": force_pause},
+                issued_by=actor,
+                ttl_sec=120,
+            )
+
+        return Response(
+            {
+                "session_id": str(session.session_id),
+                "provider": pid,
+                "status": session.status,
+                "ws_url": _build_vnc_ws_url(raw_token),
+                "expires_at": expires_at.isoformat(),
+                "connect_deadline": connect_deadline.isoformat(),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class DashboardProviderLoginSessionCloseView(APIView):
+    """POST /terbet-api/v1/worker/dashboard/providers/<provider>/login-session/close/."""
+
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, provider: str):
+        from worker_fleet.models import ACTIVE_LOGIN_SESSION_STATUSES, WorkerLoginSession
+
+        pid = provider.strip().lower()
+        if pid not in _VALID_PROVIDERS:
+            return Response({"detail": f"Unknown provider: {pid!r}."}, status=status.HTTP_404_NOT_FOUND)
+
+        now = timezone.now()
+        actor = getattr(request.user, "username", None) or str(request.user)
+        with transaction.atomic():
+            _expire_stale_login_sessions(pid, now)
+            session = (
+                WorkerLoginSession.objects.select_for_update()
+                .filter(provider=pid, status__in=ACTIVE_LOGIN_SESSION_STATUSES)
+                .order_by("-created_at", "-id")
+                .first()
+            )
+            if session is None:
+                return Response({"session": None, "detail": "No active login session."}, status=status.HTTP_200_OK)
+
+            session.token_encrypted = ""
+            session.status = "CLOSING"
+            session.save(update_fields=["token_encrypted", "status"])
+
+            worker = WorkerInstance.objects.order_by("-last_heartbeat_at", "-id").first()
+            if worker is not None:
+                _dispatch_worker_command(
+                    worker,
+                    "STOP_LOGIN_SESSION",
+                    {"session_id": str(session.session_id), "provider": pid},
+                    issued_by=actor,
+                    ttl_sec=60,
+                )
+
+        return Response({"session": session.to_status_payload()}, status=status.HTTP_200_OK)
+
+
+class WorkerLoginSessionClaimView(BaseWorkerAPIView):
+    """POST /terbet-api/v1/worker/login-sessions/<session_id>/claim/ — atomic one-time token claim."""
+
+    def post(self, request, session_id):
+        from worker_fleet.crypto import EncryptionKeyMissingError, SecretDecryptionError, decrypt_secret
+        from worker_fleet.models import TERMINAL_LOGIN_SESSION_STATUSES, WorkerLoginSession
+
+        now = timezone.now()
+        with transaction.atomic():
+            session = (
+                WorkerLoginSession.objects.select_for_update()
+                .filter(session_id=session_id)
+                .first()
+            )
+            if session is None:
+                return Response({"detail": "Login session not found."}, status=status.HTTP_404_NOT_FOUND)
+
+            if session.status in TERMINAL_LOGIN_SESSION_STATUSES or session.status == "CLOSING":
+                if session.token_encrypted:
+                    session.token_encrypted = ""
+                    session.save(update_fields=["token_encrypted"])
+                return Response(
+                    {"detail": f"Login session is {session.status} and cannot be claimed."},
+                    status=status.HTTP_410_GONE,
+                )
+
+            if session.expires_at <= now:
+                session.status = "EXPIRED"
+                session.token_encrypted = ""
+                session.closed_at = now
+                session.save(update_fields=["status", "token_encrypted", "closed_at"])
+                return Response({"detail": "Login session expired."}, status=status.HTTP_410_GONE)
+
+            if session.claimed_at is not None or not session.token_encrypted:
+                return Response(
+                    {"detail": "Login session token has already been claimed."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            try:
+                raw_token = decrypt_secret(session.token_encrypted)
+            except (EncryptionKeyMissingError, SecretDecryptionError) as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+            session.claimed_at = now
+            session.token_encrypted = ""
+            session.save(update_fields=["claimed_at", "token_encrypted"])
+
+        return Response(
+            {
+                "session_id": str(session.session_id),
+                "provider": session.provider,
+                "token": raw_token,
+                "expires_at": session.expires_at.isoformat(),
+                "connect_deadline": session.connect_deadline.isoformat(),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class WorkerLoginSessionStatusView(BaseWorkerAPIView):
+    """POST /terbet-api/v1/worker/login-sessions/<session_id>/status/ — report session lifecycle state."""
+
+    def post(self, request, session_id):
+        from worker_fleet.models import TERMINAL_LOGIN_SESSION_STATUSES, WorkerLoginSession
+
+        body = request.data or {}
+        next_status = str(body.get("status") or "").strip().upper()
+        if next_status not in _WORKER_ALLOWED_LOGIN_STATUSES:
+            return Response(
+                {"detail": f"Invalid status {next_status!r}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        now = timezone.now()
+        with transaction.atomic():
+            session = (
+                WorkerLoginSession.objects.select_for_update()
+                .filter(session_id=session_id)
+                .first()
+            )
+            if session is None:
+                return Response({"detail": "Login session not found."}, status=status.HTTP_404_NOT_FOUND)
+
+            session.status = next_status
+            if "auth_verified" in body:
+                session.auth_verified = bool(body.get("auth_verified"))
+            if "status_note" in body and body.get("status_note") is not None:
+                session.status_note = str(body.get("status_note"))[:255]
+            update_fields = ["status", "auth_verified", "status_note"]
+            if next_status in TERMINAL_LOGIN_SESSION_STATUSES:
+                session.token_encrypted = ""
+                session.closed_at = now
+                update_fields.extend(["token_encrypted", "closed_at"])
+            session.save(update_fields=update_fields)
+
+        return Response({"session": session.to_status_payload()}, status=status.HTTP_200_OK)
+
 

@@ -116,6 +116,25 @@ class DjangoClient:
         }
         return await self._request_json("POST", "/snapshots/", data=data, files=files)
 
+    async def claim_login_session(self, session_id: str) -> dict[str, Any]:
+        """Atomically claim the one-time VNC WebSocket token for a login session."""
+        return await self._request_json("POST", f"/login-sessions/{session_id}/claim/")
+
+    async def update_login_session_status(
+        self,
+        session_id: str,
+        status: str,
+        *,
+        auth_verified: bool | None = None,
+        status_note: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"status": status}
+        if auth_verified is not None:
+            body["auth_verified"] = bool(auth_verified)
+        if status_note is not None:
+            body["status_note"] = str(status_note)[:255]
+        return await self._request_json("POST", f"/login-sessions/{session_id}/status/", json=body)
+
     async def close(self) -> None:
         await self._client.aclose()
 

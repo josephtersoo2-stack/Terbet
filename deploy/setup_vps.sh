@@ -165,16 +165,17 @@ sudo -u "$WORKER_USER" -H bash -lc "
 echo "==> 8. Installing systemd units and narrowly scoped sudoers rule"
 install -m 644 "${APP_DIR}/deploy/terbet-xvfb.service" /etc/systemd/system/terbet-xvfb.service
 install -m 644 "${APP_DIR}/deploy/terbet-worker.service" /etc/systemd/system/terbet-worker.service
+install -m 644 "${APP_DIR}/deploy/terbet-websockify.service" /etc/systemd/system/terbet-websockify.service
 
 cat >/etc/sudoers.d/terbet-worker <<'EOF'
-terbet ALL=(root) NOPASSWD: /usr/bin/systemctl start terbet-worker.service, /usr/bin/systemctl stop terbet-worker.service, /usr/bin/systemctl restart terbet-worker.service, /usr/bin/systemctl status terbet-worker.service, /usr/bin/systemctl is-active terbet-worker.service, /usr/bin/systemctl start terbet-xvfb.service, /usr/bin/systemctl stop terbet-xvfb.service, /usr/bin/systemctl restart terbet-xvfb.service, /usr/bin/systemctl status terbet-xvfb.service, /usr/bin/systemctl is-active terbet-xvfb.service, /usr/bin/journalctl -u terbet-worker*, /usr/bin/journalctl -u terbet-xvfb*
+terbet ALL=(root) NOPASSWD: /usr/bin/systemctl start terbet-worker.service, /usr/bin/systemctl stop terbet-worker.service, /usr/bin/systemctl restart terbet-worker.service, /usr/bin/systemctl status terbet-worker.service, /usr/bin/systemctl is-active terbet-worker.service, /usr/bin/systemctl start terbet-xvfb.service, /usr/bin/systemctl stop terbet-xvfb.service, /usr/bin/systemctl restart terbet-xvfb.service, /usr/bin/systemctl status terbet-xvfb.service, /usr/bin/systemctl is-active terbet-xvfb.service, /usr/bin/systemctl start terbet-websockify.service, /usr/bin/systemctl stop terbet-websockify.service, /usr/bin/systemctl restart terbet-websockify.service, /usr/bin/systemctl status terbet-websockify.service, /usr/bin/systemctl is-active terbet-websockify.service, /usr/bin/journalctl -u terbet-worker*, /usr/bin/journalctl -u terbet-xvfb*, /usr/bin/journalctl -u terbet-websockify*
 EOF
 chmod 440 /etc/sudoers.d/terbet-worker
 visudo -cf /etc/sudoers.d/terbet-worker
 
 systemctl daemon-reload
-systemctl enable terbet-xvfb.service terbet-worker.service
-systemctl start terbet-xvfb.service
+systemctl enable terbet-xvfb.service terbet-websockify.service terbet-worker.service
+systemctl start terbet-xvfb.service terbet-websockify.service
 
 echo ""
 echo "=================================================================="

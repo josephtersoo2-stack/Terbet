@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hmac
 from django.conf import settings
-from rest_framework import authentication, exceptions
+from rest_framework import authentication, exceptions, permissions
 
 
 class WorkerPrincipal:
@@ -14,6 +14,15 @@ class WorkerPrincipal:
     is_staff = False
     is_superuser = False
     username = "terbet-vps-worker"
+
+
+class IsWorkerPrincipal(permissions.BasePermission):
+    """Ensure only requests authenticated via WorkerBearerTokenAuthentication may proceed."""
+
+    message = "Worker bearer token authentication required."
+
+    def has_permission(self, request, view) -> bool:
+        return isinstance(request.user, WorkerPrincipal) and request.auth == "worker-bearer-token"
 
 
 class WorkerBearerTokenAuthentication(authentication.BaseAuthentication):
