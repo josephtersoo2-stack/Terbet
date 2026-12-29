@@ -8,6 +8,8 @@ from worker_fleet.views import (
     DashboardProviderPoliciesView,
     DashboardRealtimeTokenView,
     DashboardWorkerCommandView,
+    DashboardWorkerFeedsExportView,
+    DashboardWorkerFeedsView,
     DashboardWorkerOverviewView,
     WorkerCommandAckView,
     WorkerConfigView,
@@ -60,6 +62,8 @@ urlpatterns = [
         name="worker-dashboard-login-session-close",
     ),
     path("dashboard/commands/", DashboardWorkerCommandView.as_view(), name="worker-dashboard-commands"),
+    path("dashboard/feeds/", DashboardWorkerFeedsView.as_view(), name="worker-dashboard-feeds"),
+    path("dashboard/feeds/export/", DashboardWorkerFeedsExportView.as_view(), name="worker-dashboard-feeds-export"),
     path(
         "dashboard/snapshots/<int:snapshot_id>/image/",
         WorkerSnapshotImageView.as_view(),

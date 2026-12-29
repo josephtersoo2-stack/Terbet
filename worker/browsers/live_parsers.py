@@ -1,0 +1,308 @@
+"""Production WebSocket frame parsers for BC.Game Crash and Football.com Super Hero.
+
+All crash multipliers are parsed strictly with decimal.Decimal (never float).
+Mock JSON payloads remain supported via fallback to make_json_crash_parser so
+sandbox/E2E tests stay 100% backward-compatible.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation
+import gzip
+import json
+import re
+from typing import Any
+
+from worker.browsers.ws_sniffer import DecodedRoundEvent, parse_crash_multiplier
+
+_GCM_PREFIX = b"/g/cm"
+_PIPE_MULT_RE = re.compile(r"^\d+(?:\.\d+)?$")
+
+
+def _read_varint(data: bytes, offset: int) -> tuple[int, int] | None:
+    """Decode an unsigned protobuf varint starting at offset."""
+    result = 0
+    shift = 0
+    pos = offset
+    length = len(data)
+    while pos < length and shift <= 63:
+        b = data[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+    return None
+
+
+def _parse_proto_varints(data: bytes) -> dict[int, int]:
+    """Extract top-level varint fields from a protobuf message (skipping other wire types)."""
+    fields: dict[int, int] = {}
+    pos = 0
+    length = len(data)
+    while pos < length:
+        tag_res = _read_varint(data, pos)
+        if tag_res is None:
+            break
+        tag, pos = tag_res
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            val_res = _read_varint(data, pos)
+            if val_res is None:
+                break
+            val, pos = val_res
+            fields[field_num] = val
+        elif wire_type == 1:
+            pos += 8
+        elif wire_type == 2:
+            len_res = _read_varint(data, pos)
+            if len_res is None:
+                break
+            sub_len, pos = len_res
+            pos += sub_len
+        elif wire_type == 5:
+            pos += 4
+        else:
+            break
+        if pos > length:
+            break
+    return fields
+
+
+def _parse_json_mock_frame(payload: str | bytes, expected_provider: str) -> DecodedRoundEvent | None:
+    """Fallback parser matching the local mock_providers.py JSON frame schema."""
+    try:
+        text = payload.decode("utf-8", errors="strict") if isinstance(payload, bytes) else payload
+    except UnicodeDecodeError:
+        return None
+    stripped = text.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        data = json.loads(stripped)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("provider") and str(data["provider"]) != expected_provider:
+        return None
+
+    round_keys = ("round_id", "roundId", "id")
+    mult_keys = ("crash_multiplier", "multiplier", "crash", "point")
+    next_keys = ("next_round_id", "nextRoundId")
+    ts_keys = ("source_ts", "ts", "timestamp")
+
+    msg_type = str(data.get("type") or data.get("phase") or "round").upper()
+    round_id = ""
+    for k in round_keys:
+        if data.get(k) is not None:
+            round_id = str(data[k]).strip()
+            break
+
+    if msg_type in ("HEARTBEAT", "PING", "TICK", "FLYING"):
+        return DecodedRoundEvent(
+            round_id=round_id,
+            phase="HEARTBEAT" if msg_type in ("HEARTBEAT", "PING") else "FLYING",
+            raw=data,
+        )
+    if msg_type in ("BETTING_OPEN", "WINDOW_OPEN", "NEW_ROUND"):
+        if not round_id:
+            return None
+        return DecodedRoundEvent(round_id=round_id, phase="BETTING_OPEN", raw=data)
+
+    if not round_id:
+        return None
+
+    raw_mult: Any = None
+    for k in mult_keys:
+        if k in data and data[k] is not None:
+            raw_mult = data[k]
+            break
+    mult = parse_crash_multiplier(raw_mult)
+    if mult is None:
+        return None
+
+    next_round = None
+    for k in next_keys:
+        if data.get(k):
+            next_round = str(data[k])
+            break
+    source_ts = None
+    for k in ts_keys:
+        if data.get(k) is not None:
+            source_ts = str(data[k])
+            break
+
+    return DecodedRoundEvent(
+        round_id=round_id,
+        crash_multiplier=mult,
+        source_ts=source_ts,
+        phase="SETTLED",
+        next_round_id=next_round,
+        raw=data,
+    )
+
+
+def _decode_bcgame_gcm_event(payload: bytes) -> tuple[str, bytes] | None:
+    """Decode Socket.IO-binary BC.Game Crash /g/cm event name and protobuf body."""
+    if len(payload) < 8 or payload[0] != 0x04:
+        return None
+    # Typical live framing: \x04\x02\x05/g/cm<event_len><event_name><proto_body>
+    idx = payload.find(_GCM_PREFIX, 0, 24)
+    if idx < 0:
+        return None
+    pos = idx + len(_GCM_PREFIX)
+    if pos >= len(payload):
+        return None
+    name_len = payload[pos]
+    pos += 1
+    if name_len == 0:
+        # Initial snapshot or connect ack on /g/cm
+        return ("_connect", payload[pos:])
+    if name_len > 32 or pos + name_len > len(payload):
+        return None
+    try:
+        event_name = payload[pos : pos + name_len].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    return event_name, payload[pos + name_len :]
+
+
+def parse_bcgame_crash_frame(payload: str | bytes) -> DecodedRoundEvent | None:
+    """Parse live BC.Game Crash binary /g/cm protobuf frames or mock JSON frames."""
+    if isinstance(payload, bytes):
+        decoded = _decode_bcgame_gcm_event(payload)
+        if decoded is not None:
+            event_name, body = decoded
+            if event_name == "ed":
+                fields = _parse_proto_varints(body)
+                game_id = fields.get(1)
+                raw_rate = fields.get(6)
+                if game_id is not None and raw_rate is not None and raw_rate > 0:
+                    # BC.Game /g/cm `ed` field 6 encodes crash rate in hundredths (e.g. 183 -> 1.83x)
+                    rate_dec = (Decimal(raw_rate) / Decimal("100")).quantize(Decimal("0.01"))
+                    if rate_dec >= Decimal("1.00"):
+                        return DecodedRoundEvent(
+                            round_id=str(game_id),
+                            crash_multiplier=rate_dec,
+                            phase="SETTLED",
+                            raw={"bc_event": "ed", "rate_x100": raw_rate},
+                        )
+                return DecodedRoundEvent(round_id=str(game_id or ""), phase="HEARTBEAT", raw={"bc_event": "ed"})
+            if event_name == "pr":
+                fields = _parse_proto_varints(body)
+                game_id = fields.get(1)
+                return DecodedRoundEvent(
+                    round_id=str(game_id or ""),
+                    phase="BETTING_OPEN" if game_id is not None else "HEARTBEAT",
+                    raw={"bc_event": "pr"},
+                )
+            if event_name in ("pg", "bg", "st", "e_batch", "tb_batch", "_connect"):
+                return DecodedRoundEvent(round_id="", phase="HEARTBEAT", raw={"bc_event": event_name})
+            return DecodedRoundEvent(round_id="", phase="HEARTBEAT", raw={"bc_event": event_name})
+    elif isinstance(payload, str) and payload.startswith("0{"):
+        # Socket.IO Engine.IO open packet
+        return DecodedRoundEvent(round_id="", phase="HEARTBEAT", raw={"socketio": "open"})
+
+    return _parse_json_mock_frame(payload, expected_provider="bcgame")
+
+
+def parse_football_super_hero_frame(payload: str | bytes) -> DecodedRoundEvent | None:
+    """Parse live Football.com Super Hero WS frames (text & gzipped) or mock JSON frames.
+
+    Verified live protocol on wss://www.football.com/ws/ng/games/sporty-hero/v1/game-v2:
+      - 1|<round_id>|<remaining_ms>|<total_ms>   (BETTING_OPEN)
+      - 2|<round_id>|<elapsed_ms>                (FLYING start)
+      - 3|<round_id>|<current_multiplier>        (FLYING live tick)
+      - 4|<round_id>|<crash_multiplier>|<delay>  (SETTLED crash)
+      - 5|<next_round_id>                        (next round announced)
+      - gzip(12|<round_id>|<crash_multiplier>)   (settled confirmation / history)
+    """
+    text: str | None = None
+    if isinstance(payload, bytes):
+        if payload[:2] == b"\x1f\x8b":
+            try:
+                text = gzip.decompress(payload).decode("utf-8", errors="replace").strip()
+            except Exception:
+                return None
+        else:
+            try:
+                text = payload.decode("utf-8", errors="strict").strip()
+            except UnicodeDecodeError:
+                return None
+    else:
+        text = payload.strip()
+
+    if not text:
+        return None
+
+    # Ignore STOMP campaign/account messages entirely (contains no game odds)
+    if text.startswith(("CONNECTED", "MESSAGE", "RECEIPT", "ERROR")):
+        return None
+
+    if "|" in text and not text.startswith("{"):
+        parts = text.split("|")
+        code = parts[0].strip()
+        if code == "4" and len(parts) >= 3:
+            round_id = parts[1].strip()
+            mult = parse_crash_multiplier(parts[2].strip())
+            if round_id and mult is not None:
+                return DecodedRoundEvent(
+                    round_id=round_id,
+                    crash_multiplier=mult,
+                    phase="SETTLED",
+                    raw={"sh_code": "4"},
+                )
+        elif code == "12" and len(parts) >= 3:
+            round_id = parts[1].strip()
+            mult = parse_crash_multiplier(parts[2].strip())
+            if round_id and mult is not None:
+                return DecodedRoundEvent(
+                    round_id=round_id,
+                    crash_multiplier=mult,
+                    phase="SETTLED",
+                    raw={"sh_code": "12"},
+                )
+        elif code == "1" and len(parts) >= 2:
+            round_id = parts[1].strip()
+            if round_id:
+                return DecodedRoundEvent(
+                    round_id=round_id,
+                    phase="BETTING_OPEN",
+                    raw={"sh_code": "1"},
+                )
+        elif code == "2" and len(parts) >= 2:
+            round_id = parts[1].strip()
+            return DecodedRoundEvent(
+                round_id=round_id,
+                phase="FLYING",
+                raw={"sh_code": "2"},
+            )
+        elif code == "3" and len(parts) >= 3:
+            round_id = parts[1].strip()
+            live_str = parts[2].strip()
+            live_mult = live_str if _PIPE_MULT_RE.match(live_str) else None
+            return DecodedRoundEvent(
+                round_id=round_id,
+                phase="FLYING",
+                raw={"sh_code": "3", "live_multiplier": live_mult},
+            )
+        elif code == "5" and len(parts) >= 2:
+            next_id = parts[1].strip()
+            return DecodedRoundEvent(
+                round_id="",
+                next_round_id=next_id or None,
+                phase="HEARTBEAT",
+                raw={"sh_code": "5"},
+            )
+        elif code in ("14", "13", "11", "10", "6", "7", "8", "9"):
+            return DecodedRoundEvent(round_id="", phase="HEARTBEAT", raw={"sh_code": code})
+
+    return _parse_json_mock_frame(text, expected_provider="football")
+
+
+__all__ = [
+    "parse_bcgame_crash_frame",
+    "parse_football_super_hero_frame",
+]

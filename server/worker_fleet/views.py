@@ -226,6 +226,7 @@ class WorkerHeartbeatView(BaseWorkerAPIView):
                         "state": acc["state"],
                         "tab1_ws_age_sec": acc.get("tab1_ws_age_sec"),
                         "tab2_ws_age_sec": acc.get("tab2_ws_age_sec"),
+                        "tab_telemetry_json": acc.get("tab_telemetry_json") or {},
                     },
                 )
 
@@ -490,6 +491,7 @@ class DashboardWorkerOverviewView(APIView):
                         "state": acc.state,
                         "tab1_ws_age_sec": str(acc.tab1_ws_age_sec) if acc.tab1_ws_age_sec is not None else None,
                         "tab2_ws_age_sec": str(acc.tab2_ws_age_sec) if acc.tab2_ws_age_sec is not None else None,
+                        "tab_telemetry_json": acc.tab_telemetry_json or {},
                         "updated_at": acc.updated_at.isoformat(),
                     }
                 )
@@ -544,6 +546,10 @@ ALLOWED_DASHBOARD_COMMANDS = frozenset(
         "CONFIG_UPDATED",
         "START_LOGIN_SESSION",
         "STOP_LOGIN_SESSION",
+        "LAUNCH_BROWSERS",
+        "STOP_PROVIDER",
+        "SETUP_PANELS",
+        "START_WORKING",
     }
 )
 
@@ -1266,5 +1272,195 @@ class WorkerLoginSessionStatusView(BaseWorkerAPIView):
             session.save(update_fields=update_fields)
 
         return Response({"session": session.to_status_payload()}, status=status.HTTP_200_OK)
+
+
+def _filter_round_history(query_params):
+    """Apply optional provider, game, and ISO date filters to ProviderRoundHistory."""
+    from django.utils.dateparse import parse_date
+
+    qs = ProviderRoundHistory.objects.all()
+    provider = str(query_params.get("provider") or "").strip().lower()
+    game = str(query_params.get("game") or "").strip().lower()
+    date_from = str(query_params.get("date_from") or "").strip()
+    date_to = str(query_params.get("date_to") or "").strip()
+
+    if provider:
+        qs = qs.filter(provider=provider)
+    if game:
+        qs = qs.filter(game=game)
+    if date_from:
+        parsed_from = parse_date(date_from)
+        if parsed_from is not None:
+            qs = qs.filter(created_at__date__gte=parsed_from)
+    if date_to:
+        parsed_to = parse_date(date_to)
+        if parsed_to is not None:
+            qs = qs.filter(created_at__date__lte=parsed_to)
+    return qs
+
+
+class DashboardWorkerFeedsView(APIView):
+    """GET /terbet-api/v1/worker/dashboard/feeds/ — per-game summary and recent saved odds rounds."""
+
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        from django.db.models import Count, Max
+
+        try:
+            limit = max(1, min(500, int(request.query_params.get("limit") or 100)))
+        except (TypeError, ValueError):
+            limit = 100
+
+        base_qs = _filter_round_history(request.query_params)
+        total_matching = base_qs.count()
+
+        summary_rows = (
+            ProviderRoundHistory.objects.values("provider", "game")
+            .annotate(total_rounds=Count("id"), last_seen_at=Max("created_at"), last_pk=Max("id"))
+            .order_by("provider", "game")
+        )
+        latest_ids = [r["last_pk"] for r in summary_rows if r.get("last_pk")]
+        latest_by_id = {
+            obj.pk: obj for obj in ProviderRoundHistory.objects.filter(pk__in=latest_ids)
+        }
+        summary = []
+        for row in summary_rows:
+            latest = latest_by_id.get(row["last_pk"])
+            summary.append(
+                {
+                    "provider": row["provider"],
+                    "game": row["game"],
+                    "total_rounds": row["total_rounds"],
+                    "latest_round_id": latest.round_id if latest else None,
+                    "latest_multiplier": str(latest.crash_multiplier) if latest else None,
+                    "last_seen_at": row["last_seen_at"].isoformat() if row["last_seen_at"] else None,
+                }
+            )
+
+        rounds = [
+            {
+                "id": r.pk,
+                "provider": r.provider,
+                "game": r.game,
+                "round_id": r.round_id,
+                "crash_multiplier": str(r.crash_multiplier),
+                "source_ts": r.source_ts,
+                "receive_ts": r.receive_ts,
+                "data_source": r.data_source,
+                "validity_status": r.validity_status,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in base_qs.order_by("-created_at", "-id")[:limit]
+        ]
+
+        return Response(
+            {
+                "server_time": timezone.now().isoformat(),
+                "total_matching": total_matching,
+                "limit": limit,
+                "summary": summary,
+                "rounds": rounds,
+            }
+        )
+
+
+class DashboardWorkerFeedsExportView(APIView):
+    """GET /terbet-api/v1/worker/dashboard/feeds/export/?format=csv|json — export saved odds feeds."""
+
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        import csv
+        import json
+        from django.http import HttpResponse, StreamingHttpResponse
+
+        export_fmt = str(
+            request.query_params.get("export_format")
+            or request.query_params.get("format")
+            or "csv"
+        ).strip().lower()
+        if export_fmt not in ("csv", "json"):
+            return Response(
+                {"detail": "format must be 'csv' or 'json'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        qs = _filter_round_history(request.query_params).order_by("-created_at", "-id")
+        provider_tag = str(request.query_params.get("provider") or "all").strip().lower()
+        game_tag = str(request.query_params.get("game") or "all").strip().lower()
+        safe_provider = "".join(c for c in provider_tag if c.isalnum() or c in ("_", "-")) or "all"
+        safe_game = "".join(c for c in game_tag if c.isalnum() or c in ("_", "-")) or "all"
+        stamp = timezone.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"terbet_feeds_{safe_provider}_{safe_game}_{stamp}.{export_fmt}"
+
+        if export_fmt == "json":
+            rows = [
+                {
+                    "provider": r.provider,
+                    "game": r.game,
+                    "round_id": r.round_id,
+                    "crash_multiplier": str(r.crash_multiplier),
+                    "source_ts": r.source_ts,
+                    "receive_ts": r.receive_ts,
+                    "data_source": r.data_source,
+                    "validity_status": r.validity_status,
+                    "created_at": r.created_at.isoformat(),
+                }
+                for r in qs.iterator(chunk_size=1000)
+            ]
+            resp = HttpResponse(
+                json.dumps(
+                    {
+                        "exported_at": timezone.now().isoformat(),
+                        "count": len(rows),
+                        "filters": {"provider": provider_tag, "game": game_tag},
+                        "rounds": rows,
+                    },
+                    indent=2,
+                ),
+                content_type="application/json; charset=utf-8",
+            )
+            resp["Content-Disposition"] = f'attachment; filename="{filename}"'
+            return resp
+
+        class _Echo:
+            def write(self, value: str) -> str:
+                return value
+
+        def _csv_stream():
+            writer = csv.writer(_Echo())
+            yield writer.writerow(
+                [
+                    "provider",
+                    "game",
+                    "round_id",
+                    "crash_multiplier",
+                    "source_ts",
+                    "receive_ts",
+                    "data_source",
+                    "validity_status",
+                    "created_at",
+                ]
+            )
+            for r in qs.iterator(chunk_size=1000):
+                yield writer.writerow(
+                    [
+                        r.provider,
+                        r.game,
+                        r.round_id,
+                        str(r.crash_multiplier),
+                        r.source_ts,
+                        r.receive_ts,
+                        r.data_source,
+                        r.validity_status,
+                        r.created_at.isoformat(),
+                    ]
+                )
+
+        resp = StreamingHttpResponse(_csv_stream(), content_type="text/csv; charset=utf-8")
+        resp["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return resp
+
 
 

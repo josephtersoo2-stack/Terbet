@@ -668,71 +668,210 @@ class WorkerSupervisor:
             pcfg = provider_cfgs.get(pid, default_provider_cfgs[pid])
             if not pcfg.enabled:
                 continue
-            tabs = _build_provider_tabs(pid, self.env.mock_base_url, pcfg)
-            game_2_name = tabs[1].game if len(tabs) > 1 else ""
-            resolved_proxy = self._resolve_provider_proxy_safe(pid, pcfg)
-            managed = await self.pool.launch_provider(
-                ProviderBrowserConfig(
-                    provider=pid,
-                    user_data_dir=self.env.profiles_dir / pid,
-                    game_1=tabs[0].game,
-                    game_2=game_2_name,
-                    proxy=resolved_proxy.to_playwright_proxy(),
-                    headless=self.env.headless,
+            try:
+                tabs = _build_provider_tabs(pid, self.env.mock_base_url, pcfg)
+                game_2_name = tabs[1].game if len(tabs) > 1 else ""
+                resolved_proxy = self._resolve_provider_proxy_safe(pid, pcfg)
+                managed = await self.pool.launch_provider(
+                    ProviderBrowserConfig(
+                        provider=pid,
+                        user_data_dir=self.env.profiles_dir / pid,
+                        game_1=tabs[0].game,
+                        game_2=game_2_name,
+                        proxy=resolved_proxy.to_playwright_proxy(),
+                        headless=self.env.headless,
+                    )
                 )
+                adapter_cls = adapter_cls_map[pid]
+                adapter = adapter_cls(
+                    tabs=tabs,
+                    mode=pcfg.mode,
+                    db=self.db,
+                    risk_manager=self.risk_manager,
+                    wallet_lock=self.wallet_lock,
+                    watchdog=self.watchdog,
+                    cold_wave_policy=(
+                        self.config_bundle.cold_wave_policy if self.config_bundle else ColdWavePolicy()
+                    ),
+                    journal=self.journal,
+                    outbox=self.outbox,
+                    risk_snapshot_builder=self._build_risk_snapshot,
+                    capture_jpeg=self.pool.capture_jpeg,
+                    on_alert=self._on_provider_alert,
+                    on_event=self._on_provider_event,
+                    on_multiplier_tick=self._on_multiplier_tick,
+                    on_auto_snapshot=self._on_auto_snapshot,
+                )
+                adapter.attach_pages(managed.tab_1, managed.tab_2)
+                self.adapters[pid] = adapter
+
+                # Apply boot safety gates BEFORE navigating/opening live rounds
+                if self.boot_state.emergency_stopped:
+                    adapter.provider_halted_state = TabState.EMERGENCY_STOP
+                    for rt in adapter.tabs.values():
+                        if rt.fsm.state != TabState.EMERGENCY_STOP:
+                            rt.fsm.transition(TabState.EMERGENCY_STOP)
+                elif pid in self.boot_state.locked_providers:
+                    adapter.provider_halted_state = TabState.RECONCILIATION_REQUIRED
+                    for rt in adapter.tabs.values():
+                        if rt.fsm.state != TabState.RECONCILIATION_REQUIRED:
+                            rt.fsm.transition(TabState.RECONCILIATION_REQUIRED)
+                elif not self.config_verified:
+                    adapter.provider_halted_state = TabState.CONFIG_STALE
+                    for rt in adapter.tabs.values():
+                        if rt.fsm.state != TabState.CONFIG_STALE:
+                            rt.fsm.transition(TabState.CONFIG_STALE)
+
+                # Navigate strictly the configured tabs
+                nav_coros = [managed.tab_1.goto(tabs[0].url, wait_until="domcontentloaded")]
+                if len(tabs) > 1 and managed.tab_2 is not None:
+                    nav_coros.append(managed.tab_2.goto(tabs[1].url, wait_until="domcontentloaded"))
+                await asyncio.gather(*nav_coros, return_exceptions=True)
+
+                status_label, exit_info = await self._check_proxy_exit_ip(pid, managed, resolved_proxy)
+                self._proxies[pid] = resolved_proxy
+                self._proxy_fingerprints[pid] = resolved_proxy.fingerprint()
+                if self._proxy_status.get(pid) != "error":
+                    self._proxy_status[pid] = status_label
+                    self._proxy_exit_info[pid] = exit_info
+            except Exception as exc:
+                logger.error("Boot launch failed for %s (continuing other providers): %s", pid, exc)
+
+    async def _launch_single_provider(
+        self,
+        pid: str,
+        *,
+        game_1: str | None = None,
+        game_2: str | None = None,
+    ) -> dict[str, Any]:
+        """Launch or reload one isolated provider browser with the selected games and start streaming odds."""
+        adapter_cls_map = {
+            "bcgame": BcGameAdapter,
+            "football": FootballAdapter,
+            "ilotbet": IlotBetAdapter,
+        }
+        if pid not in adapter_cls_map:
+            raise ValueError(f"unsupported_provider:{pid}")
+
+        default_g1 = {"bcgame": "crash", "football": "super_hero", "ilotbet": "best_aviator"}[pid]
+        default_g2 = "" if pid == "bcgame" else "aviator"
+        existing_pcfg = self.config_bundle.providers.get(pid) if self.config_bundle else None
+        resolved_g1 = (game_1 if game_1 is not None else (existing_pcfg.game_1 if existing_pcfg else default_g1)).strip() or default_g1
+        resolved_g2 = (game_2 if game_2 is not None else (existing_pcfg.game_2 if existing_pcfg else default_g2)).strip()
+        mode = existing_pcfg.mode if existing_pcfg else ProviderMode.OBSERVE_ONLY
+        pcfg = ProviderRuntimeConfig(
+            provider=pid,
+            enabled=True,
+            mode=mode,
+            game_1=resolved_g1,
+            game_2=resolved_g2,
+            proxy=existing_pcfg.proxy if existing_pcfg else None,
+        )
+
+        # Cancel any existing watchdogs & close old context cleanly before relaunching
+        self._cancel_provider_watchdogs(pid)
+        await self.pool.close_provider(pid)
+
+        tabs = _build_provider_tabs(pid, self.env.mock_base_url, pcfg)
+        game_2_name = tabs[1].game if len(tabs) > 1 else ""
+        resolved_proxy = self._resolve_provider_proxy_safe(pid, pcfg)
+        managed = await self.pool.launch_provider(
+            ProviderBrowserConfig(
+                provider=pid,
+                user_data_dir=self.env.profiles_dir / pid,
+                game_1=tabs[0].game,
+                game_2=game_2_name,
+                proxy=resolved_proxy.to_playwright_proxy(),
+                headless=self.env.headless,
             )
-            adapter_cls = adapter_cls_map[pid]
-            adapter = adapter_cls(
-                tabs=tabs,
-                mode=pcfg.mode,
-                db=self.db,
-                risk_manager=self.risk_manager,
-                wallet_lock=self.wallet_lock,
-                watchdog=self.watchdog,
-                cold_wave_policy=(
-                    self.config_bundle.cold_wave_policy if self.config_bundle else ColdWavePolicy()
-                ),
-                journal=self.journal,
-                outbox=self.outbox,
-                risk_snapshot_builder=self._build_risk_snapshot,
-                capture_jpeg=self.pool.capture_jpeg,
-                on_alert=self._on_provider_alert,
-                on_event=self._on_provider_event,
-                on_multiplier_tick=self._on_multiplier_tick,
-                on_auto_snapshot=self._on_auto_snapshot,
-            )
-            adapter.attach_pages(managed.tab_1, managed.tab_2)
-            self.adapters[pid] = adapter
+        )
+        adapter_cls = adapter_cls_map[pid]
+        adapter = adapter_cls(
+            tabs=tabs,
+            mode=pcfg.mode,
+            db=self.db,
+            risk_manager=self.risk_manager,
+            wallet_lock=self.wallet_lock,
+            watchdog=self.watchdog,
+            cold_wave_policy=(
+                self.config_bundle.cold_wave_policy if self.config_bundle else ColdWavePolicy()
+            ),
+            journal=self.journal,
+            outbox=self.outbox,
+            risk_snapshot_builder=self._build_risk_snapshot,
+            capture_jpeg=self.pool.capture_jpeg,
+            on_alert=self._on_provider_alert,
+            on_event=self._on_provider_event,
+            on_multiplier_tick=self._on_multiplier_tick,
+            on_auto_snapshot=self._on_auto_snapshot,
+        )
+        adapter.attach_pages(managed.tab_1, managed.tab_2)
+        self.adapters[pid] = adapter
 
-            # Apply boot safety gates BEFORE navigating/opening live rounds
-            if self.boot_state.emergency_stopped:
-                adapter.provider_halted_state = TabState.EMERGENCY_STOP
-                for rt in adapter.tabs.values():
-                    if rt.fsm.state != TabState.EMERGENCY_STOP:
-                        rt.fsm.transition(TabState.EMERGENCY_STOP)
-            elif pid in self.boot_state.locked_providers:
-                adapter.provider_halted_state = TabState.RECONCILIATION_REQUIRED
-                for rt in adapter.tabs.values():
-                    if rt.fsm.state != TabState.RECONCILIATION_REQUIRED:
-                        rt.fsm.transition(TabState.RECONCILIATION_REQUIRED)
-            elif not self.config_verified:
-                adapter.provider_halted_state = TabState.CONFIG_STALE
-                for rt in adapter.tabs.values():
-                    if rt.fsm.state != TabState.CONFIG_STALE:
-                        rt.fsm.transition(TabState.CONFIG_STALE)
+        if self.boot_state and self.boot_state.emergency_stopped:
+            adapter.provider_halted_state = TabState.EMERGENCY_STOP
+            for rt in adapter.tabs.values():
+                if rt.fsm.state != TabState.EMERGENCY_STOP:
+                    rt.fsm.transition(TabState.EMERGENCY_STOP)
+        elif self.boot_state and pid in self.boot_state.locked_providers:
+            adapter.provider_halted_state = TabState.RECONCILIATION_REQUIRED
+            for rt in adapter.tabs.values():
+                if rt.fsm.state != TabState.RECONCILIATION_REQUIRED:
+                    rt.fsm.transition(TabState.RECONCILIATION_REQUIRED)
+        elif not self.config_verified:
+            adapter.provider_halted_state = TabState.CONFIG_STALE
+            for rt in adapter.tabs.values():
+                if rt.fsm.state != TabState.CONFIG_STALE:
+                    rt.fsm.transition(TabState.CONFIG_STALE)
 
-            # Navigate strictly the configured tabs
-            nav_coros = [managed.tab_1.goto(tabs[0].url, wait_until="domcontentloaded")]
-            if len(tabs) > 1 and managed.tab_2 is not None:
-                nav_coros.append(managed.tab_2.goto(tabs[1].url, wait_until="domcontentloaded"))
-            await asyncio.gather(*nav_coros)
+        nav_coros = [managed.tab_1.goto(tabs[0].url, wait_until="domcontentloaded")]
+        if len(tabs) > 1 and managed.tab_2 is not None:
+            nav_coros.append(managed.tab_2.goto(tabs[1].url, wait_until="domcontentloaded"))
+        await asyncio.gather(*nav_coros, return_exceptions=True)
 
-            status_label, exit_info = await self._check_proxy_exit_ip(pid, managed, resolved_proxy)
-            self._proxies[pid] = resolved_proxy
-            self._proxy_fingerprints[pid] = resolved_proxy.fingerprint()
-            if self._proxy_status.get(pid) != "error":
-                self._proxy_status[pid] = status_label
-                self._proxy_exit_info[pid] = exit_info
+        status_label, exit_info = await self._check_proxy_exit_ip(pid, managed, resolved_proxy)
+        self._proxies[pid] = resolved_proxy
+        self._proxy_fingerprints[pid] = resolved_proxy.fingerprint()
+        if self._proxy_status.get(pid) != "error":
+            self._proxy_status[pid] = status_label
+            self._proxy_exit_info[pid] = exit_info
+
+        # Start WS watchdogs immediately so odds start streaming & saving to DB right away
+        self._start_provider_watchdogs(pid)
+
+        return {
+            "provider": pid,
+            "launched": True,
+            "games": [t.game for t in tabs],
+            "tabs": {g: adapter.get_tab_telemetry(g) for g in adapter.tabs},
+        }
+
+    async def _stop_single_provider(self, pid: str, *, force: bool = False) -> dict[str, Any]:
+        """Gracefully close one provider browser and free RAM."""
+        adapter = self.adapters.get(pid)
+        if adapter is not None and not force and not self._provider_can_safely_restart(pid):
+            raise RuntimeError("open_ladder_requires_force")
+        self._cancel_provider_watchdogs(pid)
+        await self.pool.close_provider(pid)
+        if adapter is not None:
+            adapter.provider_halted_state = TabState.PAUSED
+            for rt in adapter.tabs.values():
+                rt.browser_running = False
+                rt.game_open = False
+                rt.panel_ready = False
+                rt.panel_status = "STOPPED"
+                rt.panel_detail = "Browser stopped by operator."
+                if rt.fsm.state not in (
+                    TabState.EMERGENCY_STOP,
+                    TabState.RECONCILIATION_REQUIRED,
+                    TabState.BET_UNKNOWN,
+                    TabState.PAUSED,
+                ):
+                    try:
+                        rt.fsm.transition(TabState.PAUSED)
+                    except StateTransitionError:
+                        pass
+        return {"provider": pid, "stopped": True}
 
     def build_heartbeat_payload(self, status: str = "ONLINE") -> dict[str, Any]:
         vm = psutil.virtual_memory()
@@ -754,6 +893,7 @@ class WorkerSupervisor:
             exit_info = self._proxy_exit_info.get(pid) or self._proxy_status.get(pid) or (
                 "direct" if not self.env.proxy_by_provider.get(pid) else "configured"
             )
+            tab_telemetry = {g: adapter.get_tab_telemetry(g) for g in adapter._game_priority}
             accounts.append(
                 {
                     "provider": pid,
@@ -768,6 +908,7 @@ class WorkerSupervisor:
                     "state": tab_state,
                     "tab1_ws_age_sec": ws1,
                     "tab2_ws_age_sec": ws2,
+                    "tab_telemetry_json": tab_telemetry,
                 }
             )
         return {
@@ -998,6 +1139,146 @@ class WorkerSupervisor:
                 note="closed by operator",
             )
             return "ACKED", {"provider": pid, "stopped": stopped}
+
+        if ctype == "LAUNCH_BROWSERS":
+            raw_targets = payload.get("providers") or []
+            stop_unselected = bool(payload.get("stop_unselected", False))
+            if not isinstance(raw_targets, list) or not raw_targets:
+                return "REJECTED", {"reason": "select_at_least_one_provider"}
+
+            parsed_targets: list[tuple[str, str | None, str | None]] = []
+            selected_ids: set[str] = set()
+            for item in raw_targets:
+                if isinstance(item, str):
+                    pid = item.strip().lower()
+                    g1 = g2 = None
+                elif isinstance(item, dict):
+                    pid = str(item.get("provider") or "").strip().lower()
+                    g1 = str(item["game_1"]).strip() if "game_1" in item and item["game_1"] is not None else None
+                    g2 = str(item["game_2"]).strip() if "game_2" in item and item["game_2"] is not None else None
+                else:
+                    continue
+                if pid in ("bcgame", "football", "ilotbet") and pid not in selected_ids:
+                    selected_ids.add(pid)
+                    parsed_targets.append((pid, g1, g2))
+
+            if not parsed_targets:
+                return "REJECTED", {"reason": "no_valid_providers_selected"}
+
+            results: dict[str, Any] = {}
+            stopped_ids: list[str] = []
+            if stop_unselected:
+                for existing_pid in list(self.adapters.keys()):
+                    if existing_pid not in selected_ids:
+                        try:
+                            await self._stop_single_provider(existing_pid)
+                            stopped_ids.append(existing_pid)
+                        except Exception as exc:
+                            results[existing_pid] = {"stopped": False, "error": str(exc)[:160]}
+
+            for pid, g1, g2 in parsed_targets:
+                try:
+                    results[pid] = await self._launch_single_provider(pid, game_1=g1, game_2=g2)
+                except Exception as exc:
+                    logger.error("LAUNCH_BROWSERS failed for %s: %s", pid, exc)
+                    results[pid] = {"provider": pid, "launched": False, "error": str(exc)[:200]}
+
+            await self.send_heartbeat_once()
+            ok_any = any(bool(v.get("launched")) for v in results.values())
+            return (
+                ("ACKED" if ok_any else "REJECTED"),
+                {"results": results, "stopped_unselected": stopped_ids},
+            )
+
+        if ctype == "STOP_PROVIDER":
+            pid = str(payload.get("provider") or "").strip().lower()
+            force = bool(payload.get("force", False))
+            if pid not in ("bcgame", "football", "ilotbet"):
+                return "REJECTED", {"reason": f"unknown_provider:{pid}"}
+            try:
+                res = await self._stop_single_provider(pid, force=force)
+            except Exception as exc:
+                return "REJECTED", {"reason": str(exc)[:200]}
+            await self.send_heartbeat_once()
+            return "ACKED", res
+
+        if ctype == "SETUP_PANELS":
+            if bool(payload.get("sync_config", True)):
+                await self.sync_remote_config()
+            target_pid = str(payload.get("provider") or "").strip().lower()
+            target_ids = [target_pid] if target_pid else list(self.adapters.keys())
+            if target_pid and target_pid not in self.adapters:
+                return "REJECTED", {"reason": f"provider_not_running:{target_pid}"}
+            report: dict[str, Any] = {}
+            for pid in target_ids:
+                adapter = self.adapters[pid]
+                tab_reports: dict[str, Any] = {}
+                for gname in adapter._game_priority:
+                    tab_reports[gname] = await adapter.setup_tab_panel(gname)
+                report[pid] = {
+                    "auth_ok": adapter.auth_ok,
+                    "balance_ngn": str(adapter.balance_ngn),
+                    "tabs": tab_reports,
+                }
+            await self.send_heartbeat_once()
+            return "ACKED", {
+                "config_version": self.config_bundle.config_version if self.config_bundle else 0,
+                "report": report,
+            }
+
+        if ctype == "START_WORKING":
+            raw_pids = payload.get("providers") or []
+            if isinstance(raw_pids, list) and raw_pids:
+                target_ids = [str(p).strip().lower() for p in raw_pids if str(p).strip().lower() in self.adapters]
+            else:
+                target_ids = list(self.adapters.keys())
+            if not target_ids:
+                return "REJECTED", {"reason": "no_running_browsers"}
+
+            if not self.config_verified:
+                return "REJECTED", {"reason": "config_not_verified"}
+            if self.reconciler.is_emergency_stopped():
+                return "REJECTED", {"reason": "emergency_stop_active"}
+
+            started: list[str] = []
+            blocked: list[str] = []
+            for pid in target_ids:
+                adapter = self.adapters[pid]
+                blockers = self.reconciler.build_resume_blockers(pid)
+                if blockers["has_unresolved_reconciliation"] or blockers["has_bet_unknown"]:
+                    blocked.append(f"{pid}:reconciliation_required")
+                    continue
+                if not any(rt.browser_running for rt in adapter.tabs.values()):
+                    blocked.append(f"{pid}:browser_stopped")
+                    continue
+                if not adapter.auth_ok:
+                    blocked.append(f"{pid}:auth_required")
+                    continue
+
+                pcfg = self.config_bundle.providers.get(pid) if self.config_bundle else None
+                if pcfg is not None:
+                    adapter.mode = pcfg.mode
+                adapter.provider_halted_state = None
+                for rt in adapter.tabs.values():
+                    if not rt.browser_running:
+                        continue
+                    if rt.fsm.state != TabState.OBSERVING:
+                        try:
+                            rt.fsm.resume(
+                                ResumeContext(
+                                    auth_ok=adapter.auth_ok,
+                                    config_verified=self.config_verified,
+                                    manual_resume_approved=bool(payload.get("manual_resume_approved", True)),
+                                )
+                            )
+                        except StateTransitionError as exc:
+                            blocked.append(f"{pid}/{rt.spec.game}:{exc}")
+                started.append(pid)
+
+            await self.send_heartbeat_once()
+            if not started:
+                return "REJECTED", {"started": started, "blocked": blocked, "reason": "; ".join(blocked) or "none_started"}
+            return "ACKED", {"started": started, "blocked": blocked}
 
         return "REJECTED", {"reason": f"unsupported_command:{ctype}"}
 

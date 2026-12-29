@@ -1080,3 +1080,136 @@ def test_login_session_lifecycle_one_time_claim_and_guards(settings, django_capt
     assert s2.token_encrypted == ""
 
 
+@pytest.mark.django_db
+def test_tab_telemetry_and_launcher_commands(settings):
+    settings.TERBET_WORKER_API_TOKEN = "worker-secret-ops"
+    staff = get_user_model().objects.create_user(
+        username="ops_staff", password="pw", is_staff=True
+    )
+    staff_client = APIClient()
+    staff_client.force_authenticate(user=staff)
+
+    worker_client = APIClient()
+    worker_client.credentials(HTTP_AUTHORIZATION="Bearer worker-secret-ops")
+
+    # 1. Heartbeat saves tab_telemetry_json cleanly
+    hb_res = worker_client.post(
+        reverse("worker-heartbeat"),
+        {
+            "worker_id": "vps-ops-01",
+            "status": "ONLINE",
+            "accounts": [
+                {
+                    "provider": "football",
+                    "mode": "OBSERVE_ONLY",
+                    "tab1_game": "super_hero",
+                    "tab2_game": "aviator",
+                    "auth_ok": True,
+                    "balance_ngn": "40.00",
+                    "state": "OBSERVING",
+                    "tab_telemetry_json": {
+                        "super_hero": {
+                            "game": "super_hero",
+                            "browser_running": True,
+                            "game_open": True,
+                            "ws_connected": True,
+                            "ws_frame_count": 12,
+                            "panel_ready": True,
+                            "panel_status": "READY",
+                            "rounds_captured": 3,
+                            "last_multiplier": "1.58",
+                        }
+                    },
+                }
+            ],
+        },
+        format="json",
+    )
+    assert hb_res.status_code == 200
+
+    ov = staff_client.get(reverse("worker-dashboard-overview"))
+    assert ov.status_code == 200
+    acc = ov.json()["accounts"][0]
+    assert acc["tab_telemetry_json"]["super_hero"]["panel_status"] == "READY"
+    assert acc["tab_telemetry_json"]["super_hero"]["ws_frame_count"] == 12
+
+    # 2. All 4 new lifecycle commands accepted by dashboard command endpoint
+    cmd_url = reverse("worker-dashboard-commands")
+    for ctype, payload in [
+        ("LAUNCH_BROWSERS", {"providers": [{"provider": "football", "game_1": "super_hero", "game_2": "aviator"}]}),
+        ("SETUP_PANELS", {"sync_config": True}),
+        ("START_WORKING", {"manual_resume_approved": True}),
+        ("STOP_PROVIDER", {"provider": "football"}),
+    ]:
+        res = staff_client.post(
+            cmd_url,
+            {"worker_id": "vps-ops-01", "command_type": ctype, "payload_json": payload},
+            format="json",
+        )
+        assert res.status_code == 201, f"{ctype} failed: {res.content}"
+        assert res.json()["command_type"] == ctype
+
+
+@pytest.mark.django_db
+def test_dashboard_feeds_and_exports():
+    import json
+
+    staff = get_user_model().objects.create_user(
+        username="feed_staff", password="pw", is_staff=True
+    )
+    regular = get_user_model().objects.create_user(
+        username="feed_user", password="pw", is_staff=False
+    )
+
+    ProviderRoundHistory.objects.create(
+        provider="football", game="super_hero", round_id="5776744", crash_multiplier=Decimal("1.00")
+    )
+    ProviderRoundHistory.objects.create(
+        provider="football", game="super_hero", round_id="5776745", crash_multiplier=Decimal("2.45")
+    )
+    ProviderRoundHistory.objects.create(
+        provider="bcgame", game="crash", round_id="88001", crash_multiplier=Decimal("1.83")
+    )
+
+    feeds_url = reverse("worker-dashboard-feeds")
+    export_url = reverse("worker-dashboard-feeds-export")
+
+    anon = APIClient()
+    assert anon.get(feeds_url).status_code in (401, 403)
+    assert anon.get(export_url).status_code in (401, 403)
+
+    non_staff = APIClient()
+    non_staff.force_authenticate(user=regular)
+    assert non_staff.get(feeds_url).status_code == 403
+    assert non_staff.get(export_url).status_code == 403
+
+    staff_client = APIClient()
+    staff_client.force_authenticate(user=staff)
+
+    res = staff_client.get(feeds_url, {"provider": "football", "game": "super_hero"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["total_matching"] == 2
+    assert len(body["summary"]) == 2
+    assert body["rounds"][0]["crash_multiplier"] in ("2.45", "1.00")
+
+    # CSV export
+    csv_res = staff_client.get(export_url, {"export_format": "csv", "provider": "bcgame"})
+    assert csv_res.status_code == 200
+    assert "text/csv" in csv_res["Content-Type"]
+    assert "attachment;" in csv_res["Content-Disposition"]
+    csv_text = b"".join(csv_res.streaming_content).decode("utf-8")
+    assert "provider,game,round_id,crash_multiplier" in csv_text
+    assert "bcgame,crash,88001,1.83" in csv_text
+    assert "super_hero" not in csv_text
+
+    # JSON export
+    json_res = staff_client.get(export_url, {"export_format": "json", "provider": "football"})
+    assert json_res.status_code == 200
+    assert "application/json" in json_res["Content-Type"]
+    payload = json.loads(json_res.content.decode("utf-8"))
+    assert payload["count"] == 2
+    assert all(r["provider"] == "football" for r in payload["rounds"])
+
+    # Invalid format rejected
+    assert staff_client.get(export_url, {"export_format": "xml"}).status_code == 400

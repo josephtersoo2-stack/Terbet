@@ -163,6 +163,14 @@ class ProviderRuntimeTab:
     current_step: int = 0
     ladder_total_staked_ngn: Decimal = Decimal("0.00")
     sniffer: WebSocketSniffer | None = None
+    browser_running: bool = False
+    game_open: bool = False
+    panel_ready: bool = False
+    panel_status: str = "STOPPED"
+    panel_detail: str = ""
+    detected_currency: str = ""
+    rounds_captured: int = 0
+    last_feed_at: str | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -280,6 +288,148 @@ class BaseProviderAdapter:
             )
             sniffer.attach(page)
             rt.sniffer = sniffer
+            rt.browser_running = True
+            rt.game_open = True
+            if rt.panel_status == "STOPPED":
+                rt.panel_status = "WAITING_SETUP"
+                rt.panel_detail = "Browser running; run Setup Panels to verify controls & balance."
+
+    async def setup_tab_panel(self, game: str) -> dict[str, Any]:
+        """Non-destructively verify game open, dismiss tutorial overlays, read NGN balance, and configure panel."""
+        rt = self.tabs.get(game)
+        page = self._pages.get(game)
+        if rt is None or page is None:
+            return {
+                "game": game,
+                "browser_running": False,
+                "game_open": False,
+                "panel_ready": False,
+                "panel_status": "STOPPED",
+                "panel_detail": "Browser tab is not running.",
+            }
+
+        rt.browser_running = True
+        cur_url = ""
+        try:
+            cur_url = str(getattr(page, "url", "") or "")
+        except Exception:
+            cur_url = ""
+        rt.game_open = bool(cur_url and not cur_url.startswith("about:"))
+
+        if not rt.game_open:
+            rt.panel_ready = False
+            rt.panel_status = "ERROR"
+            rt.panel_detail = "Tab has no game page loaded."
+            return self.get_tab_telemetry(game)
+
+        # 1. Dismiss harmless first-run tutorial popups (e.g. Super Hero "Got it")
+        try:
+            got_it = page.locator("button:has-text('Got it')").first
+            if await got_it.count() > 0 and await got_it.is_visible():
+                await got_it.click(timeout=2000)
+        except Exception:
+            pass
+
+        # 2. Check for visible NGN balance text anywhere in top HUD as non-destructive fallback
+        try:
+            bal_match = await page.evaluate(
+                """() => {
+                    const text = (document.body?.innerText || '').replace(/\\s+/g, ' ');
+                    const m = text.match(/NGN\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)/i);
+                    return m ? m[1] : null;
+                }"""
+            )
+            if bal_match:
+                cleaned = str(bal_match).replace(",", "").strip()
+                parsed_bal = Decimal(cleaned).quantize(Decimal("0.01"))
+                if parsed_bal >= Decimal("0"):
+                    self.balance_ngn = parsed_bal
+                    rt.detected_currency = "NGN"
+        except Exception:
+            pass
+
+        # 3. Check for visible auth wall / CAPTCHA overlay
+        if rt.sniffer is not None:
+            try:
+                auth_hit = await rt.sniffer.detect_auth_wall(page)
+            except Exception:
+                auth_hit = None
+            if auth_hit:
+                self.auth_ok = False
+                rt.panel_ready = False
+                rt.panel_status = "AUTH_REQUIRED"
+                rt.panel_detail = f"Auth/CAPTCHA visible: {auth_hit}"
+                return self.get_tab_telemetry(game)
+
+        # 4. Run GamePanelDriver non-destructive panel setup (toggles/tabs only, zero bets)
+        driver = rt.spec.driver
+        if driver is not None:
+            try:
+                target = await driver.open_game(page) if hasattr(driver, "open_game") else page
+                await driver.ensure_panel_ready(target)
+                try:
+                    bal = await driver.read_balance(target)
+                    self.balance_ngn = bal
+                    rt.detected_currency = "NGN"
+                except Exception:
+                    pass
+                rt.panel_ready = True
+                rt.panel_status = "READY"
+                rt.panel_detail = "Panel toggles, mode tabs, and NGN verified."
+            except Exception as exc:
+                msg = str(exc).strip()[:180]
+                ws_live = bool(rt.sniffer and rt.sniffer.status.ws_frame_count > 0)
+                rt.panel_ready = False
+                rt.panel_status = "FEED_ONLY" if ws_live else "NEEDS_CALIBRATION"
+                rt.panel_detail = f"Odds streaming active; panel needs calibration: {msg}" if ws_live else msg
+        else:
+            ws_live = bool(rt.sniffer and rt.sniffer.status.ws_frame_count > 0)
+            rt.panel_ready = ws_live
+            rt.panel_status = "READY" if ws_live else "WAITING_WS"
+            rt.panel_detail = "Streaming live feed." if ws_live else "Waiting for WebSocket frames."
+
+        return self.get_tab_telemetry(game)
+
+    def get_tab_telemetry(self, game: str) -> dict[str, Any]:
+        """Return JSON-serializable live status for one game tab."""
+        rt = self.tabs[game]
+        page = self._pages.get(game)
+        cur_url = ""
+        if page is not None:
+            try:
+                raw_url = str(getattr(page, "url", "") or "")
+                # Strip query string so session tokens are never exported in telemetry
+                cur_url = raw_url.split("?", 1)[0][:180]
+            except Exception:
+                cur_url = ""
+        ws_age = str(rt.sniffer.status.ws_frame_age_sec()) if rt.sniffer else None
+        ws_frames = rt.sniffer.status.ws_frame_count if rt.sniffer else 0
+        ws_opens = rt.sniffer.status.ws_open_count if rt.sniffer else 0
+        live_mult = (
+            str(rt.sniffer.status.last_live_multiplier)
+            if (rt.sniffer and rt.sniffer.status.last_live_multiplier is not None)
+            else None
+        )
+        last_settled = self.last_multiplier_by_game.get(game)
+        return {
+            "game": game,
+            "browser_running": rt.browser_running,
+            "game_open": rt.game_open,
+            "ws_connected": ws_frames > 0 or ws_opens > 0,
+            "ws_frame_count": ws_frames,
+            "ws_open_count": ws_opens,
+            "ws_age_sec": ws_age,
+            "panel_ready": rt.panel_ready,
+            "panel_status": rt.panel_status,
+            "panel_detail": rt.panel_detail,
+            "detected_currency": rt.detected_currency,
+            "rounds_captured": rt.rounds_captured,
+            "last_round_id": self.last_round_id_by_game.get(game) or None,
+            "last_multiplier": str(last_settled) if last_settled is not None else live_mult,
+            "last_feed_at": rt.last_feed_at,
+            "current_url": cur_url,
+            "state": rt.fsm.state.value,
+        }
 
     async def _handle_watchdog_alert(
         self,
@@ -352,6 +502,8 @@ class BaseProviderAdapter:
             if not inserted:
                 return
 
+            rt.rounds_captured += 1
+            rt.last_feed_at = datetime.now(timezone.utc).isoformat()
             rt.recent_multipliers.append(event.crash_multiplier)
             self.last_multiplier_by_game[game] = event.crash_multiplier
             self.last_round_id_by_game[game] = event.round_id

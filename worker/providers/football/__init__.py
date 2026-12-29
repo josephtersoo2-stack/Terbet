@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from worker.browsers.live_parsers import parse_football_super_hero_frame
 from worker.providers.base import BaseProviderAdapter, ProviderTabSpec, make_json_crash_parser
 from worker.providers.drivers.spribe_aviator import make_football_aviator_driver
 from worker.providers.drivers.super_hero import SuperHeroDriver
 
-FOOTBALL_SUPER_HERO_PARSER = make_json_crash_parser(expected_provider="football")
+FOOTBALL_SUPER_HERO_PARSER = parse_football_super_hero_frame
 FOOTBALL_GAME2_PARSER = make_json_crash_parser(expected_provider="football")
 
 

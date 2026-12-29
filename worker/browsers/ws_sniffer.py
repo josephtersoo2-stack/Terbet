@@ -81,7 +81,7 @@ async def default_connection_overlay_detector(page: Any, text_marker: str = "Con
 
 
 async def default_auth_wall_detector(page: Any, markers: tuple[str, ...] = ("CAPTCHA", "verify you are human", "Log in to continue", "Sign in required")) -> str | None:
-    """Detect login walls or CAPTCHAs in page or nested iframes without bypassing."""
+    """Detect visible login walls or CAPTCHAs in page or nested iframes without bypassing."""
     for frame in getattr(page, "frames", [page]):
         try:
             hit = await frame.evaluate(
@@ -93,9 +93,15 @@ async def default_auth_wall_detector(page: Any, markers: tuple[str, ...] = ("CAP
                             return attrEl.getAttribute('data-auth-reason') || 'auth_or_captcha_wall';
                         }
                     }
-                    const text = (document.body ? document.body.innerText : '').toLowerCase();
-                    for (const m of markers) {
-                        if (text.includes(m.toLowerCase())) return m;
+                    const overlays = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], .modal, .captcha-overlay, .login-modal, .auth-modal'));
+                    for (const el of overlays) {
+                        const style = window.getComputedStyle(el);
+                        const rect = el.getBoundingClientRect();
+                        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0' || rect.width === 0 || rect.height === 0) continue;
+                        const text = (el.innerText || '').toLowerCase();
+                        for (const m of markers) {
+                            if (text.includes(m.toLowerCase())) return m;
+                        }
                     }
                     return null;
                 }""",
@@ -117,6 +123,9 @@ class TabWatchdogStatus:
     last_ws_frame_at: float
     last_round_at: float | None = None
     last_round_id: str | None = None
+    last_live_multiplier: Decimal | None = None
+    ws_open_count: int = 0
+    ws_frame_count: int = 0
     connection_overlay_since: float | None = None
     reload_attempts: int = 0
     last_reload_at: float | None = None
@@ -183,6 +192,8 @@ class WebSocketSniffer:
         self.status.last_ws_frame_at = time.monotonic()
 
         def _on_ws(ws: Any) -> None:
+            self.status.ws_open_count += 1
+
             def _on_frame(payload: str | bytes) -> None:
                 task = asyncio.create_task(self.handle_frame(payload))
                 self._tasks.add(task)
@@ -219,7 +230,13 @@ class WebSocketSniffer:
 
         # Any valid parsed frame refreshes feed liveness
         self.status.last_ws_frame_at = current
+        self.status.ws_frame_count += 1
         self.status.connection_overlay_since = None
+
+        if event.phase == "FLYING" and event.raw and event.raw.get("live_multiplier"):
+            live_mult = parse_crash_multiplier(event.raw.get("live_multiplier"))
+            if live_mult is not None:
+                self.status.last_live_multiplier = live_mult
 
         if event.phase == "HEARTBEAT":
             return event
