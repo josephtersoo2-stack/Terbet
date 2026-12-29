@@ -140,7 +140,14 @@ async def test_supervisor_launch_setup_start_and_stop_commands(tmp_path: Path):
         fake_page.goto = AsyncMock()
         fake_page.on = MagicMock()
         fake_page.frames = [fake_page]
-        fake_page.evaluate = AsyncMock(return_value="332.79")
+        async def _fake_eval(script, *args):
+            if "NGN" in str(script):
+                return "332.79"
+            if "markers" in str(script):
+                return None
+            return False
+
+        fake_page.evaluate = AsyncMock(side_effect=_fake_eval)
         fake_locator = MagicMock()
         fake_locator.first = fake_locator
         fake_locator.count = AsyncMock(return_value=0)
@@ -194,7 +201,7 @@ async def test_supervisor_launch_setup_start_and_stop_commands(tmp_path: Path):
         status, start_payload = await sup.handle_command(
             {"command_type": "START_WORKING", "payload": {"providers": ["bcgame"], "manual_resume_approved": True}}
         )
-        assert status == "ACKED"
+        assert status == "ACKED", start_payload
         assert start_payload["started"] == ["bcgame"]
 
         # 4. STOP_PROVIDER closes browser and marks tab STOPPED
@@ -206,4 +213,6 @@ async def test_supervisor_launch_setup_start_and_stop_commands(tmp_path: Path):
         assert sup.adapters["bcgame"].tabs["crash"].browser_running is False
         assert sup.adapters["bcgame"].tabs["crash"].panel_status == "STOPPED"
     finally:
+        for pid in list(sup._provider_watchdog_tasks.keys()):
+            sup._cancel_provider_watchdogs(pid)
         sup.db.close()
