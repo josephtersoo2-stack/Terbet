@@ -120,6 +120,7 @@ async def test_supervisor_launch_setup_start_and_stop_commands(tmp_path: Path):
         sup.config_bundle = RemoteConfigBundle(
             config_version=3,
             policy_name="Test",
+            updated_at="2026-12-29T00:00:00Z",
             risk_config=RiskConfig(),
             backend_ceilings=BackendCeilings(),
             effective_config=eff,
