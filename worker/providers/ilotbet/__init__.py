@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from worker.browsers.live_parsers import make_spribe_aviator_parser
 from worker.providers.base import BaseProviderAdapter, ProviderTabSpec, make_json_crash_parser
 from worker.providers.drivers.best_aviator import BestAviatorDriver
 from worker.providers.drivers.spribe_aviator import make_ilotbet_aviator_driver
 
 ILOTBET_AVIATOR_PARSER = make_json_crash_parser(expected_provider="ilotbet")
-ILOTBET_GAME2_PARSER = make_json_crash_parser(expected_provider="ilotbet")
+ILOTBET_GAME2_PARSER = make_spribe_aviator_parser("ilotbet")
 
 
 def default_ilotbet_tabs(
