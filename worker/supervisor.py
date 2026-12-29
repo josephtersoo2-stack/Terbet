@@ -49,28 +49,46 @@ from worker.providers.ilotbet import IlotBetAdapter, default_ilotbet_tabs
 logger = logging.getLogger(__name__)
 
 
-def _build_provider_tabs(provider: str, mock_base_url: str | None):
+def _build_provider_tabs(
+    provider: str,
+    mock_base_url: str | None,
+    provider_cfg: ProviderRuntimeConfig | None = None,
+):
+    default_g2 = "" if provider == "bcgame" else "aviator"
+    g2 = (provider_cfg.game_2 if provider_cfg is not None else default_g2).strip()
     if mock_base_url:
         base = mock_base_url.rstrip("/")
         if provider == "bcgame":
             return default_bcgame_tabs(
                 crash_url=f"{base}/games/bcgame/crash",
-                game2_url=f"{base}/games/bcgame/game_2",
+                game2_url=f"{base}/games/bcgame/{g2}" if g2 else None,
+                game2_name=g2,
             )
         if provider == "football":
             return default_football_tabs(
                 super_hero_url=f"{base}/games/football/super_hero",
-                game2_url=f"{base}/games/football/game_2",
+                game2_url=f"{base}/games/football/{g2}" if g2 else None,
+                game2_name=g2,
             )
         return default_ilotbet_tabs(
             aviator_url=f"{base}/games/ilotbet/best_aviator",
-            game2_url=f"{base}/games/ilotbet/game_2",
+            game2_url=f"{base}/games/ilotbet/{g2}" if g2 else None,
+            game2_name=g2,
         )
     if provider == "bcgame":
-        return default_bcgame_tabs()
+        return default_bcgame_tabs(
+            game2_url=f"https://bc.game/game/{g2}" if g2 else None,
+            game2_name=g2,
+        )
     if provider == "football":
-        return default_football_tabs()
-    return default_ilotbet_tabs()
+        return default_football_tabs(
+            game2_url=f"https://www.football.com/ng/games/{g2}" if g2 else None,
+            game2_name=g2,
+        )
+    return default_ilotbet_tabs(
+        game2_url=f"https://www.ilotbet.com/games/{g2}" if g2 else None,
+        game2_name=g2,
+    )
 
 
 class WorkerSupervisor:
@@ -321,9 +339,9 @@ class WorkerSupervisor:
             "ilotbet": IlotBetAdapter,
         }
         default_provider_cfgs: dict[str, ProviderRuntimeConfig] = {
-            "bcgame": ProviderRuntimeConfig("bcgame", True, ProviderMode.OBSERVE_ONLY, "crash", "game_2"),
-            "football": ProviderRuntimeConfig("football", True, ProviderMode.OBSERVE_ONLY, "super_hero", "game_2"),
-            "ilotbet": ProviderRuntimeConfig("ilotbet", True, ProviderMode.OBSERVE_ONLY, "best_aviator", "game_2"),
+            "bcgame": ProviderRuntimeConfig("bcgame", True, ProviderMode.OBSERVE_ONLY, "crash", ""),
+            "football": ProviderRuntimeConfig("football", True, ProviderMode.OBSERVE_ONLY, "super_hero", "aviator"),
+            "ilotbet": ProviderRuntimeConfig("ilotbet", True, ProviderMode.OBSERVE_ONLY, "best_aviator", "aviator"),
         }
         provider_cfgs = self.config_bundle.providers if self.config_bundle else default_provider_cfgs
 
@@ -331,13 +349,14 @@ class WorkerSupervisor:
             pcfg = provider_cfgs.get(pid, default_provider_cfgs[pid])
             if not pcfg.enabled:
                 continue
-            tabs = _build_provider_tabs(pid, self.env.mock_base_url)
+            tabs = _build_provider_tabs(pid, self.env.mock_base_url, pcfg)
+            game_2_name = tabs[1].game if len(tabs) > 1 else ""
             managed = await self.pool.launch_provider(
                 ProviderBrowserConfig(
                     provider=pid,
                     user_data_dir=self.env.profiles_dir / pid,
                     game_1=tabs[0].game,
-                    game_2=tabs[1].game,
+                    game_2=game_2_name,
                     proxy=self.env.proxy_by_provider.get(pid),
                     headless=self.env.headless,
                 )
@@ -382,23 +401,24 @@ class WorkerSupervisor:
                     if rt.fsm.state != TabState.CONFIG_STALE:
                         rt.fsm.transition(TabState.CONFIG_STALE)
 
-            # Navigate both tabs cleanly
-            await asyncio.gather(
-                managed.tab_1.goto(tabs[0].url, wait_until="domcontentloaded"),
-                managed.tab_2.goto(tabs[1].url, wait_until="domcontentloaded"),
-            )
+            # Navigate strictly the configured tabs
+            nav_coros = [managed.tab_1.goto(tabs[0].url, wait_until="domcontentloaded")]
+            if len(tabs) > 1 and managed.tab_2 is not None:
+                nav_coros.append(managed.tab_2.goto(tabs[1].url, wait_until="domcontentloaded"))
+            await asyncio.gather(*nav_coros)
 
     def build_heartbeat_payload(self, status: str = "ONLINE") -> dict[str, Any]:
         vm = psutil.virtual_memory()
         disk = psutil.disk_usage("/")
         accounts: list[dict[str, Any]] = []
         for pid, adapter in self.adapters.items():
-            g1, g2 = adapter._game_priority
+            g1 = adapter._game_priority[0]
+            g2 = adapter._game_priority[1] if len(adapter._game_priority) > 1 else ""
             rt1 = adapter.tabs[g1]
-            rt2 = adapter.tabs[g2]
+            rt2 = adapter.tabs.get(g2) if g2 else None
             ws1 = str(rt1.sniffer.status.ws_frame_age_sec()) if rt1.sniffer else None
-            ws2 = str(rt2.sniffer.status.ws_frame_age_sec()) if rt2.sniffer else None
-            # Prefer highest-severity halt state if either tab is halted
+            ws2 = str(rt2.sniffer.status.ws_frame_age_sec()) if (rt2 and rt2.sniffer) else None
+            # Prefer highest-severity halt state if provider is halted
             tab_state = (
                 adapter.provider_halted_state.value
                 if adapter.provider_halted_state is not None
@@ -414,7 +434,7 @@ class WorkerSupervisor:
                     "proxy_exit_ip": "direct" if not self.env.proxy_by_provider.get(pid) else "proxy",
                     "balance_ngn": str(adapter.balance_ngn),
                     "daily_pnl_ngn": str(adapter.daily_pnl_ngn),
-                    "active_step": max(rt1.current_step, rt2.current_step),
+                    "active_step": max((rt.current_step for rt in adapter.tabs.values()), default=0),
                     "state": tab_state,
                     "tab1_ws_age_sec": ws1,
                     "tab2_ws_age_sec": ws2,

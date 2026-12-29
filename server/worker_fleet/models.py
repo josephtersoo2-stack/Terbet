@@ -369,7 +369,7 @@ class WorkerProviderPolicy(models.Model):
         default=ProviderMode.OBSERVE_ONLY.value,
     )
     game_1 = models.CharField(max_length=64, default="crash")
-    game_2 = models.CharField(max_length=64, default="game_2")
+    game_2 = models.CharField(max_length=64, blank=True, default="")
     override_base_stake = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     override_profit_lock = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     override_account_stop_loss = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)

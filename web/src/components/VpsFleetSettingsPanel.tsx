@@ -668,11 +668,16 @@ export function VpsFleetSettingsPanel() {
                   onChange={(v) => updateProvider(idx, { game_1: v })}
                 />
                 <FieldInput
-                  label="Game 2"
+                  label="Game 2 (optional)"
                   value={prov.game_2}
                   onChange={(v) => updateProvider(idx, { game_2: v })}
                 />
               </div>
+              {!prov.game_2.trim() && (
+                <div className="text-[10px] text-slate-500">
+                  Single-tab provider: leave Game 2 blank to save RAM and skip a second WebSocket.
+                </div>
+              )}
 
               <div className="border-t border-slate-800 pt-2">
                 <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-500">

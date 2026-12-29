@@ -670,4 +670,49 @@ def test_dashboard_policy_and_providers_crud_validation_and_audit(settings, djan
     assert WorkerPolicyAuditLog.objects.filter(config_version=3, changed_by="boss").count() == 1
 
 
+@pytest.mark.django_db
+def test_optional_game2_and_five_game_roster(settings):
+    settings.TERBET_WORKER_API_TOKEN = WORKER_TOKEN
+    staff = get_user_model().objects.create_superuser("ops_p1", "p1@example.com", "pw123456")
+    client = APIClient()
+    client.force_authenticate(user=staff)
+    providers_url = reverse("worker-dashboard-providers")
 
+    # Defaults reflect the active 5-game roster (bcgame single-tab)
+    resp = client.get(providers_url)
+    assert resp.status_code == 200
+    by_id = {p["provider"]: p for p in resp.json()["providers"]}
+    assert (by_id["bcgame"]["game_1"], by_id["bcgame"]["game_2"]) == ("crash", "")
+    assert (by_id["football"]["game_1"], by_id["football"]["game_2"]) == ("super_hero", "aviator")
+    assert (by_id["ilotbet"]["game_1"], by_id["ilotbet"]["game_2"]) == ("best_aviator", "aviator")
+
+    # Blank game_2, whitespace game_2, and null game_2 save cleanly as ""
+    payload = {
+        "providers": [
+            {"provider": "bcgame", "enabled": True, "mode": "OBSERVE_ONLY", "game_1": "crash", "game_2": ""},
+            {"provider": "football", "enabled": True, "mode": "PAPER", "game_1": "super_hero", "game_2": "aviator"},
+            {"provider": "ilotbet", "enabled": True, "mode": "PAPER", "game_1": "best_aviator", "game_2": "aviator"},
+        ]
+    }
+    put_res = client.put(providers_url, payload, format="json")
+    assert put_res.status_code == 200, put_res.json()
+    bc = WorkerProviderPolicy.objects.get(provider="bcgame")
+    assert bc.game_2 == ""
+
+    # Null/whitespace game_2 also normalized to ""
+    put_null = client.put(
+        providers_url,
+        {"providers": [{"provider": "bcgame", "enabled": True, "mode": "OBSERVE_ONLY", "game_1": "crash", "game_2": None}]},
+        format="json",
+    )
+    assert put_null.status_code == 200
+    assert WorkerProviderPolicy.objects.get(provider="bcgame").game_2 == ""
+
+    # Blank game_1 rejected with 400
+    bad_g1 = client.put(
+        providers_url,
+        {"providers": [{"provider": "bcgame", "enabled": True, "mode": "OBSERVE_ONLY", "game_1": "   ", "game_2": ""}]},
+        format="json",
+    )
+    assert bad_g1.status_code == 400
+    assert "game_1" in str(bad_g1.json())

@@ -314,9 +314,9 @@ class DashboardFleetPolicySerializer(serializers.ModelSerializer):
 
 
 DEFAULT_PROVIDER_GAMES: dict[str, tuple[str, str]] = {
-    "bcgame": ("crash", "game_2"),
-    "football": ("super_hero", "game_2"),
-    "ilotbet": ("best_aviator", "game_2"),
+    "bcgame": ("crash", ""),
+    "football": ("super_hero", "aviator"),
+    "ilotbet": ("best_aviator", "aviator"),
 }
 
 _NULLABLE_OVERRIDE_FIELDS = (
@@ -328,8 +328,10 @@ _NULLABLE_OVERRIDE_FIELDS = (
 
 
 class DashboardProviderPolicySerializer(serializers.ModelSerializer):
-    """Staff-editable WorkerProviderPolicy serializer normalizing empty overrides to None."""
+    """Staff-editable WorkerProviderPolicy serializer normalizing empty overrides and optional game_2."""
 
+    game_1 = serializers.CharField(max_length=64, required=True, allow_blank=False)
+    game_2 = serializers.CharField(max_length=64, required=False, allow_blank=True, allow_null=True, default="")
     override_base_stake = serializers.DecimalField(
         max_digits=14, decimal_places=2, required=False, allow_null=True, coerce_to_string=True
     )
@@ -368,6 +370,9 @@ class DashboardProviderPolicySerializer(serializers.ModelSerializer):
                 if field_name in normalized and isinstance(normalized[field_name], str):
                     if not normalized[field_name].strip():
                         normalized[field_name] = None
+            if "game_2" in normalized:
+                raw_g2 = normalized["game_2"]
+                normalized["game_2"] = "" if raw_g2 is None else str(raw_g2).strip()
             data = normalized
         return super().to_internal_value(data)
 
@@ -378,6 +383,15 @@ class DashboardProviderPolicySerializer(serializers.ModelSerializer):
                 f"Unsupported provider {value!r}. Expected one of: {', '.join(DEFAULT_PROVIDER_GAMES)}."
             )
         return cleaned
+
+    def validate_game_1(self, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("game_1 cannot be blank.")
+        return cleaned
+
+    def validate_game_2(self, value: str | None) -> str:
+        return (value or "").strip()
 
     def validate(self, attrs: dict) -> dict:
         for dec_field in ("override_base_stake", "override_profit_lock", "override_account_stop_loss"):

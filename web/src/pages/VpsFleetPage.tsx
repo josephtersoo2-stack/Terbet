@@ -439,14 +439,19 @@ export function VpsFleetPage() {
             ? policy.providers.map((p) => p.provider)
             : Array.from(accountsByProvider.keys())
           ).map((providerId) => {
+            const provCfg = policy?.providers.find((p) => p.provider === providerId);
             const acc = accountsByProvider.get(providerId);
-            const g1 = acc?.tab1_game || 'tab_1';
-            const g2 = acc?.tab2_game || 'tab_2';
-            const tick1 = liveTicks[`${providerId}:${g1}`];
-            const tick2 = liveTicks[`${providerId}:${g2}`];
+            const g1 = (acc?.tab1_game || provCfg?.game_1 || '').trim();
+            const g2 = (acc ? acc.tab2_game : provCfg?.game_2 ?? '').trim();
+            const tick1 = g1 ? liveTicks[`${providerId}:${g1}`] : undefined;
+            const tick2 = g2 ? liveTicks[`${providerId}:${g2}`] : undefined;
             const tabs = [
-              { game: g1, wsAge: tick1?.ws_age_sec ?? acc?.tab1_ws_age_sec, mult: tick1?.crash_multiplier, state: tick1?.state ?? acc?.state ?? 'STARTING' },
-              { game: g2, wsAge: tick2?.ws_age_sec ?? acc?.tab2_ws_age_sec, mult: tick2?.crash_multiplier, state: tick2?.state ?? acc?.state ?? 'STARTING' },
+              ...(g1
+                ? [{ game: g1, wsAge: tick1?.ws_age_sec ?? acc?.tab1_ws_age_sec, mult: tick1?.crash_multiplier, state: tick1?.state ?? acc?.state ?? 'STARTING' }]
+                : []),
+              ...(g2
+                ? [{ game: g2, wsAge: tick2?.ws_age_sec ?? acc?.tab2_ws_age_sec, mult: tick2?.crash_multiplier, state: tick2?.state ?? acc?.state ?? 'STARTING' }]
+                : []),
             ];
             return (
               <div key={providerId} className="rounded-2xl border border-slate-800 bg-surface p-4 space-y-3">

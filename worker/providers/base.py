@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -138,6 +138,7 @@ class ProviderTabSpec:
     balance_selector: str = "#balance"
     connection_overlay_marker: str = "Connection..."
     extra_blocked_patterns: tuple[str, ...] = ()
+    driver: Any = None
 
 
 @dataclass
@@ -171,7 +172,7 @@ RiskSnapshotBuilder = Callable[[str], FleetRiskSnapshot]
 
 
 class BaseProviderAdapter:
-    """Connects one isolated provider context (2 tabs) to risk core + SQLite WAL persistence."""
+    """Connects one isolated provider context (1 or 2 tabs) to risk core + SQLite WAL persistence."""
 
     provider_id: str = ""
     default_game_1: str = ""
@@ -180,7 +181,7 @@ class BaseProviderAdapter:
     def __init__(
         self,
         *,
-        tabs: tuple[ProviderTabSpec, ProviderTabSpec],
+        tabs: Sequence[ProviderTabSpec],
         mode: ProviderMode,
         db: SqliteDatabase,
         risk_manager: FleetRiskManager,
@@ -197,6 +198,8 @@ class BaseProviderAdapter:
         on_multiplier_tick: Callable[[str, str, str, Decimal, TabState, Decimal], Awaitable[None]] | None = None,
         on_auto_snapshot: Callable[[str, str, str], Awaitable[None]] | None = None,
     ) -> None:
+        if not tabs:
+            raise ValueError("Provider adapter requires at least 1 tab spec")
         self.provider_id = tabs[0].provider
         self.mode = mode
         self.db = db
@@ -216,20 +219,11 @@ class BaseProviderAdapter:
         self.on_auto_snapshot = on_auto_snapshot
         self.auth_ok = True
         self.provider_halted_state: TabState | None = None
-        self.last_multiplier_by_game: dict[str, Decimal | None] = {
-            tabs[0].game: None,
-            tabs[1].game: None,
-        }
-        self.last_round_id_by_game: dict[str, str] = {
-            tabs[0].game: "",
-            tabs[1].game: "",
-        }
+        self.last_multiplier_by_game: dict[str, Decimal | None] = {t.game: None for t in tabs}
+        self.last_round_id_by_game: dict[str, str] = {t.game: "" for t in tabs}
 
-        self.tabs: dict[str, ProviderRuntimeTab] = {
-            tabs[0].game: ProviderRuntimeTab(spec=tabs[0]),
-            tabs[1].game: ProviderRuntimeTab(spec=tabs[1]),
-        }
-        self._game_priority: tuple[str, str] = (tabs[0].game, tabs[1].game)
+        self.tabs: dict[str, ProviderRuntimeTab] = {t.game: ProviderRuntimeTab(spec=t) for t in tabs}
+        self._game_priority: tuple[str, ...] = tuple(t.game for t in tabs)
         self._pages: dict[str, Any] = {}
 
     def has_active_in_flight_bet(self) -> bool:
@@ -253,10 +247,11 @@ class BaseProviderAdapter:
     def effective_config(self) -> EffectiveRiskConfig:
         return self.risk_manager.effective
 
-    def attach_pages(self, page_tab1: Any, page_tab2: Any) -> None:
-        """Attach WebSocket sniffers to the provider's 2 isolated tabs."""
-        g1, g2 = self._game_priority
-        self._pages = {g1: page_tab1, g2: page_tab2}
+    def attach_pages(self, page_tab1: Any, page_tab2: Any | None = None) -> None:
+        """Attach WebSocket sniffers to the provider's 1 or 2 isolated tabs."""
+        self._pages = {self._game_priority[0]: page_tab1}
+        if len(self._game_priority) > 1 and page_tab2 is not None:
+            self._pages[self._game_priority[1]] = page_tab2
 
         for game, page in self._pages.items():
             rt = self.tabs[game]
@@ -631,8 +626,33 @@ class BaseProviderAdapter:
 
         # LIVE mode — gated strictly by ProviderMode.LIVE and journal commit
         page = self._pages.get(rt.spec.game)
+        from worker.providers.drivers.base import DriverBetVerificationError, DriverCouponDetectedError
+
         try:
             await self._submit_live_bet_dom(page, rt.spec, stake_ngn)
+        except DriverCouponDetectedError as exc:
+            # FreeBet / Coupon guard: abort before clicking, emit COUPON_DETECTED, pause tab
+            self.journal.mark_rejected(idempotency_key)
+            rt.fsm.transition(TabState.OBSERVING)
+            rt.fsm.transition(TabState.PAUSED)
+            if self.on_event is not None:
+                await self.on_event(
+                    "COUPON_DETECTED",
+                    {"provider": self.provider_id, "game": rt.spec.game, "round_id": round_id, "reason": str(exc)},
+                )
+            self.outbox.enqueue_event(
+                "state_change",
+                {"provider": self.provider_id, "game": rt.spec.game, "state": TabState.PAUSED.value, "reason": str(exc)},
+            )
+            return
+        except DriverBetVerificationError as exc:
+            self.journal.mark_rejected(idempotency_key)
+            rt.fsm.transition(TabState.OBSERVING)
+            self.outbox.enqueue_event(
+                "state_change",
+                {"provider": self.provider_id, "game": rt.spec.game, "state": TabState.OBSERVING.value, "reason": str(exc)},
+            )
+            return
         except Exception as exc:
             # Never blindly retry an UNKNOWN wager after submit failure/disconnect
             self.journal.mark_unknown(idempotency_key, reason=f"submit_error:{type(exc).__name__}:{exc}")
@@ -675,9 +695,18 @@ class BaseProviderAdapter:
         rt.fsm.transition(TabState.IN_LADDER)
 
     async def _submit_live_bet_dom(self, page: Any, spec: ProviderTabSpec, stake_ngn: Decimal) -> None:
-        """Humanized DOM stake entry and Bet click (isolated per provider selector spec)."""
+        """Humanized DOM stake entry and Bet click (delegates to GamePanelDriver when attached)."""
         if page is None:
             raise RuntimeError(f"No browser page attached for {spec.provider}/{spec.game}")
+        if spec.driver is not None:
+            frame_or_page = await spec.driver.open_game(page)
+            await spec.driver.prepare_and_verify_bet(
+                frame_or_page,
+                stake_ngn,
+                self.effective_config.trigger_threshold_multiplier,
+            )
+            await spec.driver.click_bet(frame_or_page)
+            return
         stake_el = page.locator(spec.stake_input_selector)
         await stake_el.fill(str(stake_ngn))
         bet_btn = page.locator(spec.bet_button_selector)

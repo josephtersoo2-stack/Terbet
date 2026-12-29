@@ -802,7 +802,7 @@ class DashboardProviderPoliciesView(APIView):
                     "enabled": item.get("enabled", True),
                     "mode": item.get("mode", "OBSERVE_ONLY"),
                     "game_1": item.get("game_1", default_g1),
-                    "game_2": item.get("game_2", default_g2),
+                    "game_2": (item.get("game_2") if "game_2" in item else default_g2) or "",
                     "override_base_stake": item.get("override_base_stake"),
                     "override_profit_lock": item.get("override_profit_lock"),
                     "override_account_stop_loss": item.get("override_account_stop_loss"),
