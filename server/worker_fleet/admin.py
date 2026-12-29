@@ -20,6 +20,7 @@ from worker_fleet.models import (
     WorkerEventSync,
     WorkerFleetPolicy,
     WorkerInstance,
+    WorkerLoginSession,
     WorkerPolicyAuditLog,
     WorkerProviderPolicy,
     WorkerSnapshot,
@@ -172,11 +173,16 @@ class WorkerProviderPolicyAdmin(ModelAdmin):
         "mode",
         "game_1",
         "game_2",
+        "proxy_enabled",
+        "proxy_server",
+        "has_proxy_password",
         "override_base_stake",
         "override_max_steps",
         "updated_at",
     )
-    list_filter = ("enabled", "mode", "provider")
+    list_filter = ("enabled", "mode", "provider", "proxy_enabled")
+    exclude = ("proxy_password_encrypted",)
+    readonly_fields = ("proxy_configured", "has_proxy_password", "proxy_updated_at", "updated_at")
 
 
 @admin.register(WorkerInstance)
@@ -341,3 +347,33 @@ class WorkerEventSyncAdmin(ModelAdmin):
     list_filter = ("event_type",)
     search_fields = ("event_id", "worker__worker_id")
     readonly_fields = ("event_id", "worker", "event_type", "payload_json", "processed_at")
+
+
+@admin.register(WorkerLoginSession)
+class WorkerLoginSessionAdmin(ModelAdmin):
+    list_display = (
+        "session_id",
+        "provider",
+        "status",
+        "requested_by",
+        "auth_verified",
+        "claimed_at",
+        "expires_at",
+        "created_at",
+    )
+    list_filter = ("provider", "status", "auth_verified")
+    exclude = ("token_encrypted", "token_hash")
+    readonly_fields = (
+        "session_id",
+        "provider",
+        "requested_by",
+        "status",
+        "claimed_at",
+        "expires_at",
+        "connect_deadline",
+        "auth_verified",
+        "status_note",
+        "created_at",
+        "closed_at",
+    )
+

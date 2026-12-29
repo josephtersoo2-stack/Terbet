@@ -670,4 +670,413 @@ def test_dashboard_policy_and_providers_crud_validation_and_audit(settings, djan
     assert WorkerPolicyAuditLog.objects.filter(config_version=3, changed_by="boss").count() == 1
 
 
+@pytest.mark.django_db
+def test_optional_game2_and_five_game_roster(settings):
+    settings.TERBET_WORKER_API_TOKEN = WORKER_TOKEN
+    staff = get_user_model().objects.create_superuser("ops_p1", "p1@example.com", "pw123456")
+    client = APIClient()
+    client.force_authenticate(user=staff)
+    providers_url = reverse("worker-dashboard-providers")
+
+    # Defaults reflect the active 5-game roster (bcgame single-tab)
+    resp = client.get(providers_url)
+    assert resp.status_code == 200
+    by_id = {p["provider"]: p for p in resp.json()["providers"]}
+    assert (by_id["bcgame"]["game_1"], by_id["bcgame"]["game_2"]) == ("crash", "")
+    assert (by_id["football"]["game_1"], by_id["football"]["game_2"]) == ("super_hero", "aviator")
+    assert (by_id["ilotbet"]["game_1"], by_id["ilotbet"]["game_2"]) == ("best_aviator", "aviator")
+
+    # Blank game_2, whitespace game_2, and null game_2 save cleanly as ""
+    payload = {
+        "providers": [
+            {"provider": "bcgame", "enabled": True, "mode": "OBSERVE_ONLY", "game_1": "crash", "game_2": ""},
+            {"provider": "football", "enabled": True, "mode": "PAPER", "game_1": "super_hero", "game_2": "aviator"},
+            {"provider": "ilotbet", "enabled": True, "mode": "PAPER", "game_1": "best_aviator", "game_2": "aviator"},
+        ]
+    }
+    put_res = client.put(providers_url, payload, format="json")
+    assert put_res.status_code == 200, put_res.json()
+    bc = WorkerProviderPolicy.objects.get(provider="bcgame")
+    assert bc.game_2 == ""
+
+    # Null/whitespace game_2 also normalized to ""
+    put_null = client.put(
+        providers_url,
+        {"providers": [{"provider": "bcgame", "enabled": True, "mode": "OBSERVE_ONLY", "game_1": "crash", "game_2": None}]},
+        format="json",
+    )
+    assert put_null.status_code == 200
+    assert WorkerProviderPolicy.objects.get(provider="bcgame").game_2 == ""
+
+    # Blank game_1 rejected with 400
+    bad_g1 = client.put(
+        providers_url,
+        {"providers": [{"provider": "bcgame", "enabled": True, "mode": "OBSERVE_ONLY", "game_1": "   ", "game_2": ""}]},
+        format="json",
+    )
+    assert bad_g1.status_code == 400
+    assert "game_1" in str(bad_g1.json())
+
+
+@pytest.mark.django_db
+def test_encrypted_provider_proxy_settings_and_secret_separation(settings, django_capture_on_commit_callbacks):
+    from cryptography.fernet import Fernet
+
+    settings.TERBET_WORKER_API_TOKEN = WORKER_TOKEN
+    staff = get_user_model().objects.create_superuser("proxy_admin", "pa@example.com", "pw123456")
+    staff_client = APIClient()
+    staff_client.force_authenticate(user=staff)
+
+    worker_client = APIClient()
+    worker_client.credentials(HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}")
+
+    policy_url = reverse("worker-dashboard-policy")
+    providers_url = reverse("worker-dashboard-providers")
+    parse_url = reverse("worker-dashboard-parse-proxy")
+    config_url = reverse("worker-config")
+    overview_url = reverse("worker-dashboard-overview")
+
+    # Seed active fleet policy so config_version bumps and audit logs record cleanly
+    defaults_payload = staff_client.get(policy_url).json()["defaults"]
+    defaults_payload["base_stake"] = "50.00"
+    seed_res = staff_client.put(policy_url, defaults_payload, format="json")
+    assert seed_res.status_code in (200, 201), seed_res.json()
+
+    # 1. Deploy-order guard: unset encryption key still allows non-proxy saves
+    settings.TERBET_PROXY_ENCRYPTION_KEY = ""
+    non_proxy_res = staff_client.put(
+        providers_url,
+        {"providers": [{"provider": "bcgame", "enabled": True, "mode": "PAPER", "game_1": "crash", "game_2": ""}]},
+        format="json",
+    )
+    assert non_proxy_res.status_code == 200, non_proxy_res.json()
+
+    # Saving a real proxy password with unset key MUST fail loudly (never store plaintext)
+    missing_key_res = staff_client.put(
+        providers_url,
+        {
+            "providers": [
+                {
+                    "provider": "bcgame",
+                    "enabled": True,
+                    "mode": "PAPER",
+                    "game_1": "crash",
+                    "game_2": "",
+                    "proxy_enabled": True,
+                    "proxy_server": "http://ng-proxy.example.com:8080",
+                    "proxy_username": "acct_user_secret",
+                    "proxy_password": "super-secret-password-1",
+                }
+            ]
+        },
+        format="json",
+    )
+    assert missing_key_res.status_code == 400
+    assert "super-secret-password-1" not in WorkerProviderPolicy.objects.get(provider="bcgame").proxy_password_encrypted
+
+    # 2. Quick-paste parser supports both formats and rejects authenticated SOCKS5
+    p1 = staff_client.post(parse_url, {"raw": "http://nguser:ngpass@10.20.30.40:8080"}, format="json")
+    assert p1.status_code == 200
+    assert p1.json() == {"server": "http://10.20.30.40:8080", "username": "nguser", "password": "ngpass"}
+
+    p2 = staff_client.post(parse_url, {"raw": "10.20.30.40:9090:nguser2:ngpass:with:colon"}, format="json")
+    assert p2.status_code == 200
+    assert p2.json() == {
+        "server": "http://10.20.30.40:9090",
+        "username": "nguser2",
+        "password": "ngpass:with:colon",
+    }
+
+    p_socks = staff_client.post(parse_url, {"raw": "socks5://u:p@10.20.30.40:1080"}, format="json")
+    assert p_socks.status_code == 400
+
+    # 3. With encryption key set, encrypt password, reject authenticated socks5://, never leak to staff/Ably/audit
+    settings.TERBET_PROXY_ENCRYPTION_KEY = Fernet.generate_key().decode("ascii")
+
+    bad_socks_save = staff_client.put(
+        providers_url,
+        {
+            "providers": [
+                {
+                    "provider": "bcgame",
+                    "enabled": True,
+                    "mode": "PAPER",
+                    "game_1": "crash",
+                    "game_2": "",
+                    "proxy_enabled": True,
+                    "proxy_server": "socks5://ng.example.com:1080",
+                    "proxy_username": "u",
+                    "proxy_password": "p",
+                }
+            ]
+        },
+        format="json",
+    )
+    assert bad_socks_save.status_code == 400
+
+    secret_pw = "UltraSecretProxyPw!99"
+    secret_user = "ng_res_session_xyz"
+    with patch("worker_fleet.views.publish_fleet_event") as mock_pub:
+        with django_capture_on_commit_callbacks(execute=True):
+            save_res = staff_client.put(
+                providers_url,
+                {
+                    "providers": [
+                        {
+                            "provider": "bcgame",
+                            "enabled": True,
+                            "mode": "PAPER",
+                            "game_1": "crash",
+                            "game_2": "",
+                            "proxy_enabled": True,
+                            "proxy_server": "http://ng-proxy.example.com:8080",
+                            "proxy_username": secret_user,
+                            "proxy_password": secret_pw,
+                            "proxy_bypass": "127.0.0.1,localhost",
+                        }
+                    ]
+                },
+                format="json",
+            )
+    assert save_res.status_code == 200, save_res.json()
+    bc = WorkerProviderPolicy.objects.get(provider="bcgame")
+    assert bc.proxy_password_encrypted != ""
+    assert secret_pw not in bc.proxy_password_encrypted
+    assert bc.proxy_updated_at is not None
+
+    # Ably broadcast contains zero proxy secrets
+    for call in mock_pub.call_args_list:
+        assert secret_pw not in str(call)
+        assert secret_user not in str(call)
+
+    # Audit log redacts username and password
+    audit_blob = " ".join(str(a.diff_json) for a in WorkerPolicyAuditLog.objects.all())
+    assert secret_pw not in audit_blob
+    assert secret_user not in audit_blob
+    assert "password rotated" in audit_blob
+
+    # Staff GET /dashboard/providers/ and /overview/ NEVER leak encrypted or plaintext secret
+    dash_get = staff_client.get(providers_url)
+    assert dash_get.status_code == 200
+    assert secret_pw not in str(dash_get.json())
+    assert bc.proxy_password_encrypted not in str(dash_get.json())
+    bc_dash = {p["provider"]: p for p in dash_get.json()["providers"]}["bcgame"]
+    assert bc_dash["proxy_configured"] is True
+    assert bc_dash["has_proxy_password"] is True
+    assert "proxy_password" not in bc_dash
+    assert "proxy_password_encrypted" not in bc_dash
+
+    ov_get = staff_client.get(overview_url)
+    assert ov_get.status_code == 200
+    assert secret_pw not in str(ov_get.json())
+    assert bc.proxy_password_encrypted not in str(ov_get.json())
+
+    # 4. Worker GET /worker/config/ decrypts strictly for valid bearer token
+    bad_worker = APIClient()
+    bad_worker.credentials(HTTP_AUTHORIZATION="Bearer wrong-token")
+    assert bad_worker.get(config_url).status_code in (401, 403)
+
+    worker_cfg = worker_client.get(config_url)
+    assert worker_cfg.status_code == 200
+    bc_worker = {p["provider"]: p for p in worker_cfg.json()["providers"]}["bcgame"]
+    assert bc_worker["proxy"] == {
+        "enabled": True,
+        "server": "http://ng-proxy.example.com:8080",
+        "username": secret_user,
+        "password": secret_pw,
+        "bypass": "127.0.0.1,localhost",
+    }
+
+    # 5. Blank proxy_password preserves existing encrypted password
+    keep_res = staff_client.put(
+        providers_url,
+        {
+            "providers": [
+                {
+                    "provider": "bcgame",
+                    "enabled": True,
+                    "mode": "PAPER",
+                    "game_1": "crash",
+                    "game_2": "",
+                    "proxy_enabled": True,
+                    "proxy_server": "http://ng-proxy.example.com:8080",
+                    "proxy_username": secret_user,
+                    "proxy_password": "",
+                    "proxy_bypass": "127.0.0.1,localhost",
+                }
+            ]
+        },
+        format="json",
+    )
+    assert keep_res.status_code == 200
+    bc.refresh_from_db()
+    assert bc.proxy_password_encrypted != ""
+    assert worker_client.get(config_url).json()["providers"][0]["proxy"]["password"] == secret_pw
+
+    # 6. clear_proxy_password=True wipes ciphertext
+    clear_res = staff_client.put(
+        providers_url,
+        {
+            "providers": [
+                {
+                    "provider": "bcgame",
+                    "enabled": True,
+                    "mode": "PAPER",
+                    "game_1": "crash",
+                    "game_2": "",
+                    "proxy_enabled": True,
+                    "proxy_server": "http://ng-proxy.example.com:8080",
+                    "proxy_username": "",
+                    "clear_proxy_password": True,
+                }
+            ]
+        },
+        format="json",
+    )
+    assert clear_res.status_code == 200
+    bc.refresh_from_db()
+    assert bc.proxy_password_encrypted == ""
+    assert bc.has_proxy_password is False
+
+
+@pytest.mark.django_db
+def test_login_session_lifecycle_one_time_claim_and_guards(settings, django_capture_on_commit_callbacks):
+    from datetime import timedelta
+    from cryptography.fernet import Fernet
+    from django.utils import timezone
+    from worker_fleet.models import WorkerLoginSession
+
+    settings.TERBET_WORKER_API_TOKEN = WORKER_TOKEN
+    settings.TERBET_PROXY_ENCRYPTION_KEY = Fernet.generate_key().decode("ascii")
+    settings.TERBET_VNC_PUBLIC_WSS_URL = "wss://vnc.tersoo.name.ng/websockify"
+
+    worker = WorkerInstance.objects.create(
+        worker_id="login-worker-01",
+        status="ONLINE",
+        last_heartbeat_at=timezone.now(),
+    )
+    WorkerAccountState.objects.create(
+        worker=worker,
+        provider="ilotbet",
+        mode="PAPER",
+        tab1_game="best_aviator",
+        tab2_game="aviator",
+        active_step=2,
+        state="IN_LADDER",
+    )
+
+    staff = get_user_model().objects.create_superuser("login_admin", "la@example.com", "pw123456")
+    regular = get_user_model().objects.create_user("viewer", "v@example.com", "pw123456")
+
+    anon_client = APIClient()
+    reg_client = APIClient()
+    reg_client.force_authenticate(user=regular)
+    staff_client = APIClient()
+    staff_client.force_authenticate(user=staff)
+    worker_client = APIClient()
+    worker_client.credentials(HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}")
+
+    start_url = reverse("worker-dashboard-login-session", kwargs={"provider": "ilotbet"})
+    close_url = reverse("worker-dashboard-login-session-close", kwargs={"provider": "ilotbet"})
+
+    # 1. Auth enforcement
+    assert anon_client.post(start_url).status_code in (401, 403)
+    assert reg_client.post(start_url).status_code in (401, 403)
+
+    # 2. Active open ladder blocks login without force_pause=true (HTTP 409)
+    conflict_ladder = staff_client.post(start_url, {"force_pause": False}, format="json")
+    assert conflict_ladder.status_code == 409
+
+    # 3. Starting with force_pause=true succeeds, returns ws_url ONCE, never leaks raw token to Ably/command/GET
+    with patch("worker_fleet.views.publish_fleet_event") as mock_pub:
+        with django_capture_on_commit_callbacks(execute=True):
+            started = staff_client.post(start_url, {"force_pause": True}, format="json")
+    assert started.status_code == 201, started.json()
+    body = started.json()
+    session_id = body["session_id"]
+    ws_url = body["ws_url"]
+    assert ws_url.startswith("wss://vnc.tersoo.name.ng/websockify?token=")
+    raw_token = ws_url.split("token=", 1)[1]
+    assert len(raw_token) >= 20
+
+    # Raw token MUST NOT appear in WorkerCommand or Ably publish payload or DB plaintext
+    cmd = WorkerCommand.objects.filter(command_type="START_LOGIN_SESSION").first()
+    assert cmd is not None
+    assert raw_token not in str(cmd.payload_json)
+    assert raw_token not in str(mock_pub.call_args_list)
+    db_sess = WorkerLoginSession.objects.get(session_id=session_id)
+    assert db_sess.token_encrypted != ""
+    assert raw_token not in db_sess.token_encrypted
+    assert raw_token != db_sess.token_hash
+
+    # GET status never exposes token, token_hash, or token_encrypted
+    status_get = staff_client.get(start_url)
+    assert status_get.status_code == 200
+    assert raw_token not in str(status_get.json())
+    assert db_sess.token_hash not in str(status_get.json())
+    assert db_sess.token_encrypted not in str(status_get.json())
+
+    # Duplicate active session on same provider returns HTTP 409
+    dup = staff_client.post(start_url, {"force_pause": True}, format="json")
+    assert dup.status_code == 409
+
+    # 4. Atomic one-time worker claim requires worker bearer token and wipes token_encrypted immediately
+    claim_url = reverse("worker-login-session-claim", kwargs={"session_id": session_id})
+    status_url = reverse("worker-login-session-status", kwargs={"session_id": session_id})
+    assert anon_client.post(claim_url).status_code in (401, 403)
+    assert staff_client.post(claim_url).status_code in (401, 403)
+
+    claim1 = worker_client.post(claim_url)
+    assert claim1.status_code == 200
+    assert claim1.json()["token"] == raw_token
+    db_sess.refresh_from_db()
+    assert db_sess.claimed_at is not None
+    assert db_sess.token_encrypted == ""
+
+    # Second claim MUST be rejected with HTTP 409
+    claim2 = worker_client.post(claim_url)
+    assert claim2.status_code == 409
+
+    # Status updates work and close endpoint dispatches STOP_LOGIN_SESSION
+    st_ready = worker_client.post(status_url, {"status": "READY", "status_note": "display :103"}, format="json")
+    assert st_ready.status_code == 200
+    assert st_ready.json()["session"]["status"] == "READY"
+
+    with patch("worker_fleet.views.publish_fleet_event") as mock_pub_close:
+        with django_capture_on_commit_callbacks(execute=True):
+            closed_res = staff_client.post(close_url, {}, format="json")
+    assert closed_res.status_code == 200
+    assert closed_res.json()["session"]["status"] == "CLOSING"
+    assert WorkerCommand.objects.filter(command_type="STOP_LOGIN_SESSION").exists()
+    assert mock_pub_close.called
+
+    # Claiming a CLOSING session returns HTTP 410
+    assert worker_client.post(claim_url).status_code == 410
+
+    st_closed = worker_client.post(
+        status_url,
+        {"status": "CLOSED", "auth_verified": True, "status_note": "ok"},
+        format="json",
+    )
+    assert st_closed.status_code == 200
+    assert st_closed.json()["session"]["auth_verified"] is True
+    assert st_closed.json()["session"]["closed_at"] is not None
+
+    # 5. Expiry check wipes unclaimed token_encrypted and returns HTTP 410 on claim
+    start2 = staff_client.post(
+        reverse("worker-dashboard-login-session", kwargs={"provider": "bcgame"}),
+        {},
+        format="json",
+    )
+    assert start2.status_code == 201
+    sid2 = start2.json()["session_id"]
+    WorkerLoginSession.objects.filter(session_id=sid2).update(
+        expires_at=timezone.now() - timedelta(seconds=5)
+    )
+    expired_claim = worker_client.post(reverse("worker-login-session-claim", kwargs={"session_id": sid2}))
+    assert expired_claim.status_code == 410
+    s2 = WorkerLoginSession.objects.get(session_id=sid2)
+    assert s2.status == "EXPIRED"
+    assert s2.token_encrypted == ""
+
 

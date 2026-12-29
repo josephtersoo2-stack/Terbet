@@ -212,7 +212,23 @@ export interface DashboardProviderPolicy {
   override_profit_lock: string | null;
   override_account_stop_loss: string | null;
   override_max_steps: number | null;
+  proxy_enabled: boolean;
+  proxy_server: string;
+  proxy_username: string;
+  proxy_bypass: string;
+  proxy_configured: boolean;
+  has_proxy_password: boolean;
+  proxy_updated_at?: string | null;
+  proxy_password?: string;
+  clear_proxy_password?: boolean;
+  proxy_quick_paste?: string;
   updated_at?: string | null;
+}
+
+export interface ParsedProxyFields {
+  server: string;
+  username: string;
+  password: string;
 }
 
 export interface DashboardProvidersResponse {
@@ -295,6 +311,75 @@ export function saveDashboardProviders(
     method: 'PUT',
     body: JSON.stringify({ providers }),
   });
+}
+
+export function parseProxyQuickPaste(raw: string): Promise<ParsedProxyFields> {
+  return policyApiRequest<ParsedProxyFields>('/worker/dashboard/providers/parse-proxy/', {
+    method: 'POST',
+    body: JSON.stringify({ raw }),
+  });
+}
+
+export type LoginSessionStatus =
+  | 'REQUESTED'
+  | 'READY'
+  | 'ACTIVE'
+  | 'CLOSING'
+  | 'CLOSED'
+  | 'EXPIRED'
+  | 'FAILED';
+
+export interface LoginSessionMeta {
+  session_id: string;
+  provider: string;
+  requested_by: string;
+  status: LoginSessionStatus;
+  claimed_at: string | null;
+  expires_at: string;
+  connect_deadline: string;
+  auth_verified: boolean;
+  status_note: string;
+  created_at: string | null;
+  closed_at: string | null;
+}
+
+export interface StartLoginSessionResponse {
+  session_id: string;
+  provider: string;
+  status: LoginSessionStatus;
+  ws_url: string;
+  expires_at: string;
+  connect_deadline: string;
+}
+
+export function startLoginSession(
+  provider: string,
+  options: { force_pause?: boolean; worker_id?: string } = {}
+): Promise<StartLoginSessionResponse> {
+  return policyApiRequest<StartLoginSessionResponse>(
+    `/worker/dashboard/providers/${encodeURIComponent(provider)}/login-session/`,
+    {
+      method: 'POST',
+      body: JSON.stringify(options),
+    }
+  );
+}
+
+export function fetchLoginSessionStatus(
+  provider: string
+): Promise<{ session: LoginSessionMeta | null }> {
+  return apiRequest<{ session: LoginSessionMeta | null }>(
+    `/worker/dashboard/providers/${encodeURIComponent(provider)}/login-session/`
+  );
+}
+
+export function closeLoginSession(
+  provider: string
+): Promise<{ session: LoginSessionMeta | null; detail?: string }> {
+  return policyApiRequest<{ session: LoginSessionMeta | null; detail?: string }>(
+    `/worker/dashboard/providers/${encodeURIComponent(provider)}/login-session/close/`,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
 }
 
 export function useDashboardPolicyQuery(enabled = true) {

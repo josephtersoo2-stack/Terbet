@@ -1,0 +1,20 @@
+[Unit]
+Description=TerBet Loopback Websockify Bridge (TokenFile-gated for on-demand noVNC login)
+After=network.target
+
+[Service]
+Type=simple
+User=terbet
+Group=terbet
+RuntimeDirectory=terbet
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/websockify 127.0.0.1:6080 --token-plugin TokenFile --token-source /run/terbet/vnc_tokens
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -23,8 +23,8 @@ class ProviderBrowserConfig:
     provider: str
     user_data_dir: Path
     game_1: str
-    game_2: str
-    proxy: str | None = None
+    game_2: str = ""
+    proxy: Any | None = None
     fingerprint_platform: str = "windows"
     timezone: str = "Africa/Lagos"
     locale: str = "en-NG"
@@ -39,16 +39,16 @@ class ManagedProviderBrowser:
     config: ProviderBrowserConfig
     context: Any
     tab_1: Any
-    tab_2: Any
+    tab_2: Any | None
     pages: dict[str, Any]
 
 
 class ApostateBrowserPool:
-    """Manages 3 completely isolated persistent Apostate browser processes.
+    """Manages completely isolated persistent Apostate browser processes.
 
     Never calls browser.new_context() across providers — each provider launches
     its own launch_persistent_context_async(user_data_dir, ...) process and opens
-    its 2 game tabs via context.new_page().
+    only its configured non-empty game tabs (1 tab when game_2 is empty).
     """
 
     def __init__(
@@ -97,6 +97,7 @@ class ApostateBrowserPool:
             **launch_kwargs,
         )
 
+        game_2 = (cfg.game_2 or "").strip()
         try:
             await install_keepalive(context)
             await attach_bloat_filter(
@@ -107,17 +108,21 @@ class ApostateBrowserPool:
 
             existing_pages = list(context.pages)
             tab_1 = existing_pages[0] if existing_pages else await context.new_page()
-            tab_2 = await context.new_page()
+            tab_2 = await context.new_page() if game_2 else None
         except Exception:
             await context.close()
             raise
+
+        pages: dict[str, Any] = {cfg.game_1: tab_1}
+        if game_2 and tab_2 is not None:
+            pages[game_2] = tab_2
 
         managed = ManagedProviderBrowser(
             config=cfg,
             context=context,
             tab_1=tab_1,
             tab_2=tab_2,
-            pages={cfg.game_1: tab_1, cfg.game_2: tab_2},
+            pages=pages,
         )
         self._providers[cfg.provider] = managed
         return managed

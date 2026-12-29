@@ -45,32 +45,58 @@ from worker.providers.base import BaseProviderAdapter
 from worker.providers.bcgame import BcGameAdapter, default_bcgame_tabs
 from worker.providers.football import FootballAdapter, default_football_tabs
 from worker.providers.ilotbet import IlotBetAdapter, default_ilotbet_tabs
+from worker.login_session import LoginSessionManager
+from worker.providers.shell import DEFAULT_PROVIDER_SHELLS, ProviderShell
+from worker.proxy import (
+    ResolvedProxy,
+    mask_exit_ip,
+    redact_proxy_secrets,
+    resolve_provider_proxy,
+)
 
 logger = logging.getLogger(__name__)
 
 
-def _build_provider_tabs(provider: str, mock_base_url: str | None):
+def _build_provider_tabs(
+    provider: str,
+    mock_base_url: str | None,
+    provider_cfg: ProviderRuntimeConfig | None = None,
+):
+    default_g2 = "" if provider == "bcgame" else "aviator"
+    g2 = (provider_cfg.game_2 if provider_cfg is not None else default_g2).strip()
     if mock_base_url:
         base = mock_base_url.rstrip("/")
         if provider == "bcgame":
             return default_bcgame_tabs(
                 crash_url=f"{base}/games/bcgame/crash",
-                game2_url=f"{base}/games/bcgame/game_2",
+                game2_url=f"{base}/games/bcgame/{g2}" if g2 else None,
+                game2_name=g2,
             )
         if provider == "football":
             return default_football_tabs(
                 super_hero_url=f"{base}/games/football/super_hero",
-                game2_url=f"{base}/games/football/game_2",
+                game2_url=f"{base}/games/football/{g2}" if g2 else None,
+                game2_name=g2,
             )
         return default_ilotbet_tabs(
             aviator_url=f"{base}/games/ilotbet/best_aviator",
-            game2_url=f"{base}/games/ilotbet/game_2",
+            game2_url=f"{base}/games/ilotbet/{g2}" if g2 else None,
+            game2_name=g2,
         )
     if provider == "bcgame":
-        return default_bcgame_tabs()
+        return default_bcgame_tabs(
+            game2_url=f"https://bc.game/game/{g2}" if g2 else None,
+            game2_name=g2,
+        )
     if provider == "football":
-        return default_football_tabs()
-    return default_ilotbet_tabs()
+        return default_football_tabs(
+            game2_url=f"https://www.football.com/ng/games/{g2}" if g2 else None,
+            game2_name=g2,
+        )
+    return default_ilotbet_tabs(
+        game2_url=f"https://www.ilotbet.com/games/{g2}" if g2 else None,
+        game2_name=g2,
+    )
 
 
 class WorkerSupervisor:
@@ -125,7 +151,31 @@ class WorkerSupervisor:
         self.boot_state: BootGateState | None = None
         self.adapters: dict[str, BaseProviderAdapter] = {}
         self._bg_tasks: list[asyncio.Task[Any]] = []
+        self._provider_watchdog_tasks: dict[str, list[asyncio.Task[Any]]] = {}
         self._config_lock = asyncio.Lock()
+
+        self._proxies: dict[str, ResolvedProxy] = {}
+        self._proxy_fingerprints: dict[str, str] = {}
+        self._proxy_status: dict[str, str] = {}
+        self._proxy_exit_info: dict[str, str] = {}
+        self._proxy_restart_pending: set[str] = set()
+        self._proxy_paused_providers: set[str] = set()
+        self._proxy_restart_lock = asyncio.Lock()
+        self._exit_ip_check_url: str | None = (
+            os.environ.get("TERBET_EXIT_IP_CHECK_URL", "").strip()
+            or ("https://api.ipify.org?format=json" if not env_config.mock_base_url else None)
+        )
+        self.login_sessions = LoginSessionManager(
+            profiles_dir=env_config.profiles_dir,
+            token_file=env_config.vnc_token_file,
+            django_client=self.django,
+            resolve_proxy=self._get_active_or_resolved_proxy,
+            close_worker_context=self._close_provider_for_login,
+            relaunch_worker_context=self.relaunch_provider_context,
+            verify_provider_session=self._verify_provider_after_login,
+            port_base=env_config.vnc_port_base,
+            cache_dir=env_config.apostate_cache_dir,
+        )
 
     @property
     def watchdog(self) -> WatchdogConfig:
@@ -206,7 +256,294 @@ class WorkerSupervisor:
                     adapter.mode = pcfg.mode
                 if not is_boot and adapter.provider_halted_state == TabState.CONFIG_STALE:
                     adapter.provider_halted_state = None
+                if not is_boot:
+                    incoming_proxy = self._resolve_provider_proxy_safe(provider_id, pcfg)
+                    prev_fp = self._proxy_fingerprints.get(provider_id)
+                    if prev_fp is not None and incoming_proxy.fingerprint() != prev_fp:
+                        logger.info(
+                            "Proxy config changed for %s (%s -> %s); queuing safe restart",
+                            provider_id,
+                            self._proxies.get(provider_id, ResolvedProxy("direct")).redacted_label(),
+                            incoming_proxy.redacted_label(),
+                        )
+                        self._proxy_restart_pending.add(provider_id)
+                        self._proxy_status[provider_id] = "restarting"
+                        self._proxy_exit_info[provider_id] = "restarting"
+                        if adapter.provider_halted_state is None:
+                            adapter.provider_halted_state = TabState.PAUSED
+                            self._proxy_paused_providers.add(provider_id)
+                        for rt in adapter.tabs.values():
+                            if rt.fsm.state in (TabState.OBSERVING, TabState.TRIGGER_READY):
+                                try:
+                                    rt.fsm.transition(TabState.PAUSED)
+                                except StateTransitionError:
+                                    pass
+                        await self.maybe_apply_pending_proxy_restart(provider_id)
             return True
+
+    def _resolve_provider_proxy_safe(
+        self,
+        provider_id: str,
+        pcfg: ProviderRuntimeConfig | None = None,
+    ) -> ResolvedProxy:
+        env_proxy = self.env.proxy_by_provider.get(provider_id)
+        try:
+            resolved = resolve_provider_proxy(
+                provider_id,
+                pcfg.proxy if pcfg is not None else None,
+                env_proxy,
+            )
+            return resolved
+        except ValueError as exc:
+            logger.error(
+                "Invalid proxy config for %s (falling back to direct): %s",
+                provider_id,
+                redact_proxy_secrets(str(exc), (env_proxy or "",)),
+            )
+            self._proxy_status[provider_id] = "error"
+            self._proxy_exit_info[provider_id] = "error"
+            return ResolvedProxy(source="direct")
+
+    def _provider_can_safely_restart(self, provider_id: str) -> bool:
+        adapter = self.adapters.get(provider_id)
+        if adapter is None:
+            return True
+        if adapter.has_active_in_flight_bet():
+            return False
+        for rt in adapter.tabs.values():
+            if rt.active_ladder_id is not None or rt.active_bet is not None:
+                return False
+            if rt.fsm.state in (
+                TabState.RISK_VALIDATION,
+                TabState.BET_PENDING,
+                TabState.BET_ACCEPTED,
+                TabState.SETTLING,
+                TabState.IN_LADDER,
+                TabState.RECONCILING,
+                TabState.BET_UNKNOWN,
+            ):
+                return False
+        return True
+
+    async def _check_proxy_exit_ip(
+        self,
+        provider_id: str,
+        managed: Any,
+        resolved: ResolvedProxy,
+    ) -> tuple[str, str]:
+        if not resolved.is_configured:
+            return "direct", "direct"
+        if not self._exit_ip_check_url:
+            return "configured", f"configured:{resolved.source}"
+        try:
+            resp = await managed.context.request.get(self._exit_ip_check_url, timeout=8000)
+            body = await resp.text()
+            raw_ip = body.strip()
+            if raw_ip.startswith("{"):
+                import json
+
+                parsed = json.loads(raw_ip)
+                raw_ip = str(parsed.get("ip") or "")
+            masked = mask_exit_ip(raw_ip)
+            logger.info(
+                "Proxy exit-IP check passed for %s via %s (masked=%s)",
+                provider_id,
+                resolved.redacted_label(),
+                masked or "ok",
+            )
+            return "configured", f"configured:{masked}" if masked else "configured"
+        except Exception as exc:
+            logger.warning(
+                "Proxy exit-IP check failed for %s via %s: %s",
+                provider_id,
+                resolved.redacted_label(),
+                redact_proxy_secrets(str(exc), (resolved.password, resolved.username)),
+            )
+            return "error", "error"
+
+    def _cancel_provider_watchdogs(self, provider_id: str) -> None:
+        tasks = self._provider_watchdog_tasks.pop(provider_id, [])
+        for task in tasks:
+            task.cancel()
+
+    def _start_provider_watchdogs(self, provider_id: str) -> None:
+        adapter = self.adapters.get(provider_id)
+        if adapter is None:
+            return
+        self._cancel_provider_watchdogs(provider_id)
+        tasks: list[asyncio.Task[Any]] = []
+        for rt in adapter.tabs.values():
+            if rt.sniffer is not None:
+                tasks.append(
+                    asyncio.create_task(
+                        rt.sniffer.run_watchdog(),
+                        name=f"watchdog:{provider_id}:{rt.spec.game}",
+                    )
+                )
+        self._provider_watchdog_tasks[provider_id] = tasks
+
+    async def relaunch_provider_context(
+        self,
+        provider_id: str,
+        *,
+        resume_if_paused_by_proxy: bool = False,
+    ) -> bool:
+        """Close and relaunch ONLY one provider's isolated browser context using current resolved proxy."""
+        adapter = self.adapters.get(provider_id)
+        if adapter is None:
+            return False
+        pcfg = self.config_bundle.providers.get(provider_id) if self.config_bundle else None
+        resolved = self._resolve_provider_proxy_safe(provider_id, pcfg)
+        tabs = _build_provider_tabs(provider_id, self.env.mock_base_url, pcfg)
+        game_2_name = tabs[1].game if len(tabs) > 1 else ""
+
+        self._cancel_provider_watchdogs(provider_id)
+        await self.pool.close_provider(provider_id)
+        managed = await self.pool.launch_provider(
+            ProviderBrowserConfig(
+                provider=provider_id,
+                user_data_dir=self.env.profiles_dir / provider_id,
+                game_1=tabs[0].game,
+                game_2=game_2_name,
+                proxy=resolved.to_playwright_proxy(),
+                headless=self.env.headless,
+            )
+        )
+        adapter.attach_pages(managed.tab_1, managed.tab_2)
+
+        nav_coros = [managed.tab_1.goto(tabs[0].url, wait_until="domcontentloaded")]
+        if len(tabs) > 1 and managed.tab_2 is not None:
+            nav_coros.append(managed.tab_2.goto(tabs[1].url, wait_until="domcontentloaded"))
+        await asyncio.gather(*nav_coros)
+
+        status_label, exit_info = await self._check_proxy_exit_ip(provider_id, managed, resolved)
+        self._proxies[provider_id] = resolved
+        self._proxy_fingerprints[provider_id] = resolved.fingerprint()
+        self._proxy_status[provider_id] = status_label
+        self._proxy_exit_info[provider_id] = exit_info
+
+        if resume_if_paused_by_proxy and provider_id in self._proxy_paused_providers:
+            self._proxy_paused_providers.discard(provider_id)
+            if adapter.provider_halted_state == TabState.PAUSED:
+                adapter.provider_halted_state = None
+                for rt in adapter.tabs.values():
+                    if rt.fsm.state == TabState.PAUSED and adapter.auth_ok and self.config_verified:
+                        try:
+                            rt.fsm.resume(
+                                ResumeContext(
+                                    auth_ok=adapter.auth_ok,
+                                    config_verified=self.config_verified,
+                                    manual_resume_approved=True,
+                                )
+                            )
+                        except StateTransitionError:
+                            pass
+
+        self._start_provider_watchdogs(provider_id)
+        return True
+
+    async def maybe_apply_pending_proxy_restart(self, provider_id: str) -> bool:
+        """Apply deferred proxy restart ONLY once no open ladder or in-flight bet exists on the provider."""
+        async with self._proxy_restart_lock:
+            if provider_id not in self._proxy_restart_pending:
+                return False
+            if not self._provider_can_safely_restart(provider_id):
+                logger.info(
+                    "Deferring proxy restart for %s while ladder/bet is still open",
+                    provider_id,
+                )
+                return False
+            try:
+                ok = await self.relaunch_provider_context(
+                    provider_id,
+                    resume_if_paused_by_proxy=True,
+                )
+            except Exception as exc:
+                self._proxy_status[provider_id] = "error"
+                self._proxy_exit_info[provider_id] = "error"
+                pcfg = self.config_bundle.providers.get(provider_id) if self.config_bundle else None
+                secrets_tuple = (
+                    (str((pcfg.proxy or {}).get("password") or "") if pcfg else ""),
+                    (str((pcfg.proxy or {}).get("username") or "") if pcfg else ""),
+                )
+                logger.error(
+                    "Proxy restart failed for %s: %s",
+                    provider_id,
+                    redact_proxy_secrets(str(exc), secrets_tuple),
+                )
+                return False
+            if ok:
+                self._proxy_restart_pending.discard(provider_id)
+            return ok
+
+    async def maybe_apply_all_pending_proxy_restarts(self) -> None:
+        for pid in list(self._proxy_restart_pending):
+            if self.login_sessions.has_active_session(pid):
+                continue
+            await self.maybe_apply_pending_proxy_restart(pid)
+
+    def _get_active_or_resolved_proxy(self, provider_id: str) -> ResolvedProxy:
+        if provider_id in self._proxies:
+            return self._proxies[provider_id]
+        pcfg = self.config_bundle.providers.get(provider_id) if self.config_bundle else None
+        return self._resolve_provider_proxy_safe(provider_id, pcfg)
+
+    async def _close_provider_for_login(self, provider_id: str) -> None:
+        adapter = self.adapters.get(provider_id)
+        if adapter is not None:
+            if adapter.provider_halted_state is None:
+                adapter.provider_halted_state = TabState.PAUSED
+            for rt in adapter.tabs.values():
+                if rt.fsm.state in (TabState.OBSERVING, TabState.TRIGGER_READY, TabState.AUTH_REQUIRED):
+                    try:
+                        rt.fsm.transition(TabState.PAUSED)
+                    except StateTransitionError:
+                        pass
+        self._cancel_provider_watchdogs(provider_id)
+        await self.pool.close_provider(provider_id)
+
+    async def _verify_provider_after_login(self, provider_id: str) -> tuple[bool, str]:
+        adapter = self.adapters.get(provider_id)
+        if adapter is None:
+            return False, "provider_not_initialized"
+        g1 = adapter._game_priority[0]
+        try:
+            page = self.pool.get_page(provider_id, g1)
+        except KeyError:
+            return False, "tab_missing"
+        shell_cfg = DEFAULT_PROVIDER_SHELLS[provider_id]
+        shell = ProviderShell(
+            shell_cfg,
+            profile_dir=self.env.profiles_dir / provider_id,
+            proxy_config=self._get_active_or_resolved_proxy(provider_id).to_playwright_proxy(),
+        )
+        logged_in = await shell.check_session_logged_in(page)
+        if not logged_in:
+            adapter.auth_ok = False
+            adapter.provider_halted_state = TabState.AUTH_REQUIRED
+            return False, "auth_wall_still_visible"
+        adapter.auth_ok = True
+        currency_note = "logged_in"
+        try:
+            cur = await shell.assert_currency_ngn(page)
+            currency_note = f"logged_in currency={cur}"
+        except Exception:
+            currency_note = "logged_in (currency_unverified)"
+        if adapter.provider_halted_state in (TabState.AUTH_REQUIRED, TabState.PAUSED):
+            adapter.provider_halted_state = None
+            for rt in adapter.tabs.values():
+                if rt.fsm.state in (TabState.PAUSED, TabState.AUTH_REQUIRED) and self.config_verified:
+                    try:
+                        rt.fsm.resume(
+                            ResumeContext(
+                                auth_ok=True,
+                                config_verified=self.config_verified,
+                                manual_resume_approved=True,
+                            )
+                        )
+                    except StateTransitionError:
+                        pass
+        return True, currency_note
 
     def _build_risk_snapshot(self, _provider_id: str) -> FleetRiskSnapshot:
         boot_locked_set = set(self.reconciler.boot_locked_providers())
@@ -321,9 +658,9 @@ class WorkerSupervisor:
             "ilotbet": IlotBetAdapter,
         }
         default_provider_cfgs: dict[str, ProviderRuntimeConfig] = {
-            "bcgame": ProviderRuntimeConfig("bcgame", True, ProviderMode.OBSERVE_ONLY, "crash", "game_2"),
-            "football": ProviderRuntimeConfig("football", True, ProviderMode.OBSERVE_ONLY, "super_hero", "game_2"),
-            "ilotbet": ProviderRuntimeConfig("ilotbet", True, ProviderMode.OBSERVE_ONLY, "best_aviator", "game_2"),
+            "bcgame": ProviderRuntimeConfig("bcgame", True, ProviderMode.OBSERVE_ONLY, "crash", ""),
+            "football": ProviderRuntimeConfig("football", True, ProviderMode.OBSERVE_ONLY, "super_hero", "aviator"),
+            "ilotbet": ProviderRuntimeConfig("ilotbet", True, ProviderMode.OBSERVE_ONLY, "best_aviator", "aviator"),
         }
         provider_cfgs = self.config_bundle.providers if self.config_bundle else default_provider_cfgs
 
@@ -331,14 +668,16 @@ class WorkerSupervisor:
             pcfg = provider_cfgs.get(pid, default_provider_cfgs[pid])
             if not pcfg.enabled:
                 continue
-            tabs = _build_provider_tabs(pid, self.env.mock_base_url)
+            tabs = _build_provider_tabs(pid, self.env.mock_base_url, pcfg)
+            game_2_name = tabs[1].game if len(tabs) > 1 else ""
+            resolved_proxy = self._resolve_provider_proxy_safe(pid, pcfg)
             managed = await self.pool.launch_provider(
                 ProviderBrowserConfig(
                     provider=pid,
                     user_data_dir=self.env.profiles_dir / pid,
                     game_1=tabs[0].game,
-                    game_2=tabs[1].game,
-                    proxy=self.env.proxy_by_provider.get(pid),
+                    game_2=game_2_name,
+                    proxy=resolved_proxy.to_playwright_proxy(),
                     headless=self.env.headless,
                 )
             )
@@ -382,27 +721,38 @@ class WorkerSupervisor:
                     if rt.fsm.state != TabState.CONFIG_STALE:
                         rt.fsm.transition(TabState.CONFIG_STALE)
 
-            # Navigate both tabs cleanly
-            await asyncio.gather(
-                managed.tab_1.goto(tabs[0].url, wait_until="domcontentloaded"),
-                managed.tab_2.goto(tabs[1].url, wait_until="domcontentloaded"),
-            )
+            # Navigate strictly the configured tabs
+            nav_coros = [managed.tab_1.goto(tabs[0].url, wait_until="domcontentloaded")]
+            if len(tabs) > 1 and managed.tab_2 is not None:
+                nav_coros.append(managed.tab_2.goto(tabs[1].url, wait_until="domcontentloaded"))
+            await asyncio.gather(*nav_coros)
+
+            status_label, exit_info = await self._check_proxy_exit_ip(pid, managed, resolved_proxy)
+            self._proxies[pid] = resolved_proxy
+            self._proxy_fingerprints[pid] = resolved_proxy.fingerprint()
+            if self._proxy_status.get(pid) != "error":
+                self._proxy_status[pid] = status_label
+                self._proxy_exit_info[pid] = exit_info
 
     def build_heartbeat_payload(self, status: str = "ONLINE") -> dict[str, Any]:
         vm = psutil.virtual_memory()
         disk = psutil.disk_usage("/")
         accounts: list[dict[str, Any]] = []
         for pid, adapter in self.adapters.items():
-            g1, g2 = adapter._game_priority
+            g1 = adapter._game_priority[0]
+            g2 = adapter._game_priority[1] if len(adapter._game_priority) > 1 else ""
             rt1 = adapter.tabs[g1]
-            rt2 = adapter.tabs[g2]
+            rt2 = adapter.tabs.get(g2) if g2 else None
             ws1 = str(rt1.sniffer.status.ws_frame_age_sec()) if rt1.sniffer else None
-            ws2 = str(rt2.sniffer.status.ws_frame_age_sec()) if rt2.sniffer else None
-            # Prefer highest-severity halt state if either tab is halted
+            ws2 = str(rt2.sniffer.status.ws_frame_age_sec()) if (rt2 and rt2.sniffer) else None
+            # Prefer highest-severity halt state if provider is halted
             tab_state = (
                 adapter.provider_halted_state.value
                 if adapter.provider_halted_state is not None
                 else rt1.fsm.state.value
+            )
+            exit_info = self._proxy_exit_info.get(pid) or self._proxy_status.get(pid) or (
+                "direct" if not self.env.proxy_by_provider.get(pid) else "configured"
             )
             accounts.append(
                 {
@@ -411,10 +761,10 @@ class WorkerSupervisor:
                     "tab1_game": g1,
                     "tab2_game": g2,
                     "auth_ok": adapter.auth_ok,
-                    "proxy_exit_ip": "direct" if not self.env.proxy_by_provider.get(pid) else "proxy",
+                    "proxy_exit_ip": exit_info[:64],
                     "balance_ngn": str(adapter.balance_ngn),
                     "daily_pnl_ngn": str(adapter.daily_pnl_ngn),
-                    "active_step": max(rt1.current_step, rt2.current_step),
+                    "active_step": max((rt.current_step for rt in adapter.tabs.values()), default=0),
                     "state": tab_state,
                     "tab1_ws_age_sec": ws1,
                     "tab2_ws_age_sec": ws2,
@@ -622,10 +972,38 @@ class WorkerSupervisor:
             ok = await self.sync_remote_config()
             return ("ACKED", {"config_version": self.config_bundle.config_version if self.config_bundle else 0}) if ok else ("REJECTED", {"reason": "config_sync_failed"})
 
+        if ctype == "START_LOGIN_SESSION":
+            pid = str(payload.get("provider") or "").strip().lower()
+            session_id = str(payload.get("session_id") or "").strip()
+            force_pause = bool(payload.get("force_pause", False))
+            if not pid or not session_id:
+                return "REJECTED", {"reason": "missing_provider_or_session_id"}
+            if not force_pause and not self._provider_can_safely_restart(pid):
+                return "REJECTED", {"reason": "open_ladder_requires_force_pause"}
+            try:
+                res = await self.login_sessions.start_session(session_id=session_id, provider=pid)
+                return "ACKED", res
+            except Exception as exc:
+                return "REJECTED", {"reason": str(exc)[:200]}
+
+        if ctype == "STOP_LOGIN_SESSION":
+            pid = str(payload.get("provider") or "").strip().lower()
+            session_id = str(payload.get("session_id") or "").strip() or None
+            if not pid:
+                return "REJECTED", {"reason": "missing_provider"}
+            stopped = await self.login_sessions.stop_session(
+                provider=pid,
+                session_id=session_id,
+                final_status="CLOSED",
+                note="closed by operator",
+            )
+            return "ACKED", {"provider": pid, "stopped": stopped}
+
         return "REJECTED", {"reason": f"unsupported_command:{ctype}"}
 
     async def _heartbeat_loop(self) -> None:
         while not self._stop_event.is_set():
+            await self.maybe_apply_all_pending_proxy_restarts()
             await self.send_heartbeat_once()
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self.watchdog.heartbeat_interval_sec)
@@ -681,15 +1059,8 @@ class WorkerSupervisor:
             asyncio.create_task(self._outbox_loop(), name="outbox"),
             asyncio.create_task(self._command_poll_loop(), name="command_poll"),
         ]
-        for adapter in self.adapters.values():
-            for rt in adapter.tabs.values():
-                if rt.sniffer is not None:
-                    self._bg_tasks.append(
-                        asyncio.create_task(
-                            rt.sniffer.run_watchdog(),
-                            name=f"watchdog:{adapter.provider_id}:{rt.spec.game}",
-                        )
-                    )
+        for pid in list(self.adapters.keys()):
+            self._start_provider_watchdogs(pid)
 
     async def run_forever(self) -> None:
         await self.start()
@@ -700,6 +1071,12 @@ class WorkerSupervisor:
 
     async def shutdown(self) -> None:
         self._stop_event.set()
+        try:
+            await self.login_sessions.close_all()
+        except Exception:
+            pass
+        for pid in list(self._provider_watchdog_tasks.keys()):
+            self._cancel_provider_watchdogs(pid)
         for task in self._bg_tasks:
             task.cancel()
         if self._bg_tasks:

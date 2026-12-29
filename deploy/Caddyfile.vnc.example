@@ -1,0 +1,33 @@
+# TerBet noVNC WebSocket TLS Reverse Proxy (Caddy example)
+# Copy to /etc/caddy/Caddyfile (or import into your Caddy config) and reload Caddy.
+# Exposes ONLY TLS-terminated WebSockets on vnc.tersoo.name.ng -> loopback 127.0.0.1:6080.
+#
+# Alternative (zero open VPS inbound ports): Cloudflare Tunnel (`cloudflared`)
+#   Map hostname `vnc.tersoo.name.ng` -> service `http://127.0.0.1:6080`
+#   and keep UFW blocking ports 80/443/6080/5911-5913 externally.
+#   Verify Origin enforcement with a Cloudflare WAF rule checking
+#   `http.request.headers["origin"] eq "https://admin.tersoo.name.ng"`.
+
+vnc.tersoo.name.ng {
+    @bad_origin {
+        not header Origin https://admin.tersoo.name.ng
+    }
+    respond @bad_origin "Forbidden origin" 403
+
+    @ws_path {
+        path /websockify /websockify*
+    }
+    handle @ws_path {
+        reverse_proxy 127.0.0.1:6080 {
+            flush_interval -1
+            transport http {
+                read_timeout 15m
+                write_timeout 15m
+            }
+        }
+    }
+
+    handle {
+        respond "Not Found" 404
+    }
+}

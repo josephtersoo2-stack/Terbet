@@ -5,6 +5,7 @@ import {
   Camera,
   Cpu,
   HardDrive,
+  LogIn,
   OctagonAlert,
   PauseCircle,
   PlayCircle,
@@ -25,6 +26,7 @@ import {
   type WorkerCommandType,
   type WorkerSnapshotMeta,
 } from '../api/workerFleet';
+import { ProviderLoginModal } from '../components/ProviderLoginModal';
 import { VpsFleetSettingsPanel } from '../components/VpsFleetSettingsPanel';
 import { useAblyWorkerFleet } from '../hooks/useAblyWorkerFleet';
 
@@ -121,6 +123,7 @@ export function VpsFleetPage() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [preview, setPreview] = useState<{ meta: WorkerSnapshotMeta; url: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [loginProvider, setLoginProvider] = useState<string | null>(null);
 
   const { relayMode, presentWorkers, liveTicks, lastAck, clearLastAck } = useAblyWorkerFleet(true);
 
@@ -439,31 +442,54 @@ export function VpsFleetPage() {
             ? policy.providers.map((p) => p.provider)
             : Array.from(accountsByProvider.keys())
           ).map((providerId) => {
+            const provCfg = policy?.providers.find((p) => p.provider === providerId);
             const acc = accountsByProvider.get(providerId);
-            const g1 = acc?.tab1_game || 'tab_1';
-            const g2 = acc?.tab2_game || 'tab_2';
-            const tick1 = liveTicks[`${providerId}:${g1}`];
-            const tick2 = liveTicks[`${providerId}:${g2}`];
+            const g1 = (acc?.tab1_game || provCfg?.game_1 || '').trim();
+            const g2 = (acc ? acc.tab2_game : provCfg?.game_2 ?? '').trim();
+            const tick1 = g1 ? liveTicks[`${providerId}:${g1}`] : undefined;
+            const tick2 = g2 ? liveTicks[`${providerId}:${g2}`] : undefined;
             const tabs = [
-              { game: g1, wsAge: tick1?.ws_age_sec ?? acc?.tab1_ws_age_sec, mult: tick1?.crash_multiplier, state: tick1?.state ?? acc?.state ?? 'STARTING' },
-              { game: g2, wsAge: tick2?.ws_age_sec ?? acc?.tab2_ws_age_sec, mult: tick2?.crash_multiplier, state: tick2?.state ?? acc?.state ?? 'STARTING' },
+              ...(g1
+                ? [{ game: g1, wsAge: tick1?.ws_age_sec ?? acc?.tab1_ws_age_sec, mult: tick1?.crash_multiplier, state: tick1?.state ?? acc?.state ?? 'STARTING' }]
+                : []),
+              ...(g2
+                ? [{ game: g2, wsAge: tick2?.ws_age_sec ?? acc?.tab2_ws_age_sec, mult: tick2?.crash_multiplier, state: tick2?.state ?? acc?.state ?? 'STARTING' }]
+                : []),
             ];
+            const needsLogin =
+              acc?.auth_ok === false ||
+              acc?.state === 'AUTH_REQUIRED' ||
+              acc?.state === 'LOGIN_REQUIRED';
             return (
               <div key={providerId} className="rounded-2xl border border-slate-800 bg-surface p-4 space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div>
                     <h2 className="text-sm font-bold uppercase tracking-wide text-white">{providerId}</h2>
                     <div className="text-[11px] font-mono text-slate-400">
                       proxy: {acc?.proxy_exit_ip || '—'} • auth: {acc?.auth_ok === false ? 'REQUIRED' : 'OK'}
                     </div>
                   </div>
-                  <span
-                    className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${modeBadgeClass(
-                      acc?.mode || 'OBSERVE_ONLY'
-                    )}`}
-                  >
-                    {acc?.mode || 'OBSERVE_ONLY'}
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setLoginProvider(providerId)}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[10px] font-semibold transition ${
+                        needsLogin
+                          ? 'border-amber-400/70 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                          : 'border-slate-700 bg-obsidian text-slate-200 hover:bg-slate-800'
+                      }`}
+                    >
+                      <LogIn className="h-3 w-3" />
+                      Log In
+                    </button>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${modeBadgeClass(
+                        acc?.mode || 'OBSERVE_ONLY'
+                      )}`}
+                    >
+                      {acc?.mode || 'OBSERVE_ONLY'}
+                    </span>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2 rounded-xl bg-obsidian/70 p-2.5 text-xs">
@@ -624,6 +650,18 @@ export function VpsFleetPage() {
         </div>
       )}
         </>
+      )}
+
+      {loginProvider && (
+        <ProviderLoginModal
+          provider={loginProvider}
+          workerId={workerId || undefined}
+          onClose={(note) => {
+            setLoginProvider(null);
+            if (note) setToast(note);
+            void queryClient.invalidateQueries({ queryKey: ['worker-dashboard-overview'] });
+          }}
+        />
       )}
     </div>
   );

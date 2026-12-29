@@ -369,11 +369,18 @@ class WorkerProviderPolicy(models.Model):
         default=ProviderMode.OBSERVE_ONLY.value,
     )
     game_1 = models.CharField(max_length=64, default="crash")
-    game_2 = models.CharField(max_length=64, default="game_2")
+    game_2 = models.CharField(max_length=64, blank=True, default="")
     override_base_stake = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     override_profit_lock = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     override_account_stop_loss = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     override_max_steps = models.PositiveSmallIntegerField(null=True, blank=True)
+    # Encrypted per-provider sticky proxy settings (Phase 2)
+    proxy_enabled = models.BooleanField(default=False)
+    proxy_server = models.CharField(max_length=255, blank=True, default="")
+    proxy_username = models.CharField(max_length=128, blank=True, default="")
+    proxy_password_encrypted = models.TextField(blank=True, default="")
+    proxy_bypass = models.CharField(max_length=255, blank=True, default="")
+    proxy_updated_at = models.DateTimeField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -384,8 +391,16 @@ class WorkerProviderPolicy(models.Model):
     def __str__(self) -> str:
         return f"{self.provider} ({self.mode}, enabled={self.enabled})"
 
-    def to_payload(self) -> dict:
-        return {
+    @property
+    def proxy_configured(self) -> bool:
+        return bool(self.proxy_enabled and self.proxy_server.strip())
+
+    @property
+    def has_proxy_password(self) -> bool:
+        return bool(self.proxy_password_encrypted)
+
+    def to_payload(self, *, include_proxy_secrets: bool = False) -> dict:
+        payload = {
             "provider": self.provider,
             "enabled": self.enabled,
             "mode": self.mode,
@@ -397,7 +412,24 @@ class WorkerProviderPolicy(models.Model):
                 "account_daily_stop_loss": str(self.override_account_stop_loss) if self.override_account_stop_loss is not None else None,
                 "max_steps": self.override_max_steps,
             },
+            "proxy_enabled": self.proxy_enabled,
+            "proxy_configured": self.proxy_configured,
+            "has_proxy_password": self.has_proxy_password,
         }
+        if include_proxy_secrets:
+            if self.proxy_configured:
+                from worker_fleet.crypto import decrypt_secret
+
+                payload["proxy"] = {
+                    "enabled": True,
+                    "server": self.proxy_server,
+                    "username": self.proxy_username,
+                    "password": decrypt_secret(self.proxy_password_encrypted) if self.proxy_password_encrypted else "",
+                    "bypass": self.proxy_bypass,
+                }
+            else:
+                payload["proxy"] = None
+        return payload
 
 
 class WorkerInstance(models.Model):
@@ -571,3 +603,63 @@ class WorkerEventSync(models.Model):
 
     def __str__(self) -> str:
         return f"{self.event_type} ({self.event_id})"
+
+
+LOGIN_SESSION_STATUS_CHOICES = [
+    ("REQUESTED", "Requested"),
+    ("READY", "Ready"),
+    ("ACTIVE", "Active"),
+    ("CLOSING", "Closing"),
+    ("CLOSED", "Closed"),
+    ("EXPIRED", "Expired"),
+    ("FAILED", "Failed"),
+]
+
+ACTIVE_LOGIN_SESSION_STATUSES = ("REQUESTED", "READY", "ACTIVE", "CLOSING")
+TERMINAL_LOGIN_SESSION_STATUSES = ("CLOSED", "EXPIRED", "FAILED")
+
+
+class WorkerLoginSession(models.Model):
+    """On-demand embedded noVNC login session with one-time Fernet-wrapped WS token claim."""
+
+    session_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    provider = models.CharField(max_length=32, choices=PROVIDER_CHOICES, db_index=True)
+    requested_by = models.CharField(max_length=128, blank=True, default="admin")
+    token_hash = models.CharField(max_length=64, unique=True)
+    token_encrypted = models.TextField(blank=True, default="")
+    claimed_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(
+        max_length=16,
+        choices=LOGIN_SESSION_STATUS_CHOICES,
+        default="REQUESTED",
+        db_index=True,
+    )
+    expires_at = models.DateTimeField()
+    connect_deadline = models.DateTimeField()
+    auth_verified = models.BooleanField(default=False)
+    status_note = models.CharField(max_length=255, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self) -> str:
+        return f"{self.provider} login ({self.status}) [{str(self.session_id)[:8]}]"
+
+    def to_status_payload(self) -> dict:
+        """Public staff-safe status payload (NEVER includes token, token_hash, or token_encrypted)."""
+        return {
+            "session_id": str(self.session_id),
+            "provider": self.provider,
+            "requested_by": self.requested_by,
+            "status": self.status,
+            "claimed_at": self.claimed_at.isoformat() if self.claimed_at else None,
+            "expires_at": self.expires_at.isoformat(),
+            "connect_deadline": self.connect_deadline.isoformat(),
+            "auth_verified": self.auth_verified,
+            "status_note": self.status_note,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "closed_at": self.closed_at.isoformat() if self.closed_at else None,
+        }
+
