@@ -2,6 +2,7 @@ from django.urls import path
 
 from worker_fleet.views import (
     DashboardFleetPolicyView,
+    DashboardParseProxyView,
     DashboardProviderPoliciesView,
     DashboardRealtimeTokenView,
     DashboardWorkerCommandView,
@@ -33,6 +34,7 @@ urlpatterns = [
     path("dashboard/overview/", DashboardWorkerOverviewView.as_view(), name="worker-dashboard-overview"),
     path("dashboard/policy/", DashboardFleetPolicyView.as_view(), name="worker-dashboard-policy"),
     path("dashboard/providers/", DashboardProviderPoliciesView.as_view(), name="worker-dashboard-providers"),
+    path("dashboard/providers/parse-proxy/", DashboardParseProxyView.as_view(), name="worker-dashboard-parse-proxy"),
     path("dashboard/commands/", DashboardWorkerCommandView.as_view(), name="worker-dashboard-commands"),
     path(
         "dashboard/snapshots/<int:snapshot_id>/image/",

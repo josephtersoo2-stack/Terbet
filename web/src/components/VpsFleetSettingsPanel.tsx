@@ -1,9 +1,13 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Eye,
+  EyeOff,
+  Globe,
+  Loader2,
   Save,
   ShieldAlert,
   SlidersHorizontal,
@@ -12,6 +16,7 @@ import {
 
 import {
   PolicyValidationError,
+  parseProxyQuickPaste,
   useDashboardPolicyQuery,
   useDashboardProvidersQuery,
   useSaveDashboardPolicyMutation,
@@ -215,6 +220,248 @@ function ToggleField({
   );
 }
 
+function ProviderProxySection({
+  provider,
+  onChange,
+}: {
+  provider: DashboardProviderPolicy;
+  onChange: (patch: Partial<DashboardProviderPolicy>) => void;
+}) {
+  const uid = useId();
+  const [open, setOpen] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [parsing, setParsing] = useState(false);
+  const [parseMessage, setParseMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+
+  const handleParseQuickPaste = async () => {
+    const raw = (provider.proxy_quick_paste || '').trim();
+    if (!raw) {
+      setParseMessage({ kind: 'error', text: 'Paste host:port:user:pass or http://user:pass@host:port first.' });
+      return;
+    }
+    setParsing(true);
+    setParseMessage(null);
+    try {
+      const parsed = await parseProxyQuickPaste(raw);
+      onChange({
+        proxy_enabled: true,
+        proxy_server: parsed.server,
+        proxy_username: parsed.username,
+        proxy_password: parsed.password || provider.proxy_password || '',
+        clear_proxy_password: false,
+        proxy_quick_paste: '',
+      });
+      setParseMessage({
+        kind: 'ok',
+        text: 'Parsed into server, username, and password fields. Click Save Provider Settings to encrypt & apply.',
+      });
+    } catch (err) {
+      setParseMessage({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not parse proxy format.',
+      });
+    } finally {
+      setParsing(false);
+    }
+  };
+
+  const statusBadge = provider.proxy_enabled
+    ? provider.proxy_configured
+      ? 'Configured'
+      : 'Enabled (incomplete)'
+    : 'Direct / .env';
+
+  return (
+    <div className="rounded-xl border border-slate-800 bg-surface/60">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={`${uid}-proxy-body`}
+        onClick={() => setOpen((prev) => !prev)}
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs"
+      >
+        <span className="flex items-center gap-1.5 font-semibold text-slate-200">
+          {open ? (
+            <ChevronDown className="h-3.5 w-3.5 text-emerald-400" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+          )}
+          <Globe className="h-3.5 w-3.5 text-sky-400" />
+          Proxy
+        </span>
+        <span
+          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+            provider.proxy_enabled && provider.proxy_configured
+              ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+              : 'border-slate-700 bg-obsidian text-slate-400'
+          }`}
+        >
+          {statusBadge}
+        </span>
+      </button>
+
+      {open && (
+        <div id={`${uid}-proxy-body`} className="space-y-2.5 border-t border-slate-800 p-3">
+          <ToggleField
+            label="Use DB Proxy"
+            description="Overrides VPS .env proxy for this provider"
+            checked={Boolean(provider.proxy_enabled)}
+            onChange={(next) => onChange({ proxy_enabled: next })}
+          />
+
+          <div className="space-y-1">
+            <label htmlFor={`${uid}-quick`} className="block text-[11px] font-medium text-slate-300">
+              Paste quick format
+            </label>
+            <div className="flex gap-1.5">
+              <input
+                id={`${uid}-quick`}
+                type="text"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                placeholder="host:port:user:pass or http://user:pass@host:port"
+                value={provider.proxy_quick_paste ?? ''}
+                onChange={(e) => onChange({ proxy_quick_paste: e.target.value })}
+                className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-obsidian px-2.5 py-1.5 font-mono text-[11px] text-white outline-none focus:border-emerald-500"
+              />
+              <button
+                type="button"
+                onClick={handleParseQuickPaste}
+                disabled={parsing}
+                className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-sky-500/40 bg-sky-950/40 px-2.5 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-900/50 disabled:opacity-50"
+              >
+                {parsing ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                Parse
+              </button>
+            </div>
+            {parseMessage && (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`text-[10px] ${
+                  parseMessage.kind === 'ok' ? 'text-emerald-300' : 'text-red-400'
+                }`}
+              >
+                {parseMessage.text}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor={`${uid}-server`} className="block text-[11px] font-medium text-slate-300">
+              Server
+            </label>
+            <input
+              id={`${uid}-server`}
+              type="text"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder="http://host:port"
+              value={provider.proxy_server ?? ''}
+              onChange={(e) => onChange({ proxy_server: e.target.value })}
+              className="w-full rounded-xl border border-slate-700 bg-obsidian px-2.5 py-1.5 font-mono text-[11px] text-white outline-none focus:border-emerald-500"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label htmlFor={`${uid}-user`} className="block text-[11px] font-medium text-slate-300">
+                Username
+              </label>
+              <input
+                id={`${uid}-user`}
+                type="text"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                value={provider.proxy_username ?? ''}
+                onChange={(e) => onChange({ proxy_username: e.target.value })}
+                className="w-full rounded-xl border border-slate-700 bg-obsidian px-2.5 py-1.5 font-mono text-[11px] text-white outline-none focus:border-emerald-500"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor={`${uid}-pw`} className="text-[11px] font-medium text-slate-300">
+                  Password
+                </label>
+                <button
+                  type="button"
+                  aria-pressed={showPassword}
+                  aria-label={showPassword ? 'Hide proxy password' : 'Show proxy password'}
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-white"
+                >
+                  {showPassword ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                  {showPassword ? 'Hide' : 'Show'}
+                </button>
+              </div>
+              <input
+                id={`${uid}-pw`}
+                type={showPassword ? 'text' : 'password'}
+                autoComplete="new-password"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                disabled={Boolean(provider.clear_proxy_password)}
+                placeholder={
+                  provider.has_proxy_password
+                    ? 'Saved — leave blank to keep'
+                    : 'Enter proxy password'
+                }
+                value={provider.proxy_password ?? ''}
+                onChange={(e) => onChange({ proxy_password: e.target.value, clear_proxy_password: false })}
+                className="w-full rounded-xl border border-slate-700 bg-obsidian px-2.5 py-1.5 font-mono text-[11px] text-white outline-none focus:border-emerald-500 disabled:opacity-50"
+              />
+            </div>
+          </div>
+
+          {provider.has_proxy_password && (
+            <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-300">
+              <input
+                type="checkbox"
+                checked={Boolean(provider.clear_proxy_password)}
+                onChange={(e) =>
+                  onChange({
+                    clear_proxy_password: e.target.checked,
+                    proxy_password: e.target.checked ? '' : provider.proxy_password ?? '',
+                  })
+                }
+                className="h-3.5 w-3.5 accent-red-500"
+              />
+              <span>Clear saved password on save</span>
+            </label>
+          )}
+
+          <div className="space-y-1">
+            <label htmlFor={`${uid}-bypass`} className="block text-[11px] font-medium text-slate-300">
+              Bypass (optional)
+            </label>
+            <input
+              id={`${uid}-bypass`}
+              type="text"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder="127.0.0.1,localhost"
+              value={provider.proxy_bypass ?? ''}
+              onChange={(e) => onChange({ proxy_bypass: e.target.value })}
+              className="w-full rounded-xl border border-slate-700 bg-obsidian px-2.5 py-1.5 font-mono text-[11px] text-white outline-none focus:border-emerald-500"
+            />
+          </div>
+
+          <p className="rounded-lg border border-amber-500/20 bg-amber-950/20 p-2 text-[10px] leading-relaxed text-amber-200/90">
+            Chromium requires authenticated <strong>HTTP</strong> proxies (or IP-whitelisted SOCKS5 without credentials). Changing a proxy triggers a safe restart of this provider only once any open ladder finishes.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 const SECTION_FIELDS = {
   progression: ['name', 'base_stake', 'progression_multiplier', 'max_steps', 'timezone_name'],
   ceilings: [
@@ -288,7 +535,18 @@ export function VpsFleetSettingsPanel() {
 
   useEffect(() => {
     if (providersQuery.data?.providers) {
-      setProvidersDraft(providersQuery.data.providers.map((p) => ({ ...p })));
+      setProvidersDraft(
+        providersQuery.data.providers.map((p) => ({
+          ...p,
+          proxy_enabled: Boolean(p.proxy_enabled),
+          proxy_server: p.proxy_server ?? '',
+          proxy_username: p.proxy_username ?? '',
+          proxy_bypass: p.proxy_bypass ?? '',
+          proxy_password: '',
+          clear_proxy_password: false,
+          proxy_quick_paste: '',
+        }))
+      );
       const map: Record<string, WorkerProviderMode> = {};
       for (const p of providersQuery.data.providers) {
         map[p.provider] = p.mode;
@@ -376,11 +634,29 @@ export function VpsFleetSettingsPanel() {
     setConfirmLiveProviders(null);
     setProviderError(null);
     setToast(null);
-    saveProvidersMutation.mutate(providersDraft, {
+    const payload = providersDraft.map((p) => ({
+      ...p,
+      proxy_password: p.proxy_password || '',
+      clear_proxy_password: Boolean(p.clear_proxy_password),
+      proxy_quick_paste: p.proxy_quick_paste || '',
+    }));
+    saveProvidersMutation.mutate(payload, {
       onSuccess: (res) => {
         const map: Record<string, WorkerProviderMode> = {};
         for (const p of res.providers) map[p.provider] = p.mode;
         setInitialProviderModes(map);
+        setProvidersDraft(
+          res.providers.map((p) => ({
+            ...p,
+            proxy_enabled: Boolean(p.proxy_enabled),
+            proxy_server: p.proxy_server ?? '',
+            proxy_username: p.proxy_username ?? '',
+            proxy_bypass: p.proxy_bypass ?? '',
+            proxy_password: '',
+            clear_proxy_password: false,
+            proxy_quick_paste: '',
+          }))
+        );
         setToast({
           kind: 'success',
           text:
@@ -391,8 +667,12 @@ export function VpsFleetSettingsPanel() {
       },
       onError: (err) => {
         if (err instanceof PolicyValidationError) {
-          setProviderError(err.message);
-          setToast({ kind: 'error', text: err.message });
+          const fieldMsg = Object.entries(err.fieldErrors)
+            .map(([k, vals]) => `${k}: ${vals.join(' ')}`)
+            .join(' | ');
+          const text = fieldMsg || err.message;
+          setProviderError(text);
+          setToast({ kind: 'error', text });
         } else {
           const msg = err instanceof Error ? err.message : 'Failed to save providers.';
           setProviderError(msg);
@@ -711,6 +991,11 @@ export function VpsFleetSettingsPanel() {
                   />
                 </div>
               </div>
+
+              <ProviderProxySection
+                provider={prov}
+                onChange={(patch) => updateProvider(idx, patch)}
+              />
             </div>
           ))}
         </div>

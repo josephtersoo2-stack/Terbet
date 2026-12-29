@@ -328,7 +328,7 @@ _NULLABLE_OVERRIDE_FIELDS = (
 
 
 class DashboardProviderPolicySerializer(serializers.ModelSerializer):
-    """Staff-editable WorkerProviderPolicy serializer normalizing empty overrides and optional game_2."""
+    """Staff-editable WorkerProviderPolicy serializer normalizing empty overrides, optional game_2, and encrypted proxies."""
 
     game_1 = serializers.CharField(max_length=64, required=True, allow_blank=False)
     game_2 = serializers.CharField(max_length=64, required=False, allow_blank=True, allow_null=True, default="")
@@ -342,6 +342,15 @@ class DashboardProviderPolicySerializer(serializers.ModelSerializer):
         max_digits=14, decimal_places=2, required=False, allow_null=True, coerce_to_string=True
     )
     override_max_steps = serializers.IntegerField(min_value=1, required=False, allow_null=True)
+    proxy_enabled = serializers.BooleanField(required=False, default=False)
+    proxy_server = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
+    proxy_username = serializers.CharField(max_length=128, required=False, allow_blank=True, default="")
+    proxy_bypass = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
+    proxy_password = serializers.CharField(max_length=255, required=False, allow_blank=True, write_only=True, default="")
+    clear_proxy_password = serializers.BooleanField(required=False, write_only=True, default=False)
+    proxy_quick_paste = serializers.CharField(max_length=512, required=False, allow_blank=True, write_only=True, default="")
+    proxy_configured = serializers.SerializerMethodField(read_only=True)
+    has_proxy_password = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = WorkerProviderPolicy
@@ -355,13 +364,29 @@ class DashboardProviderPolicySerializer(serializers.ModelSerializer):
             "override_profit_lock",
             "override_account_stop_loss",
             "override_max_steps",
+            "proxy_enabled",
+            "proxy_server",
+            "proxy_username",
+            "proxy_bypass",
+            "proxy_password",
+            "clear_proxy_password",
+            "proxy_quick_paste",
+            "proxy_configured",
+            "has_proxy_password",
+            "proxy_updated_at",
             "updated_at",
         ]
-        read_only_fields = ("updated_at",)
+        read_only_fields = ("proxy_configured", "has_proxy_password", "proxy_updated_at", "updated_at")
         extra_kwargs = {
             # Upsert view handles existing provider uniqueness cleanly
             "provider": {"validators": []},
         }
+
+    def get_proxy_configured(self, obj: WorkerProviderPolicy) -> bool:
+        return obj.proxy_configured
+
+    def get_has_proxy_password(self, obj: WorkerProviderPolicy) -> bool:
+        return obj.has_proxy_password
 
     def to_internal_value(self, data):
         if isinstance(data, dict):
@@ -373,6 +398,11 @@ class DashboardProviderPolicySerializer(serializers.ModelSerializer):
             if "game_2" in normalized:
                 raw_g2 = normalized["game_2"]
                 normalized["game_2"] = "" if raw_g2 is None else str(raw_g2).strip()
+            for str_f in ("proxy_server", "proxy_username", "proxy_bypass", "proxy_quick_paste"):
+                if str_f in normalized and normalized[str_f] is None:
+                    normalized[str_f] = ""
+            if "proxy_password" in normalized and normalized["proxy_password"] is None:
+                normalized["proxy_password"] = ""
             data = normalized
         return super().to_internal_value(data)
 
@@ -394,9 +424,47 @@ class DashboardProviderPolicySerializer(serializers.ModelSerializer):
         return (value or "").strip()
 
     def validate(self, attrs: dict) -> dict:
+        from worker_fleet.crypto import EncryptionKeyMissingError, encrypt_secret, parse_proxy_string, validate_proxy_server
+
         for dec_field in ("override_base_stake", "override_profit_lock", "override_account_stop_loss"):
             val = attrs.get(dec_field)
             if val is not None and val <= Decimal("0.00"):
                 raise serializers.ValidationError({dec_field: "Override must be greater than 0."})
+
+        quick = (attrs.get("proxy_quick_paste") or "").strip()
+        if quick:
+            try:
+                parsed = parse_proxy_string(quick)
+            except ValueError as exc:
+                raise serializers.ValidationError({"proxy_quick_paste": str(exc)}) from exc
+            attrs["proxy_server"] = parsed["server"]
+            attrs["proxy_username"] = parsed["username"]
+            if parsed["password"]:
+                attrs["proxy_password"] = parsed["password"]
+
+        raw_server = (attrs.get("proxy_server") or "").strip()
+        username = (attrs.get("proxy_username") or "").strip()
+        password = attrs.get("proxy_password") or ""
+        clear_pw = bool(attrs.get("clear_proxy_password", False))
+
+        existing = WorkerProviderPolicy.objects.filter(provider=attrs.get("provider", "")).first()
+        will_have_pw = bool(password) or (bool(existing and existing.proxy_password_encrypted) and not clear_pw)
+        has_auth = bool(username or will_have_pw)
+
+        if raw_server:
+            try:
+                attrs["proxy_server"] = validate_proxy_server(raw_server, has_auth=has_auth)
+            except ValueError as exc:
+                raise serializers.ValidationError({"proxy_server": str(exc)}) from exc
+        else:
+            attrs["proxy_server"] = ""
+
+        # Deploy-order guard: only require TERBET_PROXY_ENCRYPTION_KEY when actually encrypting a password!
+        if password:
+            try:
+                encrypt_secret(password)
+            except EncryptionKeyMissingError as exc:
+                raise serializers.ValidationError({"proxy_password": str(exc)}) from exc
+
         return attrs
 

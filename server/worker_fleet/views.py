@@ -154,7 +154,18 @@ class WorkerConfigView(BaseWorkerAPIView):
         schedule = [str(s) for s in build_schedule(effective, enforce_single_bet_cap=True)]
         exposure_cap = str(max_ladder_exposure(effective, enforce_single_bet_cap=True))
 
-        providers = [p.to_payload() for p in WorkerProviderPolicy.objects.all().order_by("provider")]
+        from worker_fleet.crypto import EncryptionKeyMissingError, SecretDecryptionError
+
+        try:
+            providers = [
+                p.to_payload(include_proxy_secrets=True)
+                for p in WorkerProviderPolicy.objects.all().order_by("provider")
+            ]
+        except (EncryptionKeyMissingError, SecretDecryptionError) as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
         return Response(
             {
@@ -682,6 +693,13 @@ def _serialize_all_providers() -> list[dict]:
                     "override_profit_lock": None,
                     "override_account_stop_loss": None,
                     "override_max_steps": None,
+                    "proxy_enabled": False,
+                    "proxy_server": "",
+                    "proxy_username": "",
+                    "proxy_bypass": "",
+                    "proxy_configured": False,
+                    "has_proxy_password": False,
+                    "proxy_updated_at": None,
                     "updated_at": None,
                 }
             )
@@ -789,15 +807,43 @@ class DashboardProviderPoliciesView(APIView):
                 )
             seen.add(pid)
 
+        from worker_fleet.crypto import encrypt_secret, redact_proxy_server_label
+
         actor = getattr(request.user, "username", None) or str(request.user)
         provider_diffs: dict[str, dict] = {}
         new_version = None
+        now = timezone.now()
 
         with transaction.atomic():
             for item in serializer.validated_data:
                 pid = item["provider"]
                 default_g1, default_g2 = DEFAULT_PROVIDER_GAMES[pid]
                 previous = WorkerProviderPolicy.objects.filter(provider=pid).first()
+                new_password = item.get("proxy_password") or ""
+                clear_password = bool(item.get("clear_proxy_password", False))
+
+                if clear_password:
+                    encrypted_pw = ""
+                    pw_action = "password cleared"
+                elif new_password:
+                    encrypted_pw = encrypt_secret(new_password)
+                    pw_action = "password rotated"
+                else:
+                    encrypted_pw = previous.proxy_password_encrypted if previous else ""
+                    pw_action = ""
+
+                proxy_fields_changed = False
+                if previous is None:
+                    proxy_fields_changed = bool(item.get("proxy_enabled") or item.get("proxy_server") or encrypted_pw)
+                else:
+                    proxy_fields_changed = (
+                        previous.proxy_enabled != item.get("proxy_enabled", False)
+                        or previous.proxy_server != (item.get("proxy_server") or "")
+                        or previous.proxy_username != (item.get("proxy_username") or "")
+                        or previous.proxy_bypass != (item.get("proxy_bypass") or "")
+                        or bool(pw_action)
+                    )
+
                 defaults = {
                     "enabled": item.get("enabled", True),
                     "mode": item.get("mode", "OBSERVE_ONLY"),
@@ -807,23 +853,58 @@ class DashboardProviderPoliciesView(APIView):
                     "override_profit_lock": item.get("override_profit_lock"),
                     "override_account_stop_loss": item.get("override_account_stop_loss"),
                     "override_max_steps": item.get("override_max_steps"),
+                    "proxy_enabled": item.get("proxy_enabled", False),
+                    "proxy_server": item.get("proxy_server") or "",
+                    "proxy_username": item.get("proxy_username") or "",
+                    "proxy_password_encrypted": encrypted_pw,
+                    "proxy_bypass": item.get("proxy_bypass") or "",
+                    "proxy_updated_at": now if proxy_fields_changed else (previous.proxy_updated_at if previous else None),
                 }
                 obj, created = WorkerProviderPolicy.objects.update_or_create(
                     provider=pid,
                     defaults=defaults,
                 )
                 if created:
-                    provider_diffs[f"provider:{pid}"] = {"old": None, "new": obj.to_payload()}
+                    audit_entry = obj.to_payload(include_proxy_secrets=False)
+                    audit_entry["proxy_server"] = redact_proxy_server_label(obj.proxy_server)
+                    if obj.proxy_username:
+                        audit_entry["proxy_username"] = "configured"
+                    if pw_action:
+                        audit_entry["proxy_password"] = pw_action
+                    provider_diffs[f"provider:{pid}"] = {"old": None, "new": audit_entry}
                 else:
                     changed = {}
-                    for k in ("enabled", "mode", "game_1", "game_2", "override_base_stake", "override_profit_lock", "override_account_stop_loss", "override_max_steps"):
+                    for k in (
+                        "enabled",
+                        "mode",
+                        "game_1",
+                        "game_2",
+                        "override_base_stake",
+                        "override_profit_lock",
+                        "override_account_stop_loss",
+                        "override_max_steps",
+                        "proxy_enabled",
+                        "proxy_server",
+                        "proxy_username",
+                        "proxy_bypass",
+                    ):
                         old_v = getattr(previous, k)
                         new_v = getattr(obj, k)
                         if old_v != new_v:
-                            changed[k] = {
-                                "old": str(old_v) if old_v is not None else None,
-                                "new": str(new_v) if new_v is not None else None,
-                            }
+                            if k == "proxy_server":
+                                changed[k] = {
+                                    "old": redact_proxy_server_label(str(old_v)),
+                                    "new": redact_proxy_server_label(str(new_v)),
+                                }
+                            elif k == "proxy_username":
+                                changed[k] = "username updated" if new_v else "username cleared"
+                            else:
+                                changed[k] = {
+                                    "old": str(old_v) if old_v is not None else None,
+                                    "new": str(new_v) if new_v is not None else None,
+                                }
+                    if pw_action:
+                        changed["proxy_password"] = pw_action
                     if changed:
                         provider_diffs[f"provider:{pid}"] = changed
 
@@ -833,7 +914,7 @@ class DashboardProviderPoliciesView(APIView):
                 WorkerFleetPolicy.objects.filter(pk=active_policy.pk).update(
                     config_version=new_version,
                     updated_by=actor,
-                    updated_at=timezone.now(),
+                    updated_at=now,
                 )
                 WorkerPolicyAuditLog.objects.create(
                     policy=active_policy,
@@ -873,3 +954,20 @@ class DashboardProviderPoliciesView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+class DashboardParseProxyView(APIView):
+    """POST /terbet-api/v1/worker/dashboard/providers/parse-proxy/ — normalize quick-paste proxy."""
+
+    permission_classes = [IsAdminUser]
+
+    def post(self, request):
+        from worker_fleet.crypto import parse_proxy_string
+
+        raw = str((request.data or {}).get("raw") or "")
+        try:
+            parsed = parse_proxy_string(raw)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(parsed, status=status.HTTP_200_OK)
+

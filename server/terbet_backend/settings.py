@@ -237,8 +237,13 @@ TOKENROUTER_BASE_URL = os.environ.get(
 )
 AGENT_HTTP_TIMEOUT_SECONDS = float(os.environ.get("AGENT_HTTP_TIMEOUT_SECONDS", "25.0"))
 
-# VPS Worker Fleet Control Plane (Phase 2)
+# VPS Worker Fleet Control Plane (Phase 2 & Phase 6)
 TERBET_WORKER_API_TOKEN = os.environ.get("TERBET_WORKER_API_TOKEN", "")
+TERBET_PROXY_ENCRYPTION_KEY = os.environ.get("TERBET_PROXY_ENCRYPTION_KEY", "")
+TERBET_VNC_PUBLIC_WSS_URL = os.environ.get(
+    "TERBET_VNC_PUBLIC_WSS_URL",
+    "wss://vnc.tersoo.name.ng/websockify",
+)
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 

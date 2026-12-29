@@ -374,6 +374,13 @@ class WorkerProviderPolicy(models.Model):
     override_profit_lock = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     override_account_stop_loss = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     override_max_steps = models.PositiveSmallIntegerField(null=True, blank=True)
+    # Encrypted per-provider sticky proxy settings (Phase 2)
+    proxy_enabled = models.BooleanField(default=False)
+    proxy_server = models.CharField(max_length=255, blank=True, default="")
+    proxy_username = models.CharField(max_length=128, blank=True, default="")
+    proxy_password_encrypted = models.TextField(blank=True, default="")
+    proxy_bypass = models.CharField(max_length=255, blank=True, default="")
+    proxy_updated_at = models.DateTimeField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -384,8 +391,16 @@ class WorkerProviderPolicy(models.Model):
     def __str__(self) -> str:
         return f"{self.provider} ({self.mode}, enabled={self.enabled})"
 
-    def to_payload(self) -> dict:
-        return {
+    @property
+    def proxy_configured(self) -> bool:
+        return bool(self.proxy_enabled and self.proxy_server.strip())
+
+    @property
+    def has_proxy_password(self) -> bool:
+        return bool(self.proxy_password_encrypted)
+
+    def to_payload(self, *, include_proxy_secrets: bool = False) -> dict:
+        payload = {
             "provider": self.provider,
             "enabled": self.enabled,
             "mode": self.mode,
@@ -397,7 +412,24 @@ class WorkerProviderPolicy(models.Model):
                 "account_daily_stop_loss": str(self.override_account_stop_loss) if self.override_account_stop_loss is not None else None,
                 "max_steps": self.override_max_steps,
             },
+            "proxy_enabled": self.proxy_enabled,
+            "proxy_configured": self.proxy_configured,
+            "has_proxy_password": self.has_proxy_password,
         }
+        if include_proxy_secrets:
+            if self.proxy_configured:
+                from worker_fleet.crypto import decrypt_secret
+
+                payload["proxy"] = {
+                    "enabled": True,
+                    "server": self.proxy_server,
+                    "username": self.proxy_username,
+                    "password": decrypt_secret(self.proxy_password_encrypted) if self.proxy_password_encrypted else "",
+                    "bypass": self.proxy_bypass,
+                }
+            else:
+                payload["proxy"] = None
+        return payload
 
 
 class WorkerInstance(models.Model):

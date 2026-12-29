@@ -172,11 +172,16 @@ class WorkerProviderPolicyAdmin(ModelAdmin):
         "mode",
         "game_1",
         "game_2",
+        "proxy_enabled",
+        "proxy_server",
+        "has_proxy_password",
         "override_base_stake",
         "override_max_steps",
         "updated_at",
     )
-    list_filter = ("enabled", "mode", "provider")
+    list_filter = ("enabled", "mode", "provider", "proxy_enabled")
+    exclude = ("proxy_password_encrypted",)
+    readonly_fields = ("proxy_configured", "has_proxy_password", "proxy_updated_at", "updated_at")
 
 
 @admin.register(WorkerInstance)

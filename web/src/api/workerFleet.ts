@@ -212,7 +212,23 @@ export interface DashboardProviderPolicy {
   override_profit_lock: string | null;
   override_account_stop_loss: string | null;
   override_max_steps: number | null;
+  proxy_enabled: boolean;
+  proxy_server: string;
+  proxy_username: string;
+  proxy_bypass: string;
+  proxy_configured: boolean;
+  has_proxy_password: boolean;
+  proxy_updated_at?: string | null;
+  proxy_password?: string;
+  clear_proxy_password?: boolean;
+  proxy_quick_paste?: string;
   updated_at?: string | null;
+}
+
+export interface ParsedProxyFields {
+  server: string;
+  username: string;
+  password: string;
 }
 
 export interface DashboardProvidersResponse {
@@ -294,6 +310,13 @@ export function saveDashboardProviders(
   return policyApiRequest<DashboardProvidersResponse>('/worker/dashboard/providers/', {
     method: 'PUT',
     body: JSON.stringify({ providers }),
+  });
+}
+
+export function parseProxyQuickPaste(raw: string): Promise<ParsedProxyFields> {
+  return policyApiRequest<ParsedProxyFields>('/worker/dashboard/providers/parse-proxy/', {
+    method: 'POST',
+    body: JSON.stringify({ raw }),
   });
 }
 

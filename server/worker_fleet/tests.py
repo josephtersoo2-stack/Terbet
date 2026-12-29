@@ -716,3 +716,225 @@ def test_optional_game2_and_five_game_roster(settings):
     )
     assert bad_g1.status_code == 400
     assert "game_1" in str(bad_g1.json())
+
+
+@pytest.mark.django_db
+def test_encrypted_provider_proxy_settings_and_secret_separation(settings, django_capture_on_commit_callbacks):
+    from cryptography.fernet import Fernet
+
+    settings.TERBET_WORKER_API_TOKEN = WORKER_TOKEN
+    staff = get_user_model().objects.create_superuser("proxy_admin", "pa@example.com", "pw123456")
+    staff_client = APIClient()
+    staff_client.force_authenticate(user=staff)
+
+    worker_client = APIClient()
+    worker_client.credentials(HTTP_AUTHORIZATION=f"Bearer {WORKER_TOKEN}")
+
+    policy_url = reverse("worker-dashboard-policy")
+    providers_url = reverse("worker-dashboard-providers")
+    parse_url = reverse("worker-dashboard-parse-proxy")
+    config_url = reverse("worker-config")
+    overview_url = reverse("worker-dashboard-overview")
+
+    # Seed active fleet policy so config_version bumps and audit logs record cleanly
+    defaults_payload = staff_client.get(policy_url).json()["defaults"]
+    defaults_payload["base_stake"] = "50.00"
+    seed_res = staff_client.put(policy_url, defaults_payload, format="json")
+    assert seed_res.status_code in (200, 201), seed_res.json()
+
+    # 1. Deploy-order guard: unset encryption key still allows non-proxy saves
+    settings.TERBET_PROXY_ENCRYPTION_KEY = ""
+    non_proxy_res = staff_client.put(
+        providers_url,
+        {"providers": [{"provider": "bcgame", "enabled": True, "mode": "PAPER", "game_1": "crash", "game_2": ""}]},
+        format="json",
+    )
+    assert non_proxy_res.status_code == 200, non_proxy_res.json()
+
+    # Saving a real proxy password with unset key MUST fail loudly (never store plaintext)
+    missing_key_res = staff_client.put(
+        providers_url,
+        {
+            "providers": [
+                {
+                    "provider": "bcgame",
+                    "enabled": True,
+                    "mode": "PAPER",
+                    "game_1": "crash",
+                    "game_2": "",
+                    "proxy_enabled": True,
+                    "proxy_server": "http://ng-proxy.example.com:8080",
+                    "proxy_username": "acct_user_secret",
+                    "proxy_password": "super-secret-password-1",
+                }
+            ]
+        },
+        format="json",
+    )
+    assert missing_key_res.status_code == 400
+    assert "super-secret-password-1" not in WorkerProviderPolicy.objects.get(provider="bcgame").proxy_password_encrypted
+
+    # 2. Quick-paste parser supports both formats and rejects authenticated SOCKS5
+    p1 = staff_client.post(parse_url, {"raw": "http://nguser:ngpass@10.20.30.40:8080"}, format="json")
+    assert p1.status_code == 200
+    assert p1.json() == {"server": "http://10.20.30.40:8080", "username": "nguser", "password": "ngpass"}
+
+    p2 = staff_client.post(parse_url, {"raw": "10.20.30.40:9090:nguser2:ngpass:with:colon"}, format="json")
+    assert p2.status_code == 200
+    assert p2.json() == {
+        "server": "http://10.20.30.40:9090",
+        "username": "nguser2",
+        "password": "ngpass:with:colon",
+    }
+
+    p_socks = staff_client.post(parse_url, {"raw": "socks5://u:p@10.20.30.40:1080"}, format="json")
+    assert p_socks.status_code == 400
+
+    # 3. With encryption key set, encrypt password, reject authenticated socks5://, never leak to staff/Ably/audit
+    settings.TERBET_PROXY_ENCRYPTION_KEY = Fernet.generate_key().decode("ascii")
+
+    bad_socks_save = staff_client.put(
+        providers_url,
+        {
+            "providers": [
+                {
+                    "provider": "bcgame",
+                    "enabled": True,
+                    "mode": "PAPER",
+                    "game_1": "crash",
+                    "game_2": "",
+                    "proxy_enabled": True,
+                    "proxy_server": "socks5://ng.example.com:1080",
+                    "proxy_username": "u",
+                    "proxy_password": "p",
+                }
+            ]
+        },
+        format="json",
+    )
+    assert bad_socks_save.status_code == 400
+
+    secret_pw = "UltraSecretProxyPw!99"
+    secret_user = "ng_res_session_xyz"
+    with patch("worker_fleet.views.publish_fleet_event") as mock_pub:
+        with django_capture_on_commit_callbacks(execute=True):
+            save_res = staff_client.put(
+                providers_url,
+                {
+                    "providers": [
+                        {
+                            "provider": "bcgame",
+                            "enabled": True,
+                            "mode": "PAPER",
+                            "game_1": "crash",
+                            "game_2": "",
+                            "proxy_enabled": True,
+                            "proxy_server": "http://ng-proxy.example.com:8080",
+                            "proxy_username": secret_user,
+                            "proxy_password": secret_pw,
+                            "proxy_bypass": "127.0.0.1,localhost",
+                        }
+                    ]
+                },
+                format="json",
+            )
+    assert save_res.status_code == 200, save_res.json()
+    bc = WorkerProviderPolicy.objects.get(provider="bcgame")
+    assert bc.proxy_password_encrypted != ""
+    assert secret_pw not in bc.proxy_password_encrypted
+    assert bc.proxy_updated_at is not None
+
+    # Ably broadcast contains zero proxy secrets
+    for call in mock_pub.call_args_list:
+        assert secret_pw not in str(call)
+        assert secret_user not in str(call)
+
+    # Audit log redacts username and password
+    audit_blob = " ".join(str(a.diff_json) for a in WorkerPolicyAuditLog.objects.all())
+    assert secret_pw not in audit_blob
+    assert secret_user not in audit_blob
+    assert "password rotated" in audit_blob
+
+    # Staff GET /dashboard/providers/ and /overview/ NEVER leak encrypted or plaintext secret
+    dash_get = staff_client.get(providers_url)
+    assert dash_get.status_code == 200
+    assert secret_pw not in str(dash_get.json())
+    assert bc.proxy_password_encrypted not in str(dash_get.json())
+    bc_dash = {p["provider"]: p for p in dash_get.json()["providers"]}["bcgame"]
+    assert bc_dash["proxy_configured"] is True
+    assert bc_dash["has_proxy_password"] is True
+    assert "proxy_password" not in bc_dash
+    assert "proxy_password_encrypted" not in bc_dash
+
+    ov_get = staff_client.get(overview_url)
+    assert ov_get.status_code == 200
+    assert secret_pw not in str(ov_get.json())
+    assert bc.proxy_password_encrypted not in str(ov_get.json())
+
+    # 4. Worker GET /worker/config/ decrypts strictly for valid bearer token
+    bad_worker = APIClient()
+    bad_worker.credentials(HTTP_AUTHORIZATION="Bearer wrong-token")
+    assert bad_worker.get(config_url).status_code in (401, 403)
+
+    worker_cfg = worker_client.get(config_url)
+    assert worker_cfg.status_code == 200
+    bc_worker = {p["provider"]: p for p in worker_cfg.json()["providers"]}["bcgame"]
+    assert bc_worker["proxy"] == {
+        "enabled": True,
+        "server": "http://ng-proxy.example.com:8080",
+        "username": secret_user,
+        "password": secret_pw,
+        "bypass": "127.0.0.1,localhost",
+    }
+
+    # 5. Blank proxy_password preserves existing encrypted password
+    keep_res = staff_client.put(
+        providers_url,
+        {
+            "providers": [
+                {
+                    "provider": "bcgame",
+                    "enabled": True,
+                    "mode": "PAPER",
+                    "game_1": "crash",
+                    "game_2": "",
+                    "proxy_enabled": True,
+                    "proxy_server": "http://ng-proxy.example.com:8080",
+                    "proxy_username": secret_user,
+                    "proxy_password": "",
+                    "proxy_bypass": "127.0.0.1,localhost",
+                }
+            ]
+        },
+        format="json",
+    )
+    assert keep_res.status_code == 200
+    bc.refresh_from_db()
+    assert bc.proxy_password_encrypted != ""
+    assert worker_client.get(config_url).json()["providers"][0]["proxy"]["password"] == secret_pw
+
+    # 6. clear_proxy_password=True wipes ciphertext
+    clear_res = staff_client.put(
+        providers_url,
+        {
+            "providers": [
+                {
+                    "provider": "bcgame",
+                    "enabled": True,
+                    "mode": "PAPER",
+                    "game_1": "crash",
+                    "game_2": "",
+                    "proxy_enabled": True,
+                    "proxy_server": "http://ng-proxy.example.com:8080",
+                    "proxy_username": "",
+                    "clear_proxy_password": True,
+                }
+            ]
+        },
+        format="json",
+    )
+    assert clear_res.status_code == 200
+    bc.refresh_from_db()
+    assert bc.proxy_password_encrypted == ""
+    assert bc.has_proxy_password is False
+
