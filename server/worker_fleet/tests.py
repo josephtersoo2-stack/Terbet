@@ -670,7 +670,7 @@ def test_dashboard_policy_and_providers_crud_validation_and_audit(settings, djan
         with django_capture_on_commit_callbacks(execute=True):
             prov_put = client.put(providers_url, prov_payload, format="json")
     assert prov_put.status_code == 200
-    assert prov_put.json()["config_version"] == 3
+    assert prov_put.json()["config_version"] == 4
     assert mock_pub_prov.called
     saved_map = {p["provider"]: p for p in prov_put.json()["providers"]}
     assert saved_map["bcgame"]["mode"] == "PAPER"
@@ -682,7 +682,7 @@ def test_dashboard_policy_and_providers_crud_validation_and_audit(settings, djan
     assert saved_map["ilotbet"]["enabled"] is False
     assert saved_map["ilotbet"]["mode"] == "LIVE"
     assert WorkerProviderPolicy.objects.count() == 3
-    assert WorkerPolicyAuditLog.objects.filter(config_version=3, changed_by="boss").count() == 1
+    assert WorkerPolicyAuditLog.objects.filter(config_version=4, changed_by="boss").count() == 1
 
 
 @pytest.mark.django_db
