@@ -189,6 +189,7 @@ def parse_bcgame_crash_frame(payload: str | bytes) -> DecodedRoundEvent | None:
                             round_id=str(game_id),
                             crash_multiplier=rate_dec,
                             phase="SETTLED",
+                            next_round_id=str(game_id + 1),
                             raw={"bc_event": "ed", "rate_x100": raw_rate},
                         )
                 return DecodedRoundEvent(round_id=str(game_id or ""), phase="HEARTBEAT", raw={"bc_event": "ed"})
@@ -453,10 +454,13 @@ def parse_spribe_aviator_frame(
                 rid = body.get("roundId")
                 mult = parse_crash_multiplier(body.get("maxMultiplier") or body.get("crashX"))
                 if rid is not None and mult is not None:
+                    rid_str = str(rid)
+                    nxt_id = str(int(rid_str) + 1) if rid_str.isdigit() else None
                     return DecodedRoundEvent(
-                        round_id=str(rid),
+                        round_id=rid_str,
                         crash_multiplier=mult,
                         phase="SETTLED",
+                        next_round_id=nxt_id,
                         raw={"sfs_cmd": "roundChartInfo"},
                     )
                 return DecodedRoundEvent(round_id="", phase="HEARTBEAT", raw={"sfs_cmd": cmd})

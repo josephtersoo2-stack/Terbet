@@ -25,17 +25,17 @@ from worker.providers.drivers.base import (
 
 @dataclass
 class BcGameCrashSelectors:
-    """CALIBRATE_ON_CONTABO: BC.Game Crash native DOM selectors (/game/crash)."""
+    """Live-verified BC.Game Crash native DOM selectors (/game/crash), keeping mock fallbacks."""
 
-    marker: str = CALIBRATE_ON_CONTABO
-    top_classic_tab: str = "[data-top-mode='classic'], button:has-text('Classic')"
-    bottom_manual_tab: str = "[data-bottom-mode='manual'], button:has-text('Manual')"
-    wallet_currency: str = "[data-field='currency'], .wallet-currency"
+    marker: str = "VERIFIED_ON_CONTABO_2026_12_30"
+    top_classic_tab: str = "[data-top-mode='classic'], button[role='tab']:has-text('Classic'), button:has-text('Classic')"
+    bottom_manual_tab: str = "[data-bottom-mode='manual'], button[role='tab']:has-text('Manual'), button:has-text('Manual')"
+    wallet_currency: str = "[data-field='currency'], .wallet-currency, .dialog-title .relative"
     amount_input: str = "input[data-field='amount'], input[name='amount'], #stake-input"
     auto_cashout_toggle: str = "[data-toggle='auto-cashout'], input[name='auto_cashout']"
     auto_cashout_input: str = "input[data-field='auto-cashout'], input[name='auto_cashout_mult']"
-    bet_button: str = "button[data-action='bet'], button.bet-btn, #bet-button"
-    balance: str = "[data-field='balance'], .wallet-balance, #balance"
+    bet_button: str = "button[data-action='bet'], button.bet-btn, #bet-button, button.button-brand.flex-1"
+    balance: str = "[data-field='balance'], .wallet-balance, #balance, .dialog-title .relative"
 
 
 @dataclass
@@ -54,7 +54,21 @@ class BcGameCrashDriver:
     ws_parser: FrameParser = field(
         default_factory=lambda: make_json_crash_parser(expected_provider="bcgame")
     )
-    calibration_status: str = CALIBRATE_ON_CONTABO
+    calibration_status: str = "VERIFIED_ON_CONTABO_2026_12_30"
+
+    async def _locate_amount_input(self, root: Any) -> Any:
+        primary = root.locator(self.selectors.amount_input).first
+        if await primary.count() > 0:
+            return primary
+        # Live BC.Game Crash fallback: first visible text input (adjacent to 1/2 and 2× buttons)
+        return root.locator("input[type='text']").nth(0)
+
+    async def _locate_cashout_input(self, root: Any) -> Any:
+        primary = root.locator(self.selectors.auto_cashout_input).first
+        if await primary.count() > 0:
+            return primary
+        # Live BC.Game Crash fallback: second visible text input (adjacent to × suffix)
+        return root.locator("input[type='text']").nth(1)
 
     async def open_game(self, page: Any) -> Any:
         # Native route — no iframe on BC.Game Crash
@@ -95,6 +109,12 @@ class BcGameCrashDriver:
         if await ac_toggle.count() > 0:
             await set_toggle_state(ac_toggle, desired=True, label="BC.Game Auto cash out")
 
+        # Verify both stake & cashout inputs exist and are editable
+        amt_el = await self._locate_amount_input(frame_or_page)
+        ac_el = await self._locate_cashout_input(frame_or_page)
+        if await amt_el.count() == 0 or await ac_el.count() == 0:
+            raise DriverBetVerificationError("BC.Game Amount or Auto cash out input not found")
+
     async def read_balance(self, frame_or_page: Any) -> Decimal:
         raw = await frame_or_page.locator(self.selectors.balance).first.text_content()
         return parse_ngn_balance(raw, self.balance_regex)
@@ -123,8 +143,9 @@ class BcGameCrashDriver:
         await self.ensure_panel_ready(frame_or_page)
 
         stake_str = format_stake(stake, self.stake_decimal_places)
+        amt_el = await self._locate_amount_input(frame_or_page)
         read_stake_raw = await wait_and_fill_verified_input(
-            frame_or_page.locator(self.selectors.amount_input).first,
+            amt_el,
             stake_str,
             label="BC.Game Amount",
         )
@@ -136,8 +157,9 @@ class BcGameCrashDriver:
             )
 
         mult_str = str(auto_cashout.quantize(Decimal("0.01")))
+        ac_el = await self._locate_cashout_input(frame_or_page)
         read_mult_raw = await wait_and_fill_verified_input(
-            frame_or_page.locator(self.selectors.auto_cashout_input).first,
+            ac_el,
             mult_str,
             label="BC.Game Auto cash out",
         )

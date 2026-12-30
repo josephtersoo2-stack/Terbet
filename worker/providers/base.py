@@ -852,12 +852,21 @@ class BaseProviderAdapter:
             raise RuntimeError(f"No browser page attached for {spec.provider}/{spec.game}")
         if spec.driver is not None:
             frame_or_page = await spec.driver.open_game(page)
-            await spec.driver.prepare_and_verify_bet(
+            snap = await spec.driver.prepare_and_verify_bet(
                 frame_or_page,
                 stake_ngn,
                 self.effective_config.trigger_threshold_multiplier,
             )
+            logger.info(
+                "LIVE BET VERIFIED on %s/%s: stake=%s auto_cashout=%sx btn=%r — clicking Bet",
+                spec.provider,
+                spec.game,
+                snap.stake_ngn,
+                snap.auto_cashout,
+                snap.button_label,
+            )
             await spec.driver.click_bet(frame_or_page)
+            logger.info("LIVE BET CLICKED on %s/%s: stake=%s", spec.provider, spec.game, snap.stake_ngn)
             return
         stake_el = page.locator(spec.stake_input_selector)
         await stake_el.fill(str(stake_ngn))
