@@ -180,6 +180,8 @@ async def is_toggle_active(locator: Any) -> bool:
     cls = (await locator.get_attribute("class") or "").lower().split()
     if any(tok in ("active", "checked", "enabled", "is-on", "on") for tok in cls):
         return True
+    if "input-switch" in cls:
+        return "off" not in cls
     return False
 
 

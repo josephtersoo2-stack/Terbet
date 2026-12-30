@@ -26,18 +26,18 @@ from worker.providers.drivers.base import (
 
 @dataclass
 class SpribeAviatorSelectors:
-    """CALIBRATE_ON_CONTABO: Shared Spribe Aviator selectors (scoped strictly to Panel 1)."""
+    """Live-calibrated Spribe Aviator selectors (verified on Football.com aviator-next.spribegaming.com)."""
 
-    marker: str = CALIBRATE_ON_CONTABO
+    marker: str = "VERIFIED_ON_CONTABO_FOOTBALL_2026_12_30"
     lobby_tile: str = "[data-game='aviator'], a[href*='aviator'], button:has-text('Aviator')"
-    panel_1: str = "[data-bet-panel], app-bet-control, .bet-control"
-    auto_subtab: str = "button:has-text('Auto'), [data-subtab='auto']"
-    auto_bet_toggle: str = "[data-toggle='auto-bet'], input[name='auto_bet'], .auto-bet-toggle"
-    auto_cashout_toggle: str = "[data-toggle='auto-cashout'], input[name='auto_cashout'], .auto-cashout-toggle"
-    stake_input: str = "input[data-field='stake'], input[name='stake'], .spinner input, #stake-input"
-    auto_cashout_input: str = "input[data-field='auto-cashout'], input[name='auto_cashout_mult'], .cashout-spinner input"
-    bet_button: str = "button[data-action='bet'], button.btn-success, #bet-button"
-    balance: str = "[data-field='balance'], .balance-amount, #balance"
+    panel_1: str = "app-bet-control, .bet-control, [data-bet-panel]"
+    auto_subtab: str = "button.tab:has-text('Auto'), button:has-text('Auto'), [data-subtab='auto']"
+    auto_bet_toggle: str = ".auto-bet app-ui-switcher .input-switch, [data-toggle='auto-bet'], input[name='auto_bet'], .auto-bet-toggle"
+    auto_cashout_toggle: str = ".cash-out-switcher app-ui-switcher .input-switch, [data-toggle='auto-cashout'], input[name='auto_cashout'], .auto-cashout-toggle"
+    stake_input: str = ".bet-block app-spinner input, input[data-field='stake'], input[name='stake'], .spinner input, #stake-input"
+    auto_cashout_input: str = ".cashout-block input, input[data-field='auto-cashout'], input[name='auto_cashout_mult'], .cashout-spinner input"
+    bet_button: str = "button.btn-success.bet, button[data-action='bet'], button.btn-success, #bet-button"
+    balance: str = ".header__balance, [data-field='balance'], .balance-amount, #balance"
 
 
 @dataclass
@@ -46,13 +46,13 @@ class SpribeAviatorDriver:
 
     provider_id: str
     game_id: str = "aviator"
-    frame_match_patterns: tuple[str, ...] = ("aviator", "spribe")
+    frame_match_patterns: tuple[str, ...] = ("aviator-next", "aviator", "spribe")
     lobby_tile_selector: str = ""
     stake_decimal_places: int = 2
     balance_regex: re.Pattern[str] | None = None
     selectors: SpribeAviatorSelectors = field(default_factory=SpribeAviatorSelectors)
     ws_parser: FrameParser | None = None
-    calibration_status: str = CALIBRATE_ON_CONTABO
+    calibration_status: str = "VERIFIED_ON_CONTABO_FOOTBALL_2026_12_30"
 
     def __post_init__(self) -> None:
         if self.ws_parser is None:
@@ -62,16 +62,43 @@ class SpribeAviatorDriver:
         return root.locator(self.selectors.panel_1).first
 
     async def open_game(self, page: Any) -> Any:
+        import asyncio
+
+        # Prefer the actual frame that hosts app-bet-control (Football.com wraps aviator-next inside aviaport)
+        for frame in getattr(page, "frames", ()) or ():
+            try:
+                if await frame.locator(self.selectors.panel_1).count() > 0:
+                    return frame
+            except Exception:
+                continue
+
         tile_sel = self.lobby_tile_selector or self.selectors.lobby_tile
-        tile = page.locator(tile_sel).first
-        if await tile.count() > 0 and await tile.is_visible():
-            await tile.click()
         try:
-            return await match_game_frame(page, self.frame_match_patterns, timeout_ms=5000)
+            tile = page.locator(tile_sel).first
+            if await tile.count() > 0 and await tile.is_visible():
+                await tile.click()
+        except Exception:
+            pass
+
+        # Poll briefly for nested game iframe containing Panel 1 before URL fallback
+        deadline = asyncio.get_running_loop().time() + 4.0
+        while asyncio.get_running_loop().time() < deadline:
+            for frame in getattr(page, "frames", ()) or ():
+                try:
+                    if await frame.locator(self.selectors.panel_1).count() > 0:
+                        return frame
+                except Exception:
+                    continue
+            await asyncio.sleep(0.2)
+
+        try:
+            return await match_game_frame(page, self.frame_match_patterns, timeout_ms=2000)
         except DriverBetVerificationError:
             return page
 
     async def ensure_panel_ready(self, frame_or_page: Any) -> None:
+        import asyncio
+
         panel = self._panel_1(frame_or_page)
 
         # On Spribe Aviator, Auto toggles live under the 'Auto' sub-tab, not 'Bet'
@@ -80,6 +107,7 @@ class SpribeAviatorDriver:
             raise DriverBetVerificationError(f"{self.provider_id}/aviator Panel-1 'Auto' sub-tab not found")
         if not await is_toggle_active(auto_tab):
             await auto_tab.click()
+            await asyncio.sleep(0.15)
             if not await is_toggle_active(auto_tab):
                 raise DriverBetVerificationError(f"{self.provider_id}/aviator failed to switch to 'Auto' sub-tab")
 
@@ -92,7 +120,9 @@ class SpribeAviatorDriver:
             raise DriverBetVerificationError(
                 f"{self.provider_id}/aviator Panel-1 Auto Cash Out toggle not found"
             )
-        await set_toggle_state(auto_cashout, desired=True, label=f"{self.provider_id}/aviator Auto Cash Out")
+        if not await is_toggle_active(auto_cashout):
+            await set_toggle_state(auto_cashout, desired=True, label=f"{self.provider_id}/aviator Auto Cash Out")
+            await asyncio.sleep(0.15)
 
         cashout_input = panel.locator(self.selectors.auto_cashout_input).first
         if await cashout_input.count() == 0 or await cashout_input.is_disabled():
@@ -150,7 +180,7 @@ class SpribeAviatorDriver:
             raise DriverBetVerificationError(f"{self.provider_id}/aviator Auto Cash Out is OFF")
 
         btn_text = (await panel.locator(self.selectors.bet_button).first.text_content() or "").strip()
-        if not btn_text or "cancel" in btn_text.lower():
+        if not btn_text or "cancel" in btn_text.lower() or "wait" in btn_text.lower():
             raise DriverBetVerificationError(
                 f"{self.provider_id}/aviator submit button not bettable: {btn_text!r}"
             )
@@ -178,7 +208,7 @@ def make_ilotbet_aviator_driver() -> SpribeAviatorDriver:
     return SpribeAviatorDriver(
         provider_id="ilotbet",
         game_id="aviator",
-        frame_match_patterns=("casinoGameId=403", "gameCode=sbe_aviator"),
+        frame_match_patterns=("aviator-next", "casinoGameId=403", "gameCode=sbe_aviator"),
         lobby_tile_selector="[data-game='sbe_aviator'], a[href*='casinoGameId=403'], button:has-text('Aviator')",
         stake_decimal_places=2,
     )
@@ -188,7 +218,7 @@ def make_football_aviator_driver() -> SpribeAviatorDriver:
     return SpribeAviatorDriver(
         provider_id="football",
         game_id="aviator",
-        frame_match_patterns=("spribe", "aviator"),
+        frame_match_patterns=("aviator-next", "spribe", "aviator"),
         lobby_tile_selector="[data-game='aviator'], a[href*='aviator'], button:has-text('Aviator')",
         stake_decimal_places=2,
     )
