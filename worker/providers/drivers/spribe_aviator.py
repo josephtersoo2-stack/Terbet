@@ -101,7 +101,10 @@ class SpribeAviatorDriver:
             )
 
     async def read_balance(self, frame_or_page: Any) -> Decimal:
-        raw = await frame_or_page.locator(self.selectors.balance).first.text_content()
+        loc = frame_or_page.locator(self.selectors.balance).first
+        if await loc.count() == 0:
+            raise DriverBetVerificationError(f"{self.provider_id}/aviator balance selector not found")
+        raw = await loc.text_content(timeout=2000)
         return parse_ngn_balance(raw, self.balance_regex)
 
     async def prepare_and_verify_bet(

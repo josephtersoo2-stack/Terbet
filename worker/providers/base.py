@@ -336,7 +336,7 @@ class BaseProviderAdapter:
         # 2. Check for visible auth wall / CAPTCHA overlay
         if rt.sniffer is not None:
             try:
-                auth_hit = await rt.sniffer.detect_auth_wall(page)
+                auth_hit = await asyncio.wait_for(rt.sniffer.detect_auth_wall(page), timeout=3.0)
             except Exception:
                 auth_hit = None
             if auth_hit:
@@ -356,7 +356,7 @@ class BaseProviderAdapter:
         target = page
         if driver is not None and hasattr(driver, "open_game"):
             try:
-                target = await driver.open_game(page)
+                target = await asyncio.wait_for(driver.open_game(page), timeout=6.0)
             except Exception:
                 target = page
 
@@ -364,7 +364,7 @@ class BaseProviderAdapter:
         if driver is not None:
             for candidate in (target, page) if target is not page else (page,):
                 try:
-                    bal_val = await driver.read_balance(candidate)
+                    bal_val = await asyncio.wait_for(driver.read_balance(candidate), timeout=2.5)
                     if bal_val is not None and bal_val >= Decimal("0"):
                         bal_found = bal_val.quantize(Decimal("0.01"))
                         break
@@ -384,13 +384,13 @@ class BaseProviderAdapter:
         # 4. Run GamePanelDriver non-destructive panel setup (toggles/tabs only, zero bets)
         if driver is not None:
             try:
-                await driver.ensure_panel_ready(target)
+                await asyncio.wait_for(driver.ensure_panel_ready(target), timeout=5.0)
                 rt.panel_ready = True
                 rt.panel_config_version = active_cfg_version
                 rt.panel_status = "READY"
                 rt.panel_detail = f"Verified against policy v{active_cfg_version} (tabs, toggles & NGN OK)."
             except Exception as exc:
-                msg = str(exc).strip()[:180]
+                msg = str(exc).strip()[:180] or type(exc).__name__
                 ws_live = bool(rt.sniffer and rt.sniffer.status.ws_frame_count > 0)
                 rt.panel_ready = False
                 rt.panel_config_version = None
@@ -408,13 +408,22 @@ class BaseProviderAdapter:
     async def _read_strict_header_ngn_balance(self, target: Any, page: Any) -> Decimal | None:
         """Read wallet balance strictly from header/wallet HUD elements, ignoring BET buttons and promos."""
         js_reader = """() => {
-            const BAD_ANCESTOR = 'button, [role="button"], [class*="bet-btn" i], [class*="bet-control" i], [class*="bet-panel" i], [class*="stake" i], [class*="chip" i], [class*="preset" i], [class*="promo" i], [class*="bonus" i], [class*="banner" i], [class*="modal" i], [role="dialog"], [role="alertdialog"]';
-            const BAD_TEXT = /\\b(bet|stake|win|wins|bonus|free|freebet|coupon|min|max|jackpot|cashout|payout)\\b/i;
+            const BAD_ANCESTOR = '[class*="bet-btn" i], [class*="bet-control" i], [class*="bet-panel" i], [class*="stake" i], [class*="chip" i], [class*="preset" i], [class*="promo" i], [class*="bonus" i], [class*="banner" i], [class*="modal" i], [role="dialog"], [role="alertdialog"]';
+            const BAD_TEXT = /\\b(bet|place bet|stake|win|wins|bonus|free|freebet|coupon|min|max|jackpot|cashout|payout|deposit)\\b/i;
             const BAL_RE = /(?:NGN|₦)\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)/i;
+
+            function hasBadButtonAncestor(el) {
+                if (!el || !el.closest) return false;
+                const btn = el.closest('button, [role="button"]');
+                if (!btn) return false;
+                const bt = (btn.innerText || btn.textContent || '').replace(/\\s+/g, ' ').trim();
+                return BAD_TEXT.test(bt);
+            }
 
             function isVisibleTop(el, maxTop) {
                 if (!el || typeof el.getBoundingClientRect !== 'function') return false;
                 if (el.closest && el.closest(BAD_ANCESTOR)) return false;
+                if (hasBadButtonAncestor(el)) return false;
                 const style = window.getComputedStyle(el);
                 if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
                 const rect = el.getBoundingClientRect();
@@ -430,7 +439,7 @@ class BaseProviderAdapter:
                 return m ? m[1] : null;
             }
 
-            // Priority 1: semantic wallet / balance selectors in top HUD
+            // Priority 1: semantic wallet / balance selectors in top HUD (clickable pills allowed if no BET/bonus text)
             const semantic = document.querySelectorAll(
                 '[data-field="balance"], [data-testid*="balance" i], [data-test*="balance" i], [class*="balance" i], [class*="wallet" i], header, nav'
             );
@@ -441,7 +450,7 @@ class BaseProviderAdapter:
             }
 
             // Priority 2: compact visible header box (handles stacked "NGN\\n40.00" in iframe headers)
-            const candidates = Array.from(document.querySelectorAll('div, span, a, p'))
+            const candidates = Array.from(document.querySelectorAll('div, span, a, p, button'))
                 .filter((el) => isVisibleTop(el, 120));
             const hits = [];
             for (const el of candidates) {
@@ -465,12 +474,15 @@ class BaseProviderAdapter:
         seen_ids: set[int] = set()
         for obj in [target, page, *(getattr(page, "frames", []) or [])]:
             if obj is not None and id(obj) not in seen_ids:
+                url = str(getattr(obj, "url", "") or "")
+                if url.startswith("about:") or url.startswith("data:"):
+                    continue
                 seen_ids.add(id(obj))
                 roots.append(obj)
 
         for root in roots:
             try:
-                raw_match = await root.evaluate(js_reader)
+                raw_match = await asyncio.wait_for(root.evaluate(js_reader), timeout=2.5)
             except Exception:
                 continue
             if not raw_match:

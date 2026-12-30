@@ -95,7 +95,10 @@ class BestAviatorDriver:
             raise DriverBetVerificationError("Best Aviator multiplier input is disabled/not editable")
 
     async def read_balance(self, frame_or_page: Any) -> Decimal:
-        raw = await frame_or_page.locator(self.selectors.balance).first.text_content()
+        loc = frame_or_page.locator(self.selectors.balance).first
+        if await loc.count() == 0:
+            raise DriverBetVerificationError("Best Aviator balance selector not found")
+        raw = await loc.text_content(timeout=2000)
         return parse_ngn_balance(raw, self.balance_regex)
 
     async def _assert_no_coupon_button(self, panel: Any) -> str:
