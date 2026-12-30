@@ -162,6 +162,7 @@ class ProviderRuntimeTab:
     active_ladder_id: str | None = None
     current_step: int = 0
     ladder_total_staked_ngn: Decimal = Decimal("0.00")
+    ladder_realized_pnl_ngn: Decimal = Decimal("0.00")
     sniffer: WebSocketSniffer | None = None
     browser_running: bool = False
     game_open: bool = False
@@ -781,6 +782,7 @@ class BaseProviderAdapter:
                 rt.active_ladder_id = ladder_id
                 rt.current_step = 0
                 rt.ladder_total_staked_ngn = Decimal("0.00")
+                rt.ladder_realized_pnl_ngn = Decimal("0.00")
                 rt.pending_trigger = None
             else:
                 ladder_id = rt.active_ladder_id
@@ -913,6 +915,7 @@ class BaseProviderAdapter:
                 rt.active_ladder_id = None
                 rt.current_step = 0
                 rt.ladder_total_staked_ngn = Decimal("0.00")
+                rt.ladder_realized_pnl_ngn = Decimal("0.00")
                 self.db.upsert_ladder(
                     ladder_id=ladder_id,
                     provider=self.provider_id,
@@ -942,6 +945,7 @@ class BaseProviderAdapter:
                 rt.active_ladder_id = None
                 rt.current_step = 0
                 rt.ladder_total_staked_ngn = Decimal("0.00")
+                rt.ladder_realized_pnl_ngn = Decimal("0.00")
                 self.db.upsert_ladder(
                     ladder_id=ladder_id,
                     provider=self.provider_id,
@@ -1049,6 +1053,7 @@ class BaseProviderAdapter:
             pnl = -bet.stake_ngn
 
         self.daily_pnl_ngn += pnl
+        rt.ladder_realized_pnl_ngn += pnl
         self.journal.mark_settled(
             bet.idempotency_key,
             post_balance_ngn=self.balance_ngn,
@@ -1076,12 +1081,13 @@ class BaseProviderAdapter:
                 total_staked_ngn=rt.ladder_total_staked_ngn,
                 status="CLOSED",
                 closed_at=datetime.now(timezone.utc).isoformat(),
-                realized_pnl_ngn=self.daily_pnl_ngn,
+                realized_pnl_ngn=rt.ladder_realized_pnl_ngn,
             )
             self.wallet_lock.release(self.provider_id, bet.ladder_id)
             rt.active_ladder_id = None
             rt.current_step = 0
             rt.ladder_total_staked_ngn = Decimal("0.00")
+            rt.ladder_realized_pnl_ngn = Decimal("0.00")
             rt.fsm.transition(TabState.OBSERVING)
         else:
             rt.fsm.transition(TabState.IN_LADDER)

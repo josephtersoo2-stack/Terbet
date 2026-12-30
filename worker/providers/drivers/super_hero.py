@@ -1,7 +1,8 @@
-"""Football.com Super Hero panel driver (all live selectors marked CALIBRATE_ON_CONTABO)."""
+"""Football.com Super Hero panel driver (calibrated against live Vue 3 keypad DOM)."""
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from decimal import Decimal
 import re
@@ -12,6 +13,7 @@ from worker.providers.base import make_json_crash_parser
 from worker.providers.drivers.base import (
     CALIBRATE_ON_CONTABO,
     DriverBetVerificationError,
+    DriverCouponDetectedError,
     PreparedBetSnapshot,
     format_stake,
     is_toggle_active,
@@ -23,24 +25,39 @@ from worker.providers.drivers.base import (
     wait_and_fill_verified_input,
 )
 
+_BUTTON_AMOUNT_RE = re.compile(r"ngn\s*([0-9][0-9,]*(?:\.\d+)?)", re.IGNORECASE)
+
 
 @dataclass
 class SuperHeroSelectors:
-    """CALIBRATE_ON_CONTABO: DOM selectors for Football.com Super Hero (Panel 1 scoped)."""
+    """DOM selectors for Football.com Super Hero (Panel 1 scoped, Vue 3 + mock compatible)."""
 
     marker: str = CALIBRATE_ON_CONTABO
     lobby_tile: str = "[data-game='super-hero'], a[href*='super-hero'], button:has-text('Super Hero')"
-    mode_classic_tab: str = "[data-tab='classic'], button:has-text('Classic')"
+    one_tap_modal: str = ".modal.show"
+    one_tap_dismiss_btn: str = ".modal.show button:has-text('No')"
+    mode_classic_tab: str = "[data-tab='classic'], button[role='tab']:has-text('Classic'), button:has-text('Classic')"
     mode_rejected_tabs: tuple[str, ...] = (
-        "[data-tab='ou'].active, button.active:has-text('O/U'), [data-active='true']:has-text('O/U')",
-        "[data-tab='range'].active, button.active:has-text('Range'), [data-active='true']:has-text('Range')",
+        "[data-tab='ou'].active, button[role='tab'][aria-selected='true']:has-text('O/U'), button.active:has-text('O/U'), [data-active='true']:has-text('O/U')",
+        "[data-tab='range'].active, button[role='tab'][aria-selected='true']:has-text('Range'), button.active:has-text('Range'), [data-active='true']:has-text('Range')",
     )
-    panel_1: str = "[data-bet-panel], .bet-panel, .bet-control"
-    auto_bet_toggle: str = "[data-toggle='auto-bet'], input[name='auto_bet'], .auto-bet-toggle"
-    auto_cashout_toggle: str = "[data-toggle='auto-cashout'], input[name='auto_cashout'], .auto-cashout-toggle"
+    panel_1: str = "div.board.is-revamped, [data-bet-panel], .bet-panel, .bet-control"
+    auto_bet_toggle: str = (
+        "[data-testid='sporty-hero-auto-bet-btn'], [data-toggle='auto-bet'], "
+        "input[name='auto_bet'], .auto-bet-toggle"
+    )
+    auto_cashout_toggle: str = (
+        "[data-testid='sporty-hero-auto-cashout-btn'] .vue-js-switch, "
+        "[data-toggle='auto-cashout'], input[name='auto_cashout'], .auto-cashout-toggle"
+    )
+    stake_display: str = ".bet-amount-field-input"
+    auto_cashout_display: str = "[data-testid='sporty-hero-auto-cashout-amount']"
+    keyboard_container: str = "[data-testid='sporty-hero-keyboard-container']"
+    keyboard_clear_btn: str = "[data-testid='sg-keyboard-clear-btn']"
+    keyboard_done_btn: str = "[data-testid='sg-keyboard-done-btn']"
     stake_input: str = "input[data-field='stake'], input[name='stake'], .stake-input, #stake-input"
     auto_cashout_input: str = "input[data-field='auto-cashout'], input[name='auto_cashout_mult'], .cashout-input"
-    bet_button: str = "button[data-action='bet'], button.bet-btn, #bet-button"
+    bet_button: str = "button[data-testid='sporty-hero-place-bet-btn'], button[data-action='bet'], button.bet-btn, #bet-button"
     balance: str = "div.game-header .balance, div.game-header [class*='balance'], [data-field='balance'], .balance-amount, #balance"
 
 
@@ -64,8 +81,54 @@ class SuperHeroDriver:
     def _panel_1(self, root: Any) -> Any:
         return root.locator(self.selectors.panel_1).first
 
+    async def _dismiss_one_tap_modal(self, root: Any) -> None:
+        """Dismiss Football.com's 'Turn on One-Tap Bet?' modal with 'No' if visible."""
+        modal = root.locator(self.selectors.one_tap_modal).first
+        if await modal.count() == 0:
+            return
+        try:
+            if not await modal.is_visible():
+                return
+            txt = (await modal.text_content(timeout=1000) or "").lower()
+            if "one-tap" in txt or "one tap" in txt:
+                no_btn = root.locator(self.selectors.one_tap_dismiss_btn).first
+                if await no_btn.count() > 0 and await no_btn.is_visible():
+                    await no_btn.click(timeout=3000)
+                    await asyncio.sleep(0.2)
+        except Exception:
+            pass
+
+    async def _enter_via_keypad(
+        self,
+        root: Any,
+        display_loc: Any,
+        value_str: str,
+        *,
+        label: str,
+    ) -> str:
+        """Enter stake or multiplier via Super Hero's custom Vue on-screen keypad."""
+        if await display_loc.count() == 0 or not await display_loc.is_visible():
+            raise DriverBetVerificationError(f"Super Hero keypad display {label!r} not visible")
+        await display_loc.click(timeout=5000)
+        kb = root.locator(self.selectors.keyboard_container).first
+        await kb.wait_for(state="visible", timeout=5000)
+        clear_btn = kb.locator(self.selectors.keyboard_clear_btn).first
+        await clear_btn.click(timeout=3000)
+        for ch in value_str:
+            key = kb.locator(f".m-keyboard-key[data-key='{ch}']").first
+            if await key.count() == 0:
+                raise DriverBetVerificationError(f"Super Hero keypad key {ch!r} not found for {label!r}")
+            await key.click(timeout=3000)
+        done_btn = kb.locator(self.selectors.keyboard_done_btn).first
+        await done_btn.click(timeout=3000)
+        await asyncio.sleep(0.25)
+        return (await display_loc.text_content(timeout=2000) or "").strip()
+
     async def open_game(self, page: Any) -> Any:
-        # Click lobby tile if not already inside the game frame (CALIBRATE_ON_CONTABO)
+        # Already inside Super Hero when Panel 1 or live bet button is present — never click nav links.
+        panel = self._panel_1(page)
+        if await panel.count() > 0:
+            return page
         tile = page.locator(self.selectors.lobby_tile).first
         if await tile.count() > 0 and await tile.is_visible():
             await tile.click()
@@ -75,6 +138,8 @@ class SuperHeroDriver:
             return page
 
     async def ensure_panel_ready(self, frame_or_page: Any) -> None:
+        await self._dismiss_one_tap_modal(frame_or_page)
+
         # Reject O/U or Range modes; confirm Classic tab is active
         for bad_sel in self.selectors.mode_rejected_tabs:
             bad = frame_or_page.locator(bad_sel).first
@@ -129,28 +194,62 @@ class SuperHeroDriver:
         await self.ensure_panel_ready(frame_or_page)
         panel = self._panel_1(frame_or_page)
 
-        stake_str = format_stake(stake, self.stake_decimal_places)
-        read_stake_raw = await wait_and_fill_verified_input(
-            panel.locator(self.selectors.stake_input).first,
-            stake_str,
-            label="SuperHero stake",
-        )
+        expected_stake = stake.quantize(Decimal("0.01"))
+        expected_mult = auto_cashout.quantize(Decimal("0.01"))
+        stake_input = panel.locator(self.selectors.stake_input).first
+        stake_display = panel.locator(self.selectors.stake_display).first
+
+        if await stake_display.count() > 0:
+            # Live Vue 3 keypad accepts integer string cleanly for whole-Naira amounts (e.g. "20" -> "20.00")
+            stake_keys = (
+                str(int(expected_stake))
+                if expected_stake == expected_stake.to_integral_value()
+                else format_stake(expected_stake, self.stake_decimal_places)
+            )
+            read_stake_raw = await self._enter_via_keypad(
+                frame_or_page,
+                stake_display,
+                stake_keys,
+                label="SuperHero stake",
+            )
+        elif await stake_input.count() > 0:
+            stake_str = format_stake(stake, self.stake_decimal_places)
+            read_stake_raw = await wait_and_fill_verified_input(
+                stake_input,
+                stake_str,
+                label="SuperHero stake",
+            )
+        else:
+            raise DriverBetVerificationError("Super Hero Panel-1 stake control not found")
+
         read_stake = parse_decimal_token(read_stake_raw)
-        if read_stake is None or read_stake != stake.quantize(Decimal("0.01")):
+        if read_stake is None or read_stake.quantize(Decimal("0.01")) != expected_stake:
             raise DriverBetVerificationError(
                 f"Super Hero stake read-back mismatch: expected {stake}, got {read_stake_raw!r}"
             )
 
-        # Preserve or strip trailing 'x' suffix formatting safely
+        ac_display = panel.locator(self.selectors.auto_cashout_display).first
         cashout_input = panel.locator(self.selectors.auto_cashout_input).first
-        target_str = str(auto_cashout.quantize(Decimal("0.01")))
-        read_mult_raw = await wait_and_fill_verified_input(
-            cashout_input,
-            target_str,
-            label="SuperHero auto_cashout",
-        )
+        target_str = str(expected_mult)
+
+        if await ac_display.count() > 0:
+            read_mult_raw = await self._enter_via_keypad(
+                frame_or_page,
+                ac_display,
+                target_str,
+                label="SuperHero auto_cashout",
+            )
+        elif await cashout_input.count() > 0:
+            read_mult_raw = await wait_and_fill_verified_input(
+                cashout_input,
+                target_str,
+                label="SuperHero auto_cashout",
+            )
+        else:
+            raise DriverBetVerificationError("Super Hero Panel-1 auto cashout control not found")
+
         read_mult = parse_decimal_multiplier(read_mult_raw)
-        if read_mult != auto_cashout.quantize(Decimal("0.01")):
+        if read_mult.quantize(Decimal("0.01")) != expected_mult:
             raise DriverBetVerificationError(
                 f"Super Hero auto cashout read-back mismatch: expected {auto_cashout}, got {read_mult_raw!r}"
             )
@@ -164,14 +263,28 @@ class SuperHeroDriver:
             raise DriverBetVerificationError("Super Hero Auto Cashout is not ON after verification")
 
         btn_text = (await panel.locator(self.selectors.bet_button).first.text_content() or "").strip()
-        if not btn_text or "cancel" in btn_text.lower():
+        btn_lower = btn_text.lower()
+        if "freebet" in btn_lower or "coupon" in btn_lower:
+            raise DriverCouponDetectedError(
+                f"Super Hero Panel-1 submit button indicates FreeBet/Coupon ({btn_text!r}) — aborting"
+            )
+        if not btn_text or "cancel" in btn_lower:
             raise DriverBetVerificationError(f"Super Hero submit button not in bettable phase: {btn_text!r}")
+
+        # Fail-closed guard: verify button label stake matches intended stake when NGN amount is rendered
+        amt_match = _BUTTON_AMOUNT_RE.search(btn_text)
+        if amt_match:
+            btn_amount = parse_decimal_token(amt_match.group(1))
+            if btn_amount is None or btn_amount.quantize(Decimal("0.01")) != expected_stake:
+                raise DriverBetVerificationError(
+                    f"Super Hero submit button amount mismatch: expected {expected_stake}, got button {btn_text!r}"
+                )
 
         return PreparedBetSnapshot(
             provider_id=self.provider_id,
             game_id=self.game_id,
-            stake_ngn=read_stake,
-            auto_cashout=read_mult,
+            stake_ngn=read_stake.quantize(Decimal("0.01")),
+            auto_cashout=read_mult.quantize(Decimal("0.01")),
             auto_bet_off=auto_bet_off,
             auto_cashout_on=auto_cashout_on,
             button_label=btn_text,

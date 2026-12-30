@@ -476,9 +476,22 @@ async def test_separate_entry_trigger_and_auto_cashout_odds(tmp_path: Path) -> N
         assert rt.active_bet.target_odds == Decimal("1.50")
 
         # Round crashes at 1.65 (>= 1.50 auto cashout, < 2.00 entry trigger) => MUST WIN at 1.50x (+25.00)!
-        await bc.handle_round_event("crash", DecodedRoundEvent(round_id="s3", crash_multiplier=Decimal("1.65"), phase="SETTLED"))
+        await bc.handle_round_event("crash", DecodedRoundEvent(round_id="s3", crash_multiplier=Decimal("1.65"), phase="SETTLED", next_round_id="s4"))
         assert rt.active_bet is None
         assert bc.daily_pnl_ngn == Decimal("25.00")
         assert bc.balance_ngn == Decimal("50025.00")
+
+        # s2 (1.70) + s3 (1.65) are both < 2.00, so a second ladder fires on s4 and wins +25.00
+        await bc.handle_betting_window("crash", "s4")
+        await bc.handle_round_event("crash", DecodedRoundEvent(round_id="s4", crash_multiplier=Decimal("3.00"), phase="SETTLED"))
+        assert bc.daily_pnl_ngn == Decimal("50.00")
+        assert bc.balance_ngn == Decimal("50050.00")
+        pnls = [
+            r[0]
+            for r in sup.db.connection.execute(
+                "SELECT realized_pnl_ngn FROM ladders WHERE status='CLOSED' ORDER BY opened_at ASC"
+            ).fetchall()
+        ]
+        assert pnls == ["25.00", "25.00"]
     finally:
         sup.db.close()
