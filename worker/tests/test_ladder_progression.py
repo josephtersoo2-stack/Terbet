@@ -495,3 +495,62 @@ async def test_separate_entry_trigger_and_auto_cashout_odds(tmp_path: Path) -> N
         assert pnls == ["25.00", "25.00"]
     finally:
         sup.db.close()
+
+
+@pytest.mark.asyncio
+async def test_live_bet_click_uses_randomized_1_to_2s_delay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    import worker.providers.base as base_mod
+
+    sup = _make_supervisor(tmp_path)
+    try:
+        bc, _, _ = _attach_adapters(sup)
+        assert bc.min_bet_click_delay_sec == 1.0
+        assert bc.max_bet_click_delay_sec == 2.0
+
+        seen_ranges: list[tuple[float, float]] = []
+        seen_sleeps: list[float] = []
+        clicked = 0
+
+        async def _fake_sleep(sec: float) -> None:
+            seen_sleeps.append(sec)
+
+        def _fake_uniform(a: float, b: float) -> float:
+            seen_ranges.append((a, b))
+            return 1.63
+
+        class _FakeDriver:
+            async def open_game(self, page):
+                return page
+
+            async def prepare_and_verify_bet(self, frame_or_page, stake, auto_cashout):
+                return SimpleNamespace(
+                    stake_ngn=stake,
+                    auto_cashout=auto_cashout,
+                    button_label=f"BETNGN{stake}",
+                )
+
+            async def click_bet(self, frame_or_page):
+                nonlocal clicked
+                clicked += 1
+
+            async def read_balance(self, frame_or_page):
+                return Decimal("2504.00")
+
+        monkeypatch.setattr(base_mod.random, "uniform", _fake_uniform)
+        monkeypatch.setattr(base_mod.asyncio, "sleep", _fake_sleep)
+
+        spec = base_mod.ProviderTabSpec(
+            provider="bcgame",
+            game="crash",
+            url="http://127.0.0.1:1/crash",
+            parser=bc.tabs["crash"].spec.parser,
+            driver=_FakeDriver(),
+        )
+        await bc._submit_live_bet_dom(object(), spec, Decimal("20.00"))
+        assert clicked == 1
+        assert seen_ranges == [(1.0, 2.0)]
+        assert len(seen_sleeps) >= 1
+        assert 1.0 <= seen_sleeps[0] <= 1.63
+    finally:
+        sup.db.close()
