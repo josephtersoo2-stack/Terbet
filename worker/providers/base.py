@@ -362,9 +362,15 @@ class BaseProviderAdapter:
 
         bal_found: Decimal | None = None
         if driver is not None:
-            for candidate in (target, page) if target is not page else (page,):
+            bal_roots: list[Any] = []
+            seen_bal: set[int] = set()
+            for candidate in [target, page, *(getattr(page, "frames", []) or [])]:
+                if candidate is not None and id(candidate) not in seen_bal:
+                    seen_bal.add(id(candidate))
+                    bal_roots.append(candidate)
+            for candidate in bal_roots:
                 try:
-                    bal_val = await asyncio.wait_for(driver.read_balance(candidate), timeout=2.5)
+                    bal_val = await asyncio.wait_for(driver.read_balance(candidate), timeout=2.0)
                     if bal_val is not None and bal_val >= Decimal("0"):
                         bal_found = bal_val.quantize(Decimal("0.01"))
                         break
@@ -410,7 +416,16 @@ class BaseProviderAdapter:
         js_reader = """() => {
             const BAD_ANCESTOR = '[class*="bet-btn" i], [class*="bet-control" i], [class*="bet-panel" i], [class*="bet-menu" i], [class*="stake" i], [class*="stake-chip" i], [class*="bet-chip" i], [class*="quick-bet" i], [class*="preset" i], [class*="promo" i], [class*="bonus" i], [class*="banner" i], [class*="modal" i], [role="dialog"], [role="alertdialog"]';
             const BAD_TEXT = /\\b(bet|place bet|stake|win|wins|bonus|free|freebet|coupon|min|max|jackpot|cashout|payout|deposit)\\b/i;
-            const BAL_RE = /(?:NGN|₦)\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)/i;
+            const BAL_PREFIX_RE = /(?:NGN|₦)\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)/i;
+            const BAL_SUFFIX_RE = /([0-9][0-9,]*(?:\\.[0-9]{1,2})?)\\s*(?:NGN|₦)/i;
+
+            function matchBal(raw) {
+                const m1 = raw.match(BAL_PREFIX_RE);
+                if (m1) return m1[1];
+                const m2 = raw.match(BAL_SUFFIX_RE);
+                if (m2) return m2[1];
+                return null;
+            }
 
             function hasBadButtonAncestor(el) {
                 if (!el || !el.closest) return false;
@@ -435,8 +450,7 @@ class BaseProviderAdapter:
                 const raw = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
                 if (!raw || raw.length > 64) return null;
                 if (BAD_TEXT.test(raw)) return null;
-                const m = raw.match(BAL_RE);
-                return m ? m[1] : null;
+                return matchBal(raw);
             }
 
             // Priority 1: semantic wallet / balance selectors in top HUD (clickable pills allowed if no BET/bonus text)
@@ -449,7 +463,7 @@ class BaseProviderAdapter:
                 if (val) return val;
             }
 
-            // Priority 2: compact visible header box (handles stacked "NGN\\n40.00" in iframe headers)
+            // Priority 2: compact visible header box (handles stacked "NGN\\n40.00" and "2,523.00 NGN")
             const candidates = Array.from(document.querySelectorAll('div, span, a, p, button'))
                 .filter((el) => isVisibleTop(el, 120));
             const hits = [];
@@ -457,10 +471,10 @@ class BaseProviderAdapter:
                 const raw = (el.innerText || '').replace(/\\s+/g, ' ').trim();
                 if (!raw || raw.length > 32) continue;
                 if (BAD_TEXT.test(raw)) continue;
-                const m = raw.match(BAL_RE);
-                if (m) {
+                const val = matchBal(raw);
+                if (val) {
                     const rect = el.getBoundingClientRect();
-                    hits.push({ val: m[1], top: rect.top, len: raw.length });
+                    hits.push({ val, top: rect.top, len: raw.length });
                 }
             }
             if (hits.length > 0) {
