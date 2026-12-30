@@ -60,15 +60,15 @@ class BcGameCrashDriver:
         primary = root.locator(self.selectors.amount_input).first
         if await primary.count() > 0:
             return primary
-        # Live BC.Game Crash fallback: first visible text input (adjacent to 1/2 and 2× buttons)
-        return root.locator("input[type='text']").nth(0)
+        # Live BC.Game Crash fallback: first decimal input (adjacent to 1/2 and 2× buttons; type attr omitted)
+        return root.locator("input[inputmode='decimal'], input[type='text']").nth(0)
 
     async def _locate_cashout_input(self, root: Any) -> Any:
         primary = root.locator(self.selectors.auto_cashout_input).first
         if await primary.count() > 0:
             return primary
-        # Live BC.Game Crash fallback: second visible text input (adjacent to × suffix)
-        return root.locator("input[type='text']").nth(1)
+        # Live BC.Game Crash fallback: second decimal input (adjacent to × suffix; type attr omitted)
+        return root.locator("input[inputmode='decimal'], input[type='text']").nth(1)
 
     async def open_game(self, page: Any) -> Any:
         # Native route — no iframe on BC.Game Crash

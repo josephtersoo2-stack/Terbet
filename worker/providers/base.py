@@ -785,6 +785,21 @@ class BaseProviderAdapter:
         except DriverCouponDetectedError as exc:
             # FreeBet / Coupon guard: abort before clicking, emit COUPON_DETECTED, pause tab
             self.journal.mark_rejected(idempotency_key)
+            if step == 1:
+                self.wallet_lock.release(self.provider_id, ladder_id)
+                rt.active_ladder_id = None
+                rt.current_step = 0
+                rt.ladder_total_staked_ngn = Decimal("0.00")
+                self.db.upsert_ladder(
+                    ladder_id=ladder_id,
+                    provider=self.provider_id,
+                    game=rt.spec.game,
+                    current_step=step,
+                    total_staked_ngn=Decimal("0.00"),
+                    status="CANCELLED",
+                    closed_at=datetime.now(timezone.utc).isoformat(),
+                    realized_pnl_ngn=Decimal("0.00"),
+                )
             rt.fsm.transition(TabState.OBSERVING)
             rt.fsm.transition(TabState.PAUSED)
             if self.on_event is not None:
@@ -799,10 +814,30 @@ class BaseProviderAdapter:
             return
         except DriverBetVerificationError as exc:
             self.journal.mark_rejected(idempotency_key)
-            rt.fsm.transition(TabState.OBSERVING)
+            if step == 1:
+                self.wallet_lock.release(self.provider_id, ladder_id)
+                rt.active_ladder_id = None
+                rt.current_step = 0
+                rt.ladder_total_staked_ngn = Decimal("0.00")
+                self.db.upsert_ladder(
+                    ladder_id=ladder_id,
+                    provider=self.provider_id,
+                    game=rt.spec.game,
+                    current_step=step,
+                    total_staked_ngn=Decimal("0.00"),
+                    status="CANCELLED",
+                    closed_at=datetime.now(timezone.utc).isoformat(),
+                    realized_pnl_ngn=Decimal("0.00"),
+                )
+                next_state = TabState.OBSERVING
+                rt.fsm.transition(next_state)
+            else:
+                next_state = TabState.PAUSED
+                rt.fsm.transition(TabState.OBSERVING)
+                rt.fsm.transition(next_state)
             self.outbox.enqueue_event(
                 "state_change",
-                {"provider": self.provider_id, "game": rt.spec.game, "state": TabState.OBSERVING.value, "reason": str(exc)},
+                {"provider": self.provider_id, "game": rt.spec.game, "state": next_state.value, "reason": str(exc)},
             )
             return
         except Exception as exc:
