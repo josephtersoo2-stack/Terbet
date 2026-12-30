@@ -151,6 +151,7 @@ class SpribeAviatorDriver:
             panel.locator(self.selectors.stake_input).first,
             stake_str,
             label=f"{self.provider_id}/aviator stake",
+            commit_with_typing=True,
         )
         read_stake = parse_decimal_token(read_stake_raw)
         expected_stake = stake.quantize(Decimal("1").scaleb(-self.stake_decimal_places))
@@ -164,6 +165,7 @@ class SpribeAviatorDriver:
             panel.locator(self.selectors.auto_cashout_input).first,
             mult_str,
             label=f"{self.provider_id}/aviator auto_cashout",
+            commit_with_typing=True,
         )
         read_mult = parse_decimal_multiplier(read_mult_raw)
         if read_mult != auto_cashout.quantize(Decimal("0.01")):
@@ -179,10 +181,22 @@ class SpribeAviatorDriver:
         if not auto_cashout_on:
             raise DriverBetVerificationError(f"{self.provider_id}/aviator Auto Cash Out is OFF")
 
-        btn_text = (await panel.locator(self.selectors.bet_button).first.text_content() or "").strip()
+        btn_raw = (await panel.locator(self.selectors.bet_button).first.text_content() or "").strip()
+        btn_text = " ".join(btn_raw.split())
         if not btn_text or "cancel" in btn_text.lower() or "wait" in btn_text.lower():
             raise DriverBetVerificationError(
                 f"{self.provider_id}/aviator submit button not bettable: {btn_text!r}"
+            )
+        # Hard fail-closed guard: whenever button shows an amount or NGN, it MUST match the exact expected stake
+        btn_stake = parse_decimal_token(btn_text)
+        if btn_stake is not None:
+            if btn_stake.quantize(Decimal("0.01")) != expected_stake:
+                raise DriverBetVerificationError(
+                    f"{self.provider_id}/aviator button amount mismatch: expected {expected_stake}, got button {btn_text!r}"
+                )
+        elif "ngn" in btn_text.lower():
+            raise DriverBetVerificationError(
+                f"{self.provider_id}/aviator button missing parseable NGN amount: {btn_text!r}"
             )
 
         return PreparedBetSnapshot(

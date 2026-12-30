@@ -223,8 +223,16 @@ async def match_game_frame(
     )
 
 
-async def wait_and_fill_verified_input(locator: Any, value: str, *, label: str) -> str:
-    """Verify input is enabled/editable before typing, fill it, and return live read-back value."""
+async def wait_and_fill_verified_input(
+    locator: Any,
+    value: str,
+    *,
+    label: str,
+    commit_with_typing: bool = False,
+) -> str:
+    """Verify input is enabled/editable before typing, commit reactive framework events, and return read-back value."""
+    import asyncio
+
     if not await locator.is_visible():
         raise DriverBetVerificationError(f"Input {label!r} is not visible")
     if await locator.is_disabled():
@@ -232,5 +240,20 @@ async def wait_and_fill_verified_input(locator: Any, value: str, *, label: str) 
     readonly = await locator.get_attribute("readonly")
     if readonly is not None and readonly.lower() not in ("false", "0"):
         raise DriverBetVerificationError(f"Input {label!r} is readonly")
-    await locator.fill(value)
+
+    if commit_with_typing:
+        await locator.click()
+        await locator.press("Control+A")
+        await locator.type(value, delay=20)
+        await locator.press("Enter")
+        try:
+            await locator.evaluate(
+                "el => { el.dispatchEvent(new Event('input', {bubbles:true})); "
+                "el.dispatchEvent(new Event('change', {bubbles:true})); el.blur(); }"
+            )
+        except Exception:
+            pass
+        await asyncio.sleep(0.2)
+    else:
+        await locator.fill(value)
     return (await locator.input_value()).strip()
