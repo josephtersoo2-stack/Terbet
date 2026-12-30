@@ -34,6 +34,10 @@ KEEPALIVE_INIT_SCRIPT = r"""
   ];
   const stopEvent = (event) => {
     try {
+      // Only suppress page/tab focus-loss blur; never block real <input>/<select> blur handlers (Angular/React commit).
+      if (event && event.type === "blur" && event.target && event.target !== window && event.target !== document) {
+        return;
+      }
       event.stopImmediatePropagation();
     } catch (_) {
       // no-op
