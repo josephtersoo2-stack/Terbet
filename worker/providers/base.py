@@ -370,7 +370,7 @@ class BaseProviderAdapter:
             rt.auth_verified = True
 
         # 4. Run GamePanelDriver non-destructive panel setup (toggles/tabs only, zero bets)
-        active_cfg_version = self.risk_manager.effective_config.config_version
+        active_cfg_version = self.effective_config.config_version
         driver = rt.spec.driver
         if driver is not None:
             try:

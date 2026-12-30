@@ -537,3 +537,156 @@ export function useSaveDashboardProvidersMutation() {
     },
   });
 }
+
+export interface StreakRecord {
+  provider: string;
+  game: string;
+  length: number;
+  status: 'BROKEN_EVEN' | 'ONGOING' | 'GAP_BROKEN';
+  start_round_id: string;
+  end_round_id: string;
+  start_at: string;
+  end_at: string;
+  date_wat: string;
+  duration_sec: number;
+  multipliers: string[];
+  min_multiplier: string;
+  avg_multiplier: string;
+  break_even_round_id: string | null;
+  break_even_multiplier: string | null;
+  break_even_at: string | null;
+}
+
+export interface StreakGameSummary {
+  provider: string;
+  game: string;
+  total_rounds: number;
+  cold_rounds: number;
+  recovery_rounds: number;
+  cold_rate_pct: string;
+  hit_rate_pct: string;
+  total_streaks: number;
+  break_even_count: number;
+  gap_count: number;
+  max_streak: number;
+  max_streak_detail: StreakRecord | null;
+  avg_streak: string;
+  current_streak: number;
+  current_streak_multipliers: string[];
+  over_max_steps_count: number;
+  last_round_id: string;
+  last_multiplier: string;
+  last_seen_at: string;
+  distribution: Record<string, number>;
+}
+
+export interface StreakDistributionRow {
+  bucket: string;
+  count: number;
+  pct: string;
+  cumulative_pct: string;
+}
+
+export interface StreakStepSurvivalRow {
+  step: number;
+  stake_ngn: string | null;
+  exact_count: number;
+  reached_count: number;
+  exceeded_count: number;
+  clear_pct: string;
+  exceed_pct: string;
+}
+
+export interface StreakDailyRow {
+  date: string;
+  total_rounds: number;
+  cold_rounds: number;
+  cold_rate_pct: string;
+  streak_count: number;
+  max_streak: number;
+  avg_streak: string;
+  over_max_steps_count: number;
+}
+
+export interface WorkerStreaksResponse {
+  server_time: string;
+  timezone: string;
+  threshold: string;
+  include_mock: boolean;
+  min_streak: number;
+  max_steps_policy: number;
+  overview: {
+    total_rounds: number;
+    cold_rounds: number;
+    recovery_rounds: number;
+    cold_rate_pct: string;
+    hit_rate_pct: string;
+    total_streaks: number;
+    break_even_count: number;
+    gap_count: number;
+    max_streak: number;
+    max_streak_detail: StreakRecord | null;
+    avg_streak: string;
+    over_max_steps_count: number;
+    matching_streak_rows: number;
+  };
+  game_summaries: StreakGameSummary[];
+  distribution: StreakDistributionRow[];
+  step_survival: StreakStepSurvivalRow[];
+  daily_breakdown: StreakDailyRow[];
+  streaks: StreakRecord[];
+}
+
+export interface WorkerStreakFilters {
+  threshold?: string;
+  provider?: string;
+  game?: string;
+  date_from?: string;
+  date_to?: string;
+  min_streak?: number;
+  include_mock?: boolean;
+  limit?: number;
+}
+
+function buildStreakQuery(filters: WorkerStreakFilters): string {
+  const params = new URLSearchParams();
+  if (filters.threshold) params.set('threshold', filters.threshold);
+  if (filters.provider) params.set('provider', filters.provider);
+  if (filters.game) params.set('game', filters.game);
+  if (filters.date_from) params.set('date_from', filters.date_from);
+  if (filters.date_to) params.set('date_to', filters.date_to);
+  if (filters.min_streak && filters.min_streak > 1) params.set('min_streak', String(filters.min_streak));
+  if (filters.include_mock) params.set('include_mock', '1');
+  if (filters.limit) params.set('limit', String(filters.limit));
+  const qs = params.toString();
+  return qs ? `?${qs}` : '';
+}
+
+export function fetchWorkerStreaks(filters: WorkerStreakFilters = {}): Promise<WorkerStreaksResponse> {
+  return apiRequest<WorkerStreaksResponse>(`/worker/dashboard/streaks/${buildStreakQuery(filters)}`);
+}
+
+export async function downloadWorkerStreaksCsv(filters: WorkerStreakFilters = {}): Promise<string> {
+  const token = getAccessToken();
+  const path = `/terbet-api/v1/worker/dashboard/streaks/export/${buildStreakQuery({ ...filters, limit: 500 })}`;
+  const resp = await fetch(`${API_ORIGIN}${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!resp.ok) {
+    throw new Error(`Export failed (${resp.status})`);
+  }
+  const cd = resp.headers.get('Content-Disposition') || '';
+  const match = cd.match(/filename="?([^"]+)"?/i);
+  const filename = match ? match[1] : `terbet_streaks.csv`;
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  return filename;
+}
+

@@ -184,6 +184,44 @@ class WorkerConfigView(BaseWorkerAPIView):
         )
 
 
+def _mark_account_stopped(acc: WorkerAccountState) -> None:
+    """Clear stale browser_running/WS/panel flags so stopped providers render cleanly as Stopped."""
+    changed = acc.state != "STOPPED"
+    tel = dict(acc.tab_telemetry_json or {})
+    games = [g for g in (acc.tab1_game, acc.tab2_game) if g]
+    for g in set(list(tel.keys()) + games):
+        existing = dict(tel.get(g) or {})
+        if (
+            existing.get("browser_running")
+            or existing.get("game_open")
+            or existing.get("panel_ready")
+            or existing.get("panel_status") != "STOPPED"
+            or existing.get("state") != "STOPPED"
+            or existing.get("ws_connected")
+        ):
+            changed = True
+        existing.update(
+            {
+                "game": g,
+                "browser_running": False,
+                "game_open": False,
+                "ws_connected": False,
+                "panel_ready": False,
+                "panel_config_version": None,
+                "auth_verified": False,
+                "balance_verified": False,
+                "panel_status": "STOPPED",
+                "panel_detail": "Browser stopped.",
+                "state": "STOPPED",
+            }
+        )
+        tel[g] = existing
+    if changed:
+        acc.state = "STOPPED"
+        acc.tab_telemetry_json = tel
+        acc.save(update_fields=["state", "tab_telemetry_json", "updated_at"])
+
+
 class WorkerHeartbeatView(BaseWorkerAPIView):
     """POST /terbet-api/v1/worker/heartbeat/ — atomically updates WorkerInstance and account states."""
 
@@ -210,7 +248,9 @@ class WorkerHeartbeatView(BaseWorkerAPIView):
                 },
             )
 
+            reported_providers: set[str] = set()
             for acc in data.get("accounts", []):
+                reported_providers.add(acc["provider"])
                 WorkerAccountState.objects.update_or_create(
                     worker=worker,
                     provider=acc["provider"],
@@ -229,6 +269,13 @@ class WorkerHeartbeatView(BaseWorkerAPIView):
                         "tab_telemetry_json": acc.get("tab_telemetry_json") or {},
                     },
                 )
+
+            # Reconcile stale DB account rows for providers no longer running in the worker
+            stale_qs = WorkerAccountState.objects.filter(worker=worker)
+            if reported_providers:
+                stale_qs = stale_qs.exclude(provider__in=reported_providers)
+            for stale_acc in stale_qs:
+                _mark_account_stopped(stale_acc)
 
         policy = WorkerFleetPolicy.get_active()
         return Response(
@@ -303,6 +350,17 @@ class WorkerCommandAckView(BaseWorkerAPIView):
         cmd.ack_payload_json = data["ack_payload"]
         cmd.round_trip_ms = round_trip_ms
         cmd.save(update_fields=["status", "acked_at", "ack_payload_json", "round_trip_ms"])
+
+        if cmd.command_type == "STOP_PROVIDER" and cmd.status == "ACKED":
+            stopped_pid = str(
+                (cmd.ack_payload_json or {}).get("provider")
+                or (cmd.payload_json or {}).get("provider")
+                or ""
+            ).strip().lower()
+            if stopped_pid:
+                acc = WorkerAccountState.objects.filter(worker=cmd.worker, provider=stopped_pid).first()
+                if acc is not None:
+                    _mark_account_stopped(acc)
 
         return Response(
             {
@@ -1493,6 +1551,137 @@ class DashboardWorkerFeedsExportView(APIView):
         resp = StreamingHttpResponse(_csv_stream(), content_type="text/csv; charset=utf-8")
         resp["Content-Disposition"] = f'attachment; filename="{filename}"'
         return resp
+
+
+def _query_streaks_from_request(request) -> dict:
+    from worker_fleet.streaks import compute_streaks_analytics, parse_threshold
+
+    params = request.query_params
+    threshold = parse_threshold(params.get("threshold"), default=Decimal("1.50"))
+    provider = (params.get("provider") or "").strip().lower()
+    game = (params.get("game") or "").strip().lower()
+    date_from = (params.get("date_from") or "").strip() or None
+    date_to = (params.get("date_to") or "").strip() or None
+    include_mock = str(params.get("include_mock") or "").strip().lower() in ("1", "true", "yes")
+    try:
+        min_streak = max(1, min(50, int(params.get("min_streak") or 1)))
+    except ValueError:
+        min_streak = 1
+    try:
+        limit = max(1, min(500, int(params.get("limit") or 200)))
+    except ValueError:
+        limit = 200
+
+    qs = ProviderRoundHistory.objects.all()
+    if provider:
+        qs = qs.filter(provider=provider)
+    if game:
+        qs = qs.filter(game=game)
+
+    policy = WorkerFleetPolicy.get_active()
+    if policy is not None:
+        eff = policy.resolve_effective()
+        max_steps = eff.max_steps
+        schedule_ngn = [str(s) for s in build_schedule(eff, enforce_single_bet_cap=True)]
+    else:
+        max_steps = 6
+        schedule_ngn = []
+
+    return compute_streaks_analytics(
+        qs.iterator(chunk_size=1000),
+        threshold=threshold,
+        include_mock=include_mock,
+        min_streak=min_streak,
+        limit=limit,
+        date_from=date_from,
+        date_to=date_to,
+        max_steps=max_steps,
+        schedule_ngn=schedule_ngn,
+    )
+
+
+class DashboardWorkerStreaksView(APIView):
+    """GET /terbet-api/v1/worker/dashboard/streaks/ — sequential cold-streak & break-even analytics."""
+
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        try:
+            payload = _query_streaks_from_request(request)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        payload["server_time"] = timezone.now().isoformat()
+        return Response(payload)
+
+
+class DashboardWorkerStreaksExportView(APIView):
+    """GET /terbet-api/v1/worker/dashboard/streaks/export/ — export computed streak log as CSV."""
+
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        try:
+            # Allow exporting up to 500 streaks
+            payload = _query_streaks_from_request(request)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        provider = (request.query_params.get("provider") or "all").strip().lower() or "all"
+        threshold = payload["threshold"].replace(".", "_")
+        filename = f"terbet_streaks_{provider}_lt_{threshold}x.csv"
+
+        class _Echo:
+            def write(self, value: str) -> str:
+                return value
+
+        def _csv_stream():
+            writer = csv.writer(_Echo())
+            yield writer.writerow(
+                [
+                    "provider",
+                    "game",
+                    "date_wat",
+                    "start_at_wat",
+                    "end_at_wat",
+                    "duration_sec",
+                    "streak_length",
+                    "status",
+                    "start_round_id",
+                    "end_round_id",
+                    "min_multiplier",
+                    "avg_multiplier",
+                    "multipliers",
+                    "break_even_round_id",
+                    "break_even_multiplier",
+                    "break_even_at_wat",
+                ]
+            )
+            for s in payload["streaks"]:
+                yield writer.writerow(
+                    [
+                        s["provider"],
+                        s["game"],
+                        s["date_wat"],
+                        s["start_at"],
+                        s["end_at"],
+                        s["duration_sec"],
+                        s["length"],
+                        s["status"],
+                        s["start_round_id"],
+                        s["end_round_id"],
+                        s["min_multiplier"],
+                        s["avg_multiplier"],
+                        " | ".join(s["multipliers"]),
+                        s["break_even_round_id"] or "",
+                        s["break_even_multiplier"] or "",
+                        s["break_even_at"] or "",
+                    ]
+                )
+
+        resp = StreamingHttpResponse(_csv_stream(), content_type="text/csv; charset=utf-8")
+        resp["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return resp
+
 
 
 

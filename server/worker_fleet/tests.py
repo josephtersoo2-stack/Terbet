@@ -1261,3 +1261,145 @@ def test_dashboard_set_mode_persists_provider_policy_and_validates():
     assert WorkerAccountState.objects.get(worker=worker, provider="bcgame").mode == "PAPER"
     assert WorkerPolicyAuditLog.objects.filter(policy=policy, config_version=2, changed_by="ops_mode").count() == 1
 
+
+@pytest.mark.django_db
+def test_stopped_providers_reconciled_on_heartbeat_and_stop_ack(settings):
+    settings.TERBET_WORKER_API_TOKEN = WORKER_TOKEN
+    worker = WorkerInstance.objects.create(worker_id="terbet-stop-01", hostname="vps", git_commit="abc")
+    WorkerAccountState.objects.create(
+        worker=worker,
+        provider="football",
+        mode="OBSERVE_ONLY",
+        tab1_game="super_hero",
+        tab2_game="aviator",
+        state="OBSERVING",
+        tab_telemetry_json={"super_hero": {"browser_running": True, "panel_ready": True, "state": "OBSERVING"}},
+    )
+    WorkerAccountState.objects.create(
+        worker=worker,
+        provider="ilotbet",
+        mode="OBSERVE_ONLY",
+        tab1_game="best_aviator",
+        tab2_game="aviator",
+        state="OBSERVING",
+        tab_telemetry_json={"best_aviator": {"browser_running": True, "panel_ready": False, "state": "OBSERVING"}},
+    )
+    client = APIClient()
+    # 1. Heartbeat omitting football marks football STOPPED immediately
+    hb = client.post(
+        reverse("worker-heartbeat"),
+        {
+            "worker_id": "terbet-stop-01",
+            "hostname": "vps",
+            "git_commit": "abc",
+            "config_version": 1,
+            "status": "ONLINE",
+            "accounts": [
+                {
+                    "provider": "ilotbet",
+                    "mode": "OBSERVE_ONLY",
+                    "tab1_game": "best_aviator",
+                    "tab2_game": "aviator",
+                    "auth_ok": True,
+                    "proxy_exit_ip": "",
+                    "balance_ngn": "100.00",
+                    "daily_pnl_ngn": "0.00",
+                    "active_step": 0,
+                    "state": "OBSERVING",
+                    "tab_telemetry_json": {"best_aviator": {"browser_running": True, "state": "OBSERVING"}},
+                }
+            ],
+        },
+        format="json",
+        **_worker_headers(),
+    )
+    assert hb.status_code == 200
+    fb = WorkerAccountState.objects.get(worker=worker, provider="football")
+    assert fb.state == "STOPPED"
+    assert fb.tab_telemetry_json["super_hero"]["browser_running"] is False
+    assert fb.tab_telemetry_json["super_hero"]["panel_status"] == "STOPPED"
+
+    # 2. STOP_PROVIDER ACK immediately marks ilotbet STOPPED even before next heartbeat
+    cmd = WorkerCommand.objects.create(
+        worker=worker,
+        command_type="STOP_PROVIDER",
+        payload_json={"provider": "ilotbet"},
+        status="PENDING",
+    )
+    ack = client.post(
+        reverse("worker-commands-ack"),
+        {
+            "worker_id": "terbet-stop-01",
+            "command_id": str(cmd.command_id),
+            "status": "ACKED",
+            "ack_payload": {"provider": "ilotbet", "stopped": True},
+        },
+        format="json",
+        **_worker_headers(),
+    )
+    assert ack.status_code == 200
+    il = WorkerAccountState.objects.get(worker=worker, provider="ilotbet")
+    assert il.state == "STOPPED"
+    assert il.tab_telemetry_json["best_aviator"]["browser_running"] is False
+
+
+@pytest.mark.django_db
+def test_dashboard_odds_streaks_gap_detection_breakeven_and_export():
+    staff = get_user_model().objects.create_superuser("ops_str", "s@example.com", "pw123456")
+    WorkerFleetPolicy.objects.create(name="Streak Policy", max_steps=3, base_stake=Decimal("10.00"), progression_multiplier=Decimal("3"), is_active=True)
+
+    # Mock rows (must be excluded by default)
+    ProviderRoundHistory.objects.create(provider="ilotbet", game="best_aviator", round_id="dr-il-1", crash_multiplier=Decimal("1.01"), receive_ts="2026-12-30T01:00:00+00:00")
+    ProviderRoundHistory.objects.create(provider="bcgame", game="crash", round_id="dr2-bc-1", crash_multiplier=Decimal("1.01"), receive_ts="2026-12-30T01:00:00+00:00")
+
+    # Real sequence on bcgame/crash:
+    # 100 (1.10), 101 (1.20), 102 (1.40) -> 103 (2.10) => BROKEN_EVEN len=3
+    # GAP jump 103 -> 110
+    # 110 (1.05), 111 (1.15) -> 112 (1.60) => BROKEN_EVEN len=2
+    # 113 (1.12) => ONGOING len=1
+    seq = [
+        ("100", "1.10", "2026-12-30T02:00:00+00:00"),
+        ("101", "1.20", "2026-12-30T02:00:15+00:00"),
+        ("102", "1.40", "2026-12-30T02:00:30+00:00"),
+        ("103", "2.10", "2026-12-30T02:00:45+00:00"),
+        ("110", "1.05", "2026-12-30T02:05:00+00:00"),
+        ("111", "1.15", "2026-12-30T02:05:15+00:00"),
+        ("112", "1.60", "2026-12-30T02:05:30+00:00"),
+        ("113", "1.12", "2026-12-30T02:05:45+00:00"),
+    ]
+    for rid, mult, ts in seq:
+        ProviderRoundHistory.objects.create(provider="bcgame", game="crash", round_id=rid, crash_multiplier=Decimal(mult), receive_ts=ts)
+
+    client = APIClient()
+    streaks_url = reverse("worker-dashboard-streaks")
+    export_url = reverse("worker-dashboard-streaks-export")
+    assert client.get(streaks_url).status_code == 401
+
+    client.force_authenticate(user=staff)
+    assert client.get(streaks_url, {"threshold": "1.00"}).status_code == 400
+
+    res = client.get(streaks_url, {"threshold": "1.50"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["timezone"] == "Africa/Lagos"
+    assert body["overview"]["total_rounds"] == 8  # mock rows excluded!
+    assert body["overview"]["cold_rounds"] == 6
+    assert body["overview"]["max_streak"] == 3
+    assert body["overview"]["gap_count"] == 1
+    assert body["overview"]["break_even_count"] == 2
+    gs = body["game_summaries"][0]
+    assert gs["current_streak"] == 1
+    assert gs["current_streak_multipliers"] == ["1.12"]
+    assert body["streaks"][0]["status"] == "ONGOING"
+    assert body["streaks"][1]["length"] == 2 and body["streaks"][1]["break_even_multiplier"] == "1.60"
+    assert body["streaks"][2]["length"] == 3 and body["streaks"][2]["break_even_multiplier"] == "2.10"
+
+    # CSV export
+    csv_res = client.get(export_url, {"threshold": "1.50", "provider": "bcgame"})
+    assert csv_res.status_code == 200
+    csv_text = b"".join(csv_res.streaming_content).decode("utf-8")
+    assert "streak_length" in csv_text
+    assert "BROKEN_EVEN" in csv_text
+    assert "2.10" in csv_text
+
+
