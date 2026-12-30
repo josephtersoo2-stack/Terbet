@@ -408,7 +408,7 @@ class BaseProviderAdapter:
     async def _read_strict_header_ngn_balance(self, target: Any, page: Any) -> Decimal | None:
         """Read wallet balance strictly from header/wallet HUD elements, ignoring BET buttons and promos."""
         js_reader = """() => {
-            const BAD_ANCESTOR = '[class*="bet-btn" i], [class*="bet-control" i], [class*="bet-panel" i], [class*="stake" i], [class*="chip" i], [class*="preset" i], [class*="promo" i], [class*="bonus" i], [class*="banner" i], [class*="modal" i], [role="dialog"], [role="alertdialog"]';
+            const BAD_ANCESTOR = '[class*="bet-btn" i], [class*="bet-control" i], [class*="bet-panel" i], [class*="bet-menu" i], [class*="stake" i], [class*="stake-chip" i], [class*="bet-chip" i], [class*="quick-bet" i], [class*="preset" i], [class*="promo" i], [class*="bonus" i], [class*="banner" i], [class*="modal" i], [role="dialog"], [role="alertdialog"]';
             const BAD_TEXT = /\\b(bet|place bet|stake|win|wins|bonus|free|freebet|coupon|min|max|jackpot|cashout|payout|deposit)\\b/i;
             const BAL_RE = /(?:NGN|₦)\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)/i;
 
