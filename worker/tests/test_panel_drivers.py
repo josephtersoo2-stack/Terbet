@@ -326,12 +326,20 @@ async def test_all_five_game_drivers_and_single_tab_pool_with_apostate(tmp_path:
             )
             adapter.attach_pages(page)
             rt = adapter.tabs["best_aviator"]
+            assert adapter.wallet_lock.acquire("ilotbet", "best_aviator", "L-COUPON") is True
+            rt.active_ladder_id = "L-COUPON"
             rt.fsm.transition(TabState.TRIGGER_READY)
             rt.fsm.transition(TabState.RISK_VALIDATION)
             await adapter._execute_wager(rt, ladder_id="L-COUPON", round_id="RC1", step=1, stake_ngn=Decimal("50"))
             assert rt.fsm.state == TabState.PAUSED
+            assert rt.active_ladder_id is None
+            assert rt.current_step == 0
             assert "COUPON_DETECTED" in events
             assert await ba_coupon_frame.evaluate("() => window.__p1Clicks || 0", isolated_context=False) == 0
+            row = db._conn.execute("SELECT status, total_staked_ngn FROM ladders WHERE ladder_id='L-COUPON'").fetchone()
+            assert row["status"] == "CANCELLED"
+            assert row["total_staked_ngn"] == "0.00"
+            assert adapter.wallet_lock.owner("ilotbet") is None
         finally:
             db.close()
 
@@ -346,7 +354,30 @@ async def test_all_five_game_drivers_and_single_tab_pool_with_apostate(tmp_path:
         await bc.click_bet(page)
         assert await page.evaluate("() => window.__bcClicks || 0", isolated_context=False) == 1
 
+        # Exact live BC.Game Crash DOM shape (omitted type attr, inputmode='decimal', role='tab', .dialog-title .relative)
+        await page.set_content(
+            """
+            <div class="dialog-title"><div class="relative">NGN 332.79</div></div>
+            <button role="tab" aria-selected="true">Classic</button>
+            <button role="tab" aria-selected="false">Trenball</button>
+            <button role="tab" aria-selected="true">Manual</button>
+            <button role="tab" aria-selected="false">Auto</button>
+            <div><input inputmode="decimal" value="8" /><div>1/2 2×</div></div>
+            <div><input inputmode="decimal" value="100" /><div>×</div></div>
+            <button class="button button-brand flex-1" onclick="window.__bcLiveClicks=(window.__bcLiveClicks||0)+1">Bet (Next Round)</button>
+            """
+        )
+        assert await bc.read_balance(page) == Decimal("332.79")
+        snap_live = await bc.prepare_and_verify_bet(page, Decimal("10"), Decimal("1.50"))
+        assert snap_live.stake_ngn == Decimal("10.00")
+        assert snap_live.auto_cashout == Decimal("1.50")
+        assert snap_live.auto_cashout_on is True
+        assert snap_live.button_label == "Bet (Next Round)"
+        await bc.click_bet(page)
+        assert await page.evaluate("() => window.__bcLiveClicks || 0", isolated_context=False) == 1
+
         # Calibration probe redacts password input & frame URL secrets
+        await page.goto(f"{base}/game/crash", wait_until="domcontentloaded")
         probe = await probe_page_readonly(page, duration_sec=0.0)
         dumped = json.dumps(probe)
         assert "SuperSecret123" not in dumped
