@@ -41,7 +41,7 @@ class SuperHeroSelectors:
     stake_input: str = "input[data-field='stake'], input[name='stake'], .stake-input, #stake-input"
     auto_cashout_input: str = "input[data-field='auto-cashout'], input[name='auto_cashout_mult'], .cashout-input"
     bet_button: str = "button[data-action='bet'], button.bet-btn, #bet-button"
-    balance: str = "[data-field='balance'], .balance-amount, #balance"
+    balance: str = "div.game-header .balance, div.game-header [class*='balance'], [data-field='balance'], .balance-amount, #balance"
 
 
 @dataclass
