@@ -110,6 +110,7 @@ _POLICY_TRACKED_FIELDS = (
     "max_deep_ladders_step4_plus",
     "deep_ladder_start_step",
     "trigger_threshold_multiplier",
+    "auto_cashout_multiplier",
     "trigger_consecutive_rounds",
     "snapshot_auto_step_threshold",
     "timezone_name",
@@ -158,6 +159,7 @@ class WorkerFleetPolicy(models.Model):
     max_deep_ladders_step4_plus = models.PositiveSmallIntegerField(default=2)
     deep_ladder_start_step = models.PositiveSmallIntegerField(default=4)
     trigger_threshold_multiplier = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("1.50"))
+    auto_cashout_multiplier = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("1.50"))
     trigger_consecutive_rounds = models.PositiveSmallIntegerField(default=2)
     snapshot_auto_step_threshold = models.PositiveSmallIntegerField(default=4)
     timezone_name = models.CharField(max_length=64, default="Africa/Lagos")
@@ -216,6 +218,7 @@ class WorkerFleetPolicy(models.Model):
             max_deep_ladders_step4_plus=self.max_deep_ladders_step4_plus,
             deep_ladder_start_step=self.deep_ladder_start_step,
             trigger_threshold_multiplier=self.trigger_threshold_multiplier,
+            auto_cashout_multiplier=self.auto_cashout_multiplier,
             trigger_consecutive_rounds=self.trigger_consecutive_rounds,
             snapshot_auto_step_threshold=self.snapshot_auto_step_threshold,
             timezone_name=self.timezone_name,

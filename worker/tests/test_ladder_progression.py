@@ -447,3 +447,39 @@ async def test_execute_wager_restores_prev_state_on_pre_submit_error(tmp_path: P
     finally:
         sup.db.close()
 
+
+@pytest.mark.asyncio
+async def test_separate_entry_trigger_and_auto_cashout_odds(tmp_path: Path) -> None:
+    sup = _make_supervisor(tmp_path)
+    try:
+        custom_eff = resolve_effective_config(
+            RiskConfig(
+                base_stake=Decimal("50.00"),
+                trigger_threshold_multiplier=Decimal("2.00"),
+                auto_cashout_multiplier=Decimal("1.50"),
+                trigger_consecutive_rounds=2,
+            ),
+            BackendCeilings(),
+            config_version=2,
+        )
+        sup.risk_manager.update_config(custom_eff)
+        bc, _, _ = _attach_adapters(sup)
+        bc.effective_config = custom_eff
+        rt = bc.tabs["crash"]
+
+        # 1.80 and 1.70 are BOTH < 2.00 (entry trigger), even though > 1.50 (auto cashout)
+        await bc.handle_round_event("crash", DecodedRoundEvent(round_id="s1", crash_multiplier=Decimal("1.80"), phase="SETTLED"))
+        await bc.handle_round_event("crash", DecodedRoundEvent(round_id="s2", crash_multiplier=Decimal("1.70"), phase="SETTLED", next_round_id="s3"))
+        assert rt.fsm.state == TabState.TRIGGER_READY
+
+        await bc.handle_betting_window("crash", "s3")
+        assert rt.active_bet is not None
+        assert rt.active_bet.target_odds == Decimal("1.50")
+
+        # Round crashes at 1.65 (>= 1.50 auto cashout, < 2.00 entry trigger) => MUST WIN at 1.50x (+25.00)!
+        await bc.handle_round_event("crash", DecodedRoundEvent(round_id="s3", crash_multiplier=Decimal("1.65"), phase="SETTLED"))
+        assert rt.active_bet is None
+        assert bc.daily_pnl_ngn == Decimal("25.00")
+        assert bc.balance_ngn == Decimal("50025.00")
+    finally:
+        sup.db.close()

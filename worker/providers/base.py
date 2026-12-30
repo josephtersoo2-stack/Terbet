@@ -771,7 +771,7 @@ class BaseProviderAdapter:
                 round_id=round_id,
                 step=step,
                 stake_ngn=stake_ngn,
-                target_odds=self.effective_config.trigger_threshold_multiplier,
+                target_odds=self.effective_config.auto_cashout_multiplier,
             )
             rt.fsm.transition(TabState.IN_LADDER)
             return
@@ -869,7 +869,7 @@ class BaseProviderAdapter:
             round_id=round_id,
             step=step,
             stake_ngn=stake_ngn,
-            target_odds=self.effective_config.trigger_threshold_multiplier,
+            target_odds=self.effective_config.auto_cashout_multiplier,
         )
         if step >= 2 and self.on_event is not None:
             await self.on_event(
@@ -890,7 +890,7 @@ class BaseProviderAdapter:
             snap = await spec.driver.prepare_and_verify_bet(
                 frame_or_page,
                 stake_ngn,
-                self.effective_config.trigger_threshold_multiplier,
+                self.effective_config.auto_cashout_multiplier,
             )
             logger.info(
                 "LIVE BET VERIFIED on %s/%s: stake=%s auto_cashout=%sx btn=%r — clicking Bet",

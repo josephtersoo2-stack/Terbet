@@ -266,6 +266,7 @@ export interface DashboardFleetPolicy {
   max_deep_ladders_step4_plus: number;
   deep_ladder_start_step: number;
   trigger_threshold_multiplier: string;
+  auto_cashout_multiplier: string;
   trigger_consecutive_rounds: number;
   snapshot_auto_step_threshold: number;
   timezone_name: string;
