@@ -108,6 +108,7 @@ class WorkerFleetPolicyAdmin(ModelAdmin):
             {
                 "fields": (
                     "trigger_threshold_multiplier",
+                    "auto_cashout_multiplier",
                     "trigger_consecutive_rounds",
                     "snapshot_auto_step_threshold",
                     "cold_wave_enabled",

@@ -100,6 +100,7 @@ class RiskConfig:
     max_deep_ladders_step4_plus: int = 2
     deep_ladder_start_step: int = 4
     trigger_threshold_multiplier: Decimal = Decimal("1.50")
+    auto_cashout_multiplier: Decimal = Decimal("1.50")
     trigger_consecutive_rounds: int = 2
     snapshot_auto_step_threshold: int = 4
     timezone_name: str = "Africa/Lagos"
@@ -148,6 +149,10 @@ class RiskConfig:
             "trigger_threshold_multiplier",
             parse_decimal(self.trigger_threshold_multiplier, "trigger_threshold_multiplier"),
         )
+        auto_cashout = parse_decimal(self.auto_cashout_multiplier, "auto_cashout_multiplier")
+        if auto_cashout <= Decimal("1.00"):
+            raise ConfigurationError(f"auto_cashout_multiplier must be > 1.00 (got {auto_cashout})")
+        object.__setattr__(self, "auto_cashout_multiplier", auto_cashout)
         object.__setattr__(
             self,
             "trigger_consecutive_rounds",
@@ -187,6 +192,7 @@ class RiskConfig:
             "max_deep_ladders_step4_plus": self.max_deep_ladders_step4_plus,
             "deep_ladder_start_step": self.deep_ladder_start_step,
             "trigger_threshold_multiplier": str(self.trigger_threshold_multiplier),
+            "auto_cashout_multiplier": str(self.auto_cashout_multiplier),
             "trigger_consecutive_rounds": self.trigger_consecutive_rounds,
             "snapshot_auto_step_threshold": self.snapshot_auto_step_threshold,
             "timezone_name": self.timezone_name,
@@ -195,6 +201,7 @@ class RiskConfig:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RiskConfig:
         defaults = cls()
+        trigger = data.get("trigger_threshold_multiplier", defaults.trigger_threshold_multiplier)
         return cls(
             base_stake=data.get("base_stake", defaults.base_stake),
             multiplier=data.get("multiplier", defaults.multiplier),
@@ -206,7 +213,8 @@ class RiskConfig:
             max_concurrent_ladders=data.get("max_concurrent_ladders", defaults.max_concurrent_ladders),
             max_deep_ladders_step4_plus=data.get("max_deep_ladders_step4_plus", defaults.max_deep_ladders_step4_plus),
             deep_ladder_start_step=data.get("deep_ladder_start_step", defaults.deep_ladder_start_step),
-            trigger_threshold_multiplier=data.get("trigger_threshold_multiplier", defaults.trigger_threshold_multiplier),
+            trigger_threshold_multiplier=trigger,
+            auto_cashout_multiplier=data.get("auto_cashout_multiplier", trigger),
             trigger_consecutive_rounds=data.get("trigger_consecutive_rounds", defaults.trigger_consecutive_rounds),
             snapshot_auto_step_threshold=data.get("snapshot_auto_step_threshold", defaults.snapshot_auto_step_threshold),
             timezone_name=data.get("timezone_name", defaults.timezone_name),
@@ -371,6 +379,7 @@ class EffectiveRiskConfig:
     max_deep_ladders_step4_plus: int
     deep_ladder_start_step: int
     trigger_threshold_multiplier: Decimal
+    auto_cashout_multiplier: Decimal
     trigger_consecutive_rounds: int
     snapshot_auto_step_threshold: int
     timezone_name: str
@@ -379,6 +388,10 @@ class EffectiveRiskConfig:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "config_version", parse_int(self.config_version, "config_version", min_value=1))
+        auto_cashout = parse_decimal(self.auto_cashout_multiplier, "auto_cashout_multiplier")
+        if auto_cashout <= Decimal("1.00"):
+            raise ConfigurationError(f"auto_cashout_multiplier must be > 1.00 (got {auto_cashout})")
+        object.__setattr__(self, "auto_cashout_multiplier", auto_cashout)
         validate_timezone_name(self.timezone_name)
 
     @property
@@ -409,6 +422,7 @@ class EffectiveRiskConfig:
             "max_deep_ladders_step4_plus": self.max_deep_ladders_step4_plus,
             "deep_ladder_start_step": self.deep_ladder_start_step,
             "trigger_threshold_multiplier": str(self.trigger_threshold_multiplier),
+            "auto_cashout_multiplier": str(self.auto_cashout_multiplier),
             "trigger_consecutive_rounds": self.trigger_consecutive_rounds,
             "snapshot_auto_step_threshold": self.snapshot_auto_step_threshold,
             "timezone_name": self.timezone_name,
@@ -419,6 +433,10 @@ class EffectiveRiskConfig:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EffectiveRiskConfig:
         ceilings = BackendCeilings.from_dict(data.get("source_ceilings", {}))
+        trigger = parse_decimal(data["trigger_threshold_multiplier"], "trigger_threshold_multiplier")
+        auto_cashout = parse_decimal(
+            data.get("auto_cashout_multiplier", trigger), "auto_cashout_multiplier"
+        )
         return cls(
             base_stake=quantize_money(parse_decimal(data["base_stake"], "base_stake")),
             multiplier=parse_decimal(data["multiplier"], "multiplier"),
@@ -441,9 +459,8 @@ class EffectiveRiskConfig:
                 data["max_deep_ladders_step4_plus"], "max_deep_ladders_step4_plus", min_value=0
             ),
             deep_ladder_start_step=parse_int(data["deep_ladder_start_step"], "deep_ladder_start_step", min_value=1),
-            trigger_threshold_multiplier=parse_decimal(
-                data["trigger_threshold_multiplier"], "trigger_threshold_multiplier"
-            ),
+            trigger_threshold_multiplier=trigger,
+            auto_cashout_multiplier=auto_cashout,
             trigger_consecutive_rounds=parse_int(
                 data["trigger_consecutive_rounds"], "trigger_consecutive_rounds", min_value=1
             ),
@@ -482,6 +499,7 @@ def resolve_effective_config(
         max_deep_ladders_step4_plus=effective_deep,
         deep_ladder_start_step=local_cfg.deep_ladder_start_step,
         trigger_threshold_multiplier=local_cfg.trigger_threshold_multiplier,
+        auto_cashout_multiplier=local_cfg.auto_cashout_multiplier,
         trigger_consecutive_rounds=local_cfg.trigger_consecutive_rounds,
         snapshot_auto_step_threshold=local_cfg.snapshot_auto_step_threshold,
         timezone_name=local_cfg.timezone_name,

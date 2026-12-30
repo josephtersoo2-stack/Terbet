@@ -135,3 +135,34 @@ def test_africa_lagos_midnight_reset_boundary():
 
     with pytest.raises(ConfigurationError):
         eff.trading_day(datetime(2026, 12, 28, 12, 0, 0))
+
+
+def test_separate_trigger_and_auto_cashout_multipliers():
+    cfg = RiskConfig.from_dict(
+        {
+            "trigger_threshold_multiplier": "2.00",
+            "auto_cashout_multiplier": "1.50",
+        }
+    )
+    assert cfg.trigger_threshold_multiplier == Decimal("2.00")
+    assert cfg.auto_cashout_multiplier == Decimal("1.50")
+    eff = resolve_effective_config(cfg, BackendCeilings(), config_version=5)
+    assert eff.trigger_threshold_multiplier == Decimal("2.00")
+    assert eff.auto_cashout_multiplier == Decimal("1.50")
+    round_trip = EffectiveRiskConfig.from_dict(eff.to_dict())
+    assert round_trip.trigger_threshold_multiplier == Decimal("2.00")
+    assert round_trip.auto_cashout_multiplier == Decimal("1.50")
+
+    # Legacy payloads omitting auto_cashout_multiplier fall back cleanly to trigger_threshold_multiplier
+    legacy = RiskConfig.from_dict({"trigger_threshold_multiplier": "1.80"})
+    assert legacy.auto_cashout_multiplier == Decimal("1.80")
+    legacy_eff_dict = eff.to_dict()
+    legacy_eff_dict.pop("auto_cashout_multiplier")
+    legacy_eff = EffectiveRiskConfig.from_dict(legacy_eff_dict)
+    assert legacy_eff.auto_cashout_multiplier == Decimal("2.00")
+
+    # auto_cashout_multiplier must be > 1.00 and never float
+    with pytest.raises(ConfigurationError):
+        RiskConfig(trigger_threshold_multiplier=Decimal("2.00"), auto_cashout_multiplier=Decimal("1.00"))
+    with pytest.raises(ConfigurationError):
+        RiskConfig.from_dict({"trigger_threshold_multiplier": "2.00", "auto_cashout_multiplier": 1.5})

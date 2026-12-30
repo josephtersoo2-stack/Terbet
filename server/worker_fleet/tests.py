@@ -606,6 +606,21 @@ def test_dashboard_policy_and_providers_crud_validation_and_audit(settings, djan
     assert bad_cw.status_code == 400
     assert "cold_wave_min_cold_count" in bad_cw.json()
 
+    # 5b. Entry trigger (< 2.00) and auto cash out (1.50) update independently; <= 1.00 rejected
+    sep_res = client.patch(
+        policy_url,
+        {"trigger_threshold_multiplier": "2.00", "auto_cashout_multiplier": "1.50"},
+        format="json",
+    )
+    assert sep_res.status_code == 200
+    sep_pol = sep_res.json()["policy"]
+    assert sep_pol["trigger_threshold_multiplier"] == "2.00"
+    assert sep_pol["auto_cashout_multiplier"] == "1.50"
+
+    bad_ac = client.patch(policy_url, {"auto_cashout_multiplier": "1.00"}, format="json")
+    assert bad_ac.status_code == 400
+    assert "auto_cashout_multiplier" in bad_ac.json()
+
     # 6. GET /dashboard/providers/ fills defaults for all 3 providers
     prov_get = client.get(providers_url)
     assert prov_get.status_code == 200

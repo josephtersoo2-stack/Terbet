@@ -75,6 +75,7 @@ function toEditableDraft(policy: DashboardFleetPolicy): DashboardFleetPolicyInpu
     max_deep_ladders_step4_plus: policy.max_deep_ladders_step4_plus,
     deep_ladder_start_step: policy.deep_ladder_start_step,
     trigger_threshold_multiplier: policy.trigger_threshold_multiplier,
+    auto_cashout_multiplier: policy.auto_cashout_multiplier,
     trigger_consecutive_rounds: policy.trigger_consecutive_rounds,
     snapshot_auto_step_threshold: policy.snapshot_auto_step_threshold,
     timezone_name: policy.timezone_name,
@@ -484,6 +485,7 @@ const SECTION_FIELDS = {
   ],
   coldWave: [
     'trigger_threshold_multiplier',
+    'auto_cashout_multiplier',
     'trigger_consecutive_rounds',
     'snapshot_auto_step_threshold',
     'cold_wave_trigger_step',
@@ -855,11 +857,18 @@ export function VpsFleetSettingsPanel() {
       >
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <FieldInput
-            label="Entry Odds (< x) & Auto Cash Out (x)"
-            hint="Triggers after consecutive crashes below this odd and sets Auto Cash Out to the same value (e.g. 1.50 = enter < 1.50x, cash out at 1.50x)."
+            label="Entry Odds (< x)"
+            hint="Triggers Step 1 after consecutive crashes strictly below this odd (e.g. 2.00 = enter after crashes < 2.00x)."
             value={draft.trigger_threshold_multiplier}
             onChange={(v) => setStr('trigger_threshold_multiplier', v)}
             error={fieldErrors.trigger_threshold_multiplier}
+          />
+          <FieldInput
+            label="Auto Cash Out Odds (x)"
+            hint="Target auto cash out multiplier placed on the game panel (e.g. 1.50 = cash out at 1.50x). Must be > 1.00."
+            value={draft.auto_cashout_multiplier}
+            onChange={(v) => setStr('auto_cashout_multiplier', v)}
+            error={fieldErrors.auto_cashout_multiplier}
           />
           <FieldInput
             label="Consecutive Low Rounds to Enter"

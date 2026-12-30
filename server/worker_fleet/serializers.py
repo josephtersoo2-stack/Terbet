@@ -110,6 +110,7 @@ _POLICY_ERROR_FIELD_MAP: tuple[tuple[str, str], ...] = (
     ("max_concurrent_ladders", "max_concurrent_ladders"),
     ("deep_ladder_start_step", "deep_ladder_start_step"),
     ("trigger_threshold_multiplier", "trigger_threshold_multiplier"),
+    ("auto_cashout_multiplier", "auto_cashout_multiplier"),
     ("trigger_consecutive_rounds", "trigger_consecutive_rounds"),
     ("snapshot_auto_step_threshold", "snapshot_auto_step_threshold"),
     ("timezone_name", "timezone_name"),
@@ -131,6 +132,7 @@ FLEET_POLICY_EDITABLE_FIELDS = (
     "max_deep_ladders_step4_plus",
     "deep_ladder_start_step",
     "trigger_threshold_multiplier",
+    "auto_cashout_multiplier",
     "trigger_consecutive_rounds",
     "snapshot_auto_step_threshold",
     "timezone_name",
@@ -180,6 +182,7 @@ def build_default_policy_payload() -> dict:
         "max_deep_ladders_step4_plus": rc.max_deep_ladders_step4_plus,
         "deep_ladder_start_step": rc.deep_ladder_start_step,
         "trigger_threshold_multiplier": str(rc.trigger_threshold_multiplier),
+        "auto_cashout_multiplier": str(rc.auto_cashout_multiplier),
         "trigger_consecutive_rounds": rc.trigger_consecutive_rounds,
         "snapshot_auto_step_threshold": rc.snapshot_auto_step_threshold,
         "timezone_name": rc.timezone_name,
@@ -254,6 +257,7 @@ class DashboardFleetPolicySerializer(serializers.ModelSerializer):
     account_daily_stop_loss = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
     fleet_daily_stop_loss = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
     trigger_threshold_multiplier = serializers.DecimalField(max_digits=10, decimal_places=2, coerce_to_string=True)
+    auto_cashout_multiplier = serializers.DecimalField(max_digits=10, decimal_places=2, coerce_to_string=True)
     max_base_stake = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
     max_single_bet_cap = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
     max_account_daily_stop_loss = serializers.DecimalField(max_digits=14, decimal_places=2, coerce_to_string=True)
