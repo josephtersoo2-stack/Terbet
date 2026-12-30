@@ -467,6 +467,12 @@ async def test_all_five_game_drivers_and_single_tab_pool_with_apostate(tmp_path:
         await sh.click_bet(page)
         assert await page.evaluate("() => (window.__shP1Clicks || 0) === 1 && (window.__shP2Clicks || 0) === 0", isolated_context=False)
 
+        # Second prepare with already-matching stake/cashout skips reopening the keypad completely
+        await page.evaluate("() => { window.__kbReopened = false; const _orig = window.__openKb; window.__openKb = (t) => { window.__kbReopened = true; return _orig(t); }; }", isolated_context=False)
+        snap_sh_fast = await sh.prepare_and_verify_bet(page, Decimal("20"), Decimal("1.50"))
+        assert snap_sh_fast.stake_ngn == Decimal("20.00") and snap_sh_fast.auto_cashout == Decimal("1.50")
+        assert await page.evaluate("() => window.__kbReopened === false", isolated_context=False)
+
         # Button amount mismatch fails closed before click
         await page.evaluate("() => { window.__freezeBtnAmt = true; document.getElementById('sh-btn-amt').textContent = '100.00'; }", isolated_context=False)
         with pytest.raises(DriverBetVerificationError, match="button amount mismatch"):

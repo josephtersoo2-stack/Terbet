@@ -77,6 +77,7 @@ class SuperHeroDriver:
         default_factory=lambda: make_json_crash_parser(expected_provider="football")
     )
     calibration_status: str = CALIBRATE_ON_CONTABO
+    prestage_on_trigger: bool = True
 
     def _panel_1(self, root: Any) -> Any:
         return root.locator(self.selectors.panel_1).first
@@ -94,7 +95,7 @@ class SuperHeroDriver:
                 no_btn = root.locator(self.selectors.one_tap_dismiss_btn).first
                 if await no_btn.count() > 0 and await no_btn.is_visible():
                     await no_btn.click(timeout=3000)
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.1)
         except Exception:
             pass
 
@@ -105,23 +106,38 @@ class SuperHeroDriver:
         value_str: str,
         *,
         label: str,
+        expected_value: Decimal | None = None,
+        is_multiplier: bool = False,
     ) -> str:
-        """Enter stake or multiplier via Super Hero's custom Vue on-screen keypad."""
+        """Enter stake or multiplier via Super Hero's custom Vue on-screen keypad (skipping if already matching)."""
         if await display_loc.count() == 0 or not await display_loc.is_visible():
             raise DriverBetVerificationError(f"Super Hero keypad display {label!r} not visible")
-        await display_loc.click(timeout=5000)
+        if expected_value is not None:
+            current_raw = (await display_loc.text_content(timeout=1000) or "").strip()
+            try:
+                cur_val = (
+                    parse_decimal_multiplier(current_raw)
+                    if is_multiplier
+                    else parse_decimal_token(current_raw)
+                )
+            except DriverBetVerificationError:
+                cur_val = None
+            if cur_val is not None and cur_val.quantize(Decimal("0.01")) == expected_value.quantize(Decimal("0.01")):
+                return current_raw
+
+        await display_loc.click(timeout=3000)
         kb = root.locator(self.selectors.keyboard_container).first
-        await kb.wait_for(state="visible", timeout=5000)
+        await kb.wait_for(state="visible", timeout=3000)
         clear_btn = kb.locator(self.selectors.keyboard_clear_btn).first
-        await clear_btn.click(timeout=3000)
+        await clear_btn.click(timeout=2000)
         for ch in value_str:
             key = kb.locator(f".m-keyboard-key[data-key='{ch}']").first
             if await key.count() == 0:
                 raise DriverBetVerificationError(f"Super Hero keypad key {ch!r} not found for {label!r}")
-            await key.click(timeout=3000)
+            await key.click(timeout=2000)
         done_btn = kb.locator(self.selectors.keyboard_done_btn).first
-        await done_btn.click(timeout=3000)
-        await asyncio.sleep(0.25)
+        await done_btn.click(timeout=2000)
+        await asyncio.sleep(0.06)
         return (await display_loc.text_content(timeout=2000) or "").strip()
 
     async def open_game(self, page: Any) -> Any:
@@ -211,6 +227,8 @@ class SuperHeroDriver:
                 stake_display,
                 stake_keys,
                 label="SuperHero stake",
+                expected_value=expected_stake,
+                is_multiplier=False,
             )
         elif await stake_input.count() > 0:
             stake_str = format_stake(stake, self.stake_decimal_places)
@@ -238,6 +256,8 @@ class SuperHeroDriver:
                 ac_display,
                 target_str,
                 label="SuperHero auto_cashout",
+                expected_value=expected_mult,
+                is_multiplier=True,
             )
         elif await cashout_input.count() > 0:
             read_mult_raw = await wait_and_fill_verified_input(
