@@ -116,7 +116,10 @@ class BcGameCrashDriver:
             raise DriverBetVerificationError("BC.Game Amount or Auto cash out input not found")
 
     async def read_balance(self, frame_or_page: Any) -> Decimal:
-        raw = await frame_or_page.locator(self.selectors.balance).first.text_content()
+        loc = frame_or_page.locator(self.selectors.balance).first
+        if await loc.count() == 0:
+            raise DriverBetVerificationError("BC.Game balance selector not found")
+        raw = await loc.text_content(timeout=2000)
         return parse_ngn_balance(raw, self.balance_regex)
 
     @staticmethod
