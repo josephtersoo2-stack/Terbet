@@ -397,6 +397,80 @@ async def test_all_five_game_drivers_and_single_tab_pool_with_apostate(tmp_path:
         await page.goto(f"{base}/game/crash_no_toggle", wait_until="domcontentloaded")
         snap_nt = await bc.prepare_and_verify_bet(page, Decimal("50"), Decimal("1.50"))
         assert snap_nt.auto_cashout_on is True
+
+        # Exact live Football.com Super Hero Vue 3 keypad DOM (One-Tap modal, vue-js-switch, m-keyboard-pad)
+        await page.set_content(
+            """<!doctype html><html><body>
+            <div class="game-header"><div class="balance">2,524.00</div></div>
+            <div class="modal show" role="dialog">
+              Turn on One-Tap Bet for a better experience?
+              <button class="btn btn-secondary" onclick="this.closest('.modal').classList.remove('show'); this.closest('.modal').style.display='none'; window.__dismissedNo=true;">No</button>
+              <button class="btn btn-primary" onclick="window.__clickedYes=true;">Yes</button>
+            </div>
+            <ul class="nav nav-tabs">
+              <li><button role="tab" class="nav-link active" aria-selected="true">Classic</button></li>
+              <li><button role="tab" class="nav-link" aria-selected="false">O/U</button></li>
+              <li><button role="tab" class="nav-link" aria-selected="false">Range</button></li>
+            </ul>
+            <div class="board is-revamped text-center">
+              <label class="vue-js-switch is-revamped" role="checkbox" data-testid="sporty-hero-auto-bet-btn">
+                <input type="checkbox" class="v-switch-input" />
+              </label>
+              <div class="row auto-cashout-column" data-testid="sporty-hero-auto-cashout-btn">
+                <label class="vue-js-switch is-revamped" role="checkbox" onclick="this.classList.toggle('toggled'); const i=this.querySelector('input'); i.checked=this.classList.contains('toggled'); document.getElementById('sh-ac-amt').style.display=i.checked?'block':'none';">
+                  <input type="checkbox" class="v-switch-input" />
+                </label>
+                <div id="sh-ac-amt" style="display:none;" data-testid="sporty-hero-auto-cashout-amount" onclick="window.__openKb('ac')">5 x</div>
+              </div>
+              <span class="bet-amount-field-input" onclick="window.__openKb('stake')">100.00</span>
+              <button type="button" data-testid="sporty-hero-place-bet-btn" onclick="window.__shP1Clicks=(window.__shP1Clicks||0)+1;">
+                <span class="bet-text">BET</span><span class="bet-currency">NGN</span><span id="sh-btn-amt" class="bet-amount">100.00</span>
+              </button>
+            </div>
+            <div class="board is-revamped text-center">
+              <button type="button" data-testid="sporty-hero-place-bet-btn" onclick="window.__shP2Clicks=(window.__shP2Clicks||0)+1;">BET NGN 500.00</button>
+            </div>
+            <div id="sh-kb" style="display:none;" data-testid="sporty-hero-keyboard-container">
+              <span class="m-keyboard-key" data-key="0" onclick="window.__key('0')">0</span>
+              <span class="m-keyboard-key" data-key="1" onclick="window.__key('1')">1</span>
+              <span class="m-keyboard-key" data-key="2" onclick="window.__key('2')">2</span>
+              <span class="m-keyboard-key" data-key="5" onclick="window.__key('5')">5</span>
+              <span class="m-keyboard-key" data-key="." onclick="window.__key('.')">.</span>
+              <span class="m-keyboard-key" data-key="clear" data-testid="sg-keyboard-clear-btn" onclick="window.__buf=''">Clear</span>
+              <div class="right" data-key="done" data-testid="sg-keyboard-done-btn" onclick="window.__done()">Done</div>
+            </div>
+            <script>
+              window.__target=''; window.__buf='';
+              window.__openKb=(t)=>{ window.__target=t; window.__buf=''; document.getElementById('sh-kb').style.display='block'; };
+              window.__key=(k)=>{ window.__buf+=k; };
+              window.__done=()=>{
+                document.getElementById('sh-kb').style.display='none';
+                if(window.__target==='stake'){
+                  const v=Number(window.__buf||'0').toFixed(2);
+                  document.querySelector('.bet-amount-field-input').textContent=v;
+                  if(!window.__freezeBtnAmt) document.getElementById('sh-btn-amt').textContent=v;
+                } else {
+                  document.getElementById('sh-ac-amt').textContent=(Number(window.__buf||'0'))+' x';
+                }
+              };
+            </script>
+            </body></html>"""
+        )
+        assert await sh.open_game(page) is page
+        assert await sh.read_balance(page) == Decimal("2524.00")
+        snap_sh_live = await sh.prepare_and_verify_bet(page, Decimal("20"), Decimal("1.50"))
+        assert await page.evaluate("() => window.__dismissedNo === true && !window.__clickedYes", isolated_context=False)
+        assert snap_sh_live.stake_ngn == Decimal("20.00")
+        assert snap_sh_live.auto_cashout == Decimal("1.50")
+        assert snap_sh_live.auto_bet_off is True and snap_sh_live.auto_cashout_on is True
+        assert "20.00" in snap_sh_live.button_label
+        await sh.click_bet(page)
+        assert await page.evaluate("() => (window.__shP1Clicks || 0) === 1 && (window.__shP2Clicks || 0) === 0", isolated_context=False)
+
+        # Button amount mismatch fails closed before click
+        await page.evaluate("() => { window.__freezeBtnAmt = true; document.getElementById('sh-btn-amt').textContent = '100.00'; }", isolated_context=False)
+        with pytest.raises(DriverBetVerificationError, match="button amount mismatch"):
+            await sh.prepare_and_verify_bet(page, Decimal("20"), Decimal("1.50"))
     finally:
         await pool.close_all()
         server.close()
