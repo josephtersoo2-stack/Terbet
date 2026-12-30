@@ -333,26 +333,7 @@ class BaseProviderAdapter:
         except Exception:
             pass
 
-        # 2. Check for visible NGN balance text anywhere in top HUD as non-destructive fallback
-        try:
-            bal_match = await page.evaluate(
-                """() => {
-                    const text = (document.body?.innerText || '').replace(/\\s+/g, ' ');
-                    const m = text.match(/NGN\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)/i);
-                    return m ? m[1] : null;
-                }"""
-            )
-            if bal_match:
-                cleaned = str(bal_match).replace(",", "").strip()
-                parsed_bal = Decimal(cleaned).quantize(Decimal("0.01"))
-                if parsed_bal >= Decimal("0"):
-                    self.balance_ngn = parsed_bal
-                    rt.detected_currency = "NGN"
-                    rt.balance_verified = True
-        except Exception:
-            pass
-
-        # 3. Check for visible auth wall / CAPTCHA overlay
+        # 2. Check for visible auth wall / CAPTCHA overlay
         if rt.sniffer is not None:
             try:
                 auth_hit = await rt.sniffer.detect_auth_wall(page)
@@ -369,20 +350,41 @@ class BaseProviderAdapter:
             self.auth_ok = True
             rt.auth_verified = True
 
-        # 4. Run GamePanelDriver non-destructive panel setup (toggles/tabs only, zero bets)
+        # 3. Locate active game frame/page once, then read balance independently of panel calibration
         active_cfg_version = self.effective_config.config_version
         driver = rt.spec.driver
+        target = page
+        if driver is not None and hasattr(driver, "open_game"):
+            try:
+                target = await driver.open_game(page)
+            except Exception:
+                target = page
+
+        bal_found: Decimal | None = None
+        if driver is not None:
+            for candidate in (target, page) if target is not page else (page,):
+                try:
+                    bal_val = await driver.read_balance(candidate)
+                    if bal_val is not None and bal_val >= Decimal("0"):
+                        bal_found = bal_val.quantize(Decimal("0.01"))
+                        break
+                except Exception:
+                    continue
+
+        if bal_found is None:
+            bal_found = await self._read_strict_header_ngn_balance(target, page)
+
+        if bal_found is not None:
+            self.balance_ngn = bal_found
+            rt.detected_currency = "NGN"
+            rt.balance_verified = True
+        else:
+            rt.balance_verified = False
+
+        # 4. Run GamePanelDriver non-destructive panel setup (toggles/tabs only, zero bets)
         if driver is not None:
             try:
-                target = await driver.open_game(page) if hasattr(driver, "open_game") else page
                 await driver.ensure_panel_ready(target)
-                try:
-                    bal = await driver.read_balance(target)
-                    self.balance_ngn = bal
-                    rt.detected_currency = "NGN"
-                    rt.balance_verified = True
-                except Exception:
-                    pass
                 rt.panel_ready = True
                 rt.panel_config_version = active_cfg_version
                 rt.panel_status = "READY"
@@ -402,6 +404,85 @@ class BaseProviderAdapter:
             rt.panel_detail = "Streaming live feed." if ws_live else "Waiting for WebSocket frames."
 
         return self.get_tab_telemetry(game)
+
+    async def _read_strict_header_ngn_balance(self, target: Any, page: Any) -> Decimal | None:
+        """Read wallet balance strictly from header/wallet HUD elements, ignoring BET buttons and promos."""
+        js_reader = """() => {
+            const BAD_ANCESTOR = 'button, [role="button"], [class*="bet-btn" i], [class*="bet-control" i], [class*="bet-panel" i], [class*="stake" i], [class*="chip" i], [class*="preset" i], [class*="promo" i], [class*="bonus" i], [class*="banner" i], [class*="modal" i], [role="dialog"], [role="alertdialog"]';
+            const BAD_TEXT = /\\b(bet|stake|win|wins|bonus|free|freebet|coupon|min|max|jackpot|cashout|payout)\\b/i;
+            const BAL_RE = /(?:NGN|₦)\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)/i;
+
+            function isVisibleTop(el, maxTop) {
+                if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+                if (el.closest && el.closest(BAD_ANCESTOR)) return false;
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                const rect = el.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return false;
+                return rect.top >= -4 && rect.top <= maxTop;
+            }
+
+            function extract(el) {
+                const raw = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                if (!raw || raw.length > 64) return null;
+                if (BAD_TEXT.test(raw)) return null;
+                const m = raw.match(BAL_RE);
+                return m ? m[1] : null;
+            }
+
+            // Priority 1: semantic wallet / balance selectors in top HUD
+            const semantic = document.querySelectorAll(
+                '[data-field="balance"], [data-testid*="balance" i], [data-test*="balance" i], [class*="balance" i], [class*="wallet" i], header, nav'
+            );
+            for (const el of semantic) {
+                if (!isVisibleTop(el, 220)) continue;
+                const val = extract(el);
+                if (val) return val;
+            }
+
+            // Priority 2: compact visible header box (handles stacked "NGN\\n40.00" in iframe headers)
+            const candidates = Array.from(document.querySelectorAll('div, span, a, p'))
+                .filter((el) => isVisibleTop(el, 120));
+            const hits = [];
+            for (const el of candidates) {
+                const raw = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                if (!raw || raw.length > 32) continue;
+                if (BAD_TEXT.test(raw)) continue;
+                const m = raw.match(BAL_RE);
+                if (m) {
+                    const rect = el.getBoundingClientRect();
+                    hits.push({ val: m[1], top: rect.top, len: raw.length });
+                }
+            }
+            if (hits.length > 0) {
+                hits.sort((a, b) => (a.len - b.len) || (a.top - b.top));
+                return hits[0].val;
+            }
+            return null;
+        }"""
+
+        roots: list[Any] = []
+        seen_ids: set[int] = set()
+        for obj in [target, page, *(getattr(page, "frames", []) or [])]:
+            if obj is not None and id(obj) not in seen_ids:
+                seen_ids.add(id(obj))
+                roots.append(obj)
+
+        for root in roots:
+            try:
+                raw_match = await root.evaluate(js_reader)
+            except Exception:
+                continue
+            if not raw_match:
+                continue
+            try:
+                cleaned = str(raw_match).replace(",", "").strip()
+                parsed_bal = Decimal(cleaned).quantize(Decimal("0.01"))
+                if parsed_bal >= Decimal("0"):
+                    return parsed_bal
+            except Exception:
+                continue
+        return None
 
     def get_tab_telemetry(self, game: str) -> dict[str, Any]:
         """Return JSON-serializable live status for one game tab."""

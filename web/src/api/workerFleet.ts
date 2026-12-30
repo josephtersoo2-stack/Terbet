@@ -538,6 +538,27 @@ export function useSaveDashboardProvidersMutation() {
   });
 }
 
+export interface StreakRoundEntry {
+  round_id: string;
+  multiplier: string;
+  at: string;
+}
+
+export interface ColdRoundEvent {
+  provider: string;
+  game: string;
+  round_id: string;
+  multiplier: string;
+  at: string;
+  date_wat: string;
+  run_index: number;
+  run_length: number;
+  run_status: 'BROKEN_EVEN' | 'ONGOING' | 'GAP_BROKEN';
+  break_even_round_id: string | null;
+  break_even_multiplier: string | null;
+  break_even_at: string | null;
+}
+
 export interface StreakRecord {
   provider: string;
   game: string;
@@ -550,6 +571,7 @@ export interface StreakRecord {
   date_wat: string;
   duration_sec: number;
   multipliers: string[];
+  round_entries?: StreakRoundEntry[];
   min_multiplier: string;
   avg_multiplier: string;
   break_even_round_id: string | null;
@@ -573,6 +595,7 @@ export interface StreakGameSummary {
   avg_streak: string;
   current_streak: number;
   current_streak_multipliers: string[];
+  last_streak?: StreakRecord | null;
   over_max_steps_count: number;
   last_round_id: string;
   last_multiplier: string;
@@ -629,12 +652,14 @@ export interface WorkerStreaksResponse {
     avg_streak: string;
     over_max_steps_count: number;
     matching_streak_rows: number;
+    matching_cold_events?: number;
   };
   game_summaries: StreakGameSummary[];
   distribution: StreakDistributionRow[];
   step_survival: StreakStepSurvivalRow[];
   daily_breakdown: StreakDailyRow[];
   streaks: StreakRecord[];
+  cold_events?: ColdRoundEvent[];
 }
 
 export interface WorkerStreakFilters {

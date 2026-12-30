@@ -86,6 +86,8 @@ export function OddsStreaksPanel() {
   const [includeMock, setIncludeMock] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [feedOrder, setFeedOrder] = useState<'newest' | 'oldest'>('newest');
+  const [expandedStreaks, setExpandedStreaks] = useState<Record<string, boolean>>({});
 
   const filters: WorkerStreakFilters = {
     threshold,
@@ -443,7 +445,7 @@ export function OddsStreaksPanel() {
                     </div>
                   </div>
 
-                  {gs.current_streak_multipliers.length > 0 && (
+                  {gs.current_streak_multipliers.length > 0 ? (
                     <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
                       <span className="text-slate-500">Now:</span>
                       {gs.current_streak_multipliers.map((m, idx) => (
@@ -455,7 +457,30 @@ export function OddsStreaksPanel() {
                         </span>
                       ))}
                     </div>
-                  )}
+                  ) : gs.last_streak && gs.last_streak.multipliers.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
+                      <span className="text-slate-500">Last &lt;{threshold}x:</span>
+                      {gs.last_streak.multipliers.slice(0, 8).map((m, idx) => (
+                        <span
+                          key={idx}
+                          className="rounded border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 text-red-300/90"
+                        >
+                          {m}x
+                        </span>
+                      ))}
+                      {gs.last_streak.multipliers.length > 8 && (
+                        <span className="text-slate-500">+{gs.last_streak.multipliers.length - 8}</span>
+                      )}
+                      {gs.last_streak.break_even_multiplier && (
+                        <>
+                          <span className="text-slate-500">→</span>
+                          <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-300">
+                            {gs.last_streak.break_even_multiplier}x
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  ) : null}
 
                   {gs.gap_count > 0 && (
                     <div className="inline-flex items-center gap-1 text-[10px] text-amber-300/90">
@@ -581,6 +606,131 @@ export function OddsStreaksPanel() {
             </div>
           )}
 
+          {/* Chronological <threshold Odds Stream ("How They Came") */}
+          {(() => {
+            const rawEvents = data?.cold_events ?? [];
+            const orderedEvents = feedOrder === 'oldest' ? [...rawEvents].reverse() : rawEvents;
+            return (
+              <div className="rounded-2xl border border-slate-800 bg-surface p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-white">
+                      &lt; {threshold}x Odds — How They Came ({orderedEvents.length}
+                      {ov.matching_cold_events !== undefined ? ` of ${ov.matching_cold_events}` : ''})
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      Every individual round below {threshold}x in exact arrival order, showing its step inside the run and the break-even odd that followed.
+                    </p>
+                  </div>
+                  <div className="inline-flex rounded-lg border border-slate-700 bg-obsidian p-0.5 text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setFeedOrder('newest')}
+                      className={`rounded-md px-2.5 py-1 transition ${
+                        feedOrder === 'newest' ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Newest First
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFeedOrder('oldest')}
+                      className={`rounded-md px-2.5 py-1 transition ${
+                        feedOrder === 'oldest' ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Oldest First
+                    </button>
+                  </div>
+                </div>
+
+                {orderedEvents.length === 0 ? (
+                  <div className="rounded-xl border border-slate-800 bg-obsidian/50 p-5 text-center text-xs text-slate-400">
+                    No &lt; {threshold}x rounds match the current filters.
+                  </div>
+                ) : (
+                  <>
+                    {/* Compact visual flow strip */}
+                    <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-800/80 bg-obsidian/60 p-2.5 font-mono text-[10px]">
+                      {orderedEvents.slice(0, 48).map((ev, i) => (
+                        <span
+                          key={`${ev.provider}:${ev.game}:${ev.round_id}:${i}`}
+                          title={`${ev.provider}/${ev.game} #${ev.round_id} • ${formatWatDateTime(ev.at).date} ${formatWatDateTime(ev.at).time} WAT (step #${ev.run_index} of ${ev.run_length}${ev.break_even_multiplier ? ` → BE ${ev.break_even_multiplier}x` : ''})`}
+                          className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 ${
+                            ev.run_index >= maxSteps
+                              ? 'border-red-500/70 bg-red-600/25 text-red-200 font-bold'
+                              : ev.run_length >= 3
+                                ? 'border-amber-500/45 bg-amber-500/15 text-amber-200'
+                                : 'border-red-500/35 bg-red-500/10 text-red-300'
+                          }`}
+                        >
+                          {ev.multiplier}x
+                          <span className="text-[8px] opacity-65">({ev.run_index}/{ev.run_length})</span>
+                        </span>
+                      ))}
+                      {orderedEvents.length > 48 && (
+                        <span className="px-1 text-slate-500">+{orderedEvents.length - 48} more below</span>
+                      )}
+                    </div>
+
+                    <div className="max-h-72 overflow-auto rounded-xl border border-slate-800/70">
+                      <table className="w-full text-left text-xs">
+                        <thead className="sticky top-0 border-b border-slate-800 bg-obsidian text-[10px] uppercase text-slate-400">
+                          <tr>
+                            <th className="py-2 pl-3 pr-3">#</th>
+                            <th className="py-2 pr-3">Date &amp; Time (WAT)</th>
+                            <th className="py-2 pr-3">Provider / Game</th>
+                            <th className="py-2 pr-3">Round ID</th>
+                            <th className="py-2 pr-3">Odd (&lt; {threshold}x)</th>
+                            <th className="py-2 pr-3">Position in Run</th>
+                            <th className="py-2 pr-3 text-right">Break-Even Outcome</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/60 font-mono text-[11px]">
+                          {orderedEvents.map((ev, i) => {
+                            const fmt = formatWatDateTime(ev.at);
+                            return (
+                              <tr key={`${ev.provider}:${ev.game}:${ev.round_id}:${i}`} className="hover:bg-slate-800/30">
+                                <td className="py-1.5 pl-3 pr-3 text-slate-500">{i + 1}</td>
+                                <td className="py-1.5 pr-3 whitespace-nowrap text-slate-300">
+                                  {fmt.date} <span className="text-slate-500">{fmt.time}</span>
+                                </td>
+                                <td className="py-1.5 pr-3 whitespace-nowrap">
+                                  <span className="font-sans font-bold uppercase text-white">{ev.provider}</span>{' '}
+                                  <span className="text-[10px] text-emerald-300">{ev.game}</span>
+                                </td>
+                                <td className="py-1.5 pr-3 text-slate-400">#{ev.round_id}</td>
+                                <td className="py-1.5 pr-3">
+                                  <span className="rounded border border-red-500/40 bg-red-500/15 px-1.5 py-0.5 font-bold text-red-300">
+                                    {ev.multiplier}x
+                                  </span>
+                                </td>
+                                <td className="py-1.5 pr-3 text-amber-200">
+                                  #{ev.run_index} of {ev.run_length}
+                                </td>
+                                <td className="py-1.5 pr-3 text-right whitespace-nowrap">
+                                  {ev.break_even_multiplier ? (
+                                    <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300">
+                                      BE {ev.break_even_multiplier}x (#{ev.break_even_round_id})
+                                    </span>
+                                  ) : ev.run_status === 'ONGOING' ? (
+                                    <span className="text-amber-300">ONGOING</span>
+                                  ) : (
+                                    <span className="text-slate-400">GAP SPLIT</span>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Detailed Streak Event Log */}
           <div className="rounded-2xl border border-slate-800 bg-surface p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -588,7 +738,7 @@ export function OddsStreaksPanel() {
                 Streak Log Before Break-Even ({data?.streaks.length ?? 0} of {ov.matching_streak_rows})
               </h3>
               <span className="text-[11px] text-slate-400">
-                Red = &lt; {threshold}x sequence • Green = Break-Even recovery round
+                Red = &lt; {threshold}x sequence in order arrived • Green = Break-Even recovery round
               </span>
             </div>
 
@@ -605,17 +755,23 @@ export function OddsStreaksPanel() {
                       <th className="py-2 pr-3">Provider / Game</th>
                       <th className="py-2 pr-3">Run</th>
                       <th className="py-2 pr-3">Status</th>
-                      <th className="py-2 pr-3">Odds Sequence → Break-Even</th>
+                      <th className="py-2 pr-3">&lt; {threshold}x Odds (How They Came) → Break-Even</th>
                       <th className="py-2 pr-3">Rounds</th>
                       <th className="py-2 text-right">Duration</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
                     {(data?.streaks ?? []).map((st, idx) => {
+                      const rowKey = `${st.provider}:${st.game}:${st.start_round_id}:${idx}`;
                       const startFmt = formatWatDateTime(st.start_at);
                       const badge = streakStatusBadge(st.status);
+                      const isExpanded = Boolean(expandedStreaks[rowKey]);
+                      const entries = st.round_entries ?? [];
+                      const visibleMults = isExpanded || st.multipliers.length <= 20
+                        ? st.multipliers
+                        : st.multipliers.slice(0, 20);
                       return (
-                        <tr key={`${st.provider}:${st.game}:${st.start_round_id}:${idx}`} className="align-top">
+                        <tr key={rowKey} className="align-top">
                           <td className="py-2.5 pr-3 whitespace-nowrap font-mono text-[11px]">
                             <div className="text-slate-200">{startFmt.date}</div>
                             <div className="text-slate-500">{startFmt.time}</div>
@@ -639,23 +795,42 @@ export function OddsStreaksPanel() {
                               {badge.label}
                             </span>
                           </td>
-                          <td className="py-2.5 pr-3 min-w-[220px]">
+                          <td className="py-2.5 pr-3 min-w-[240px]">
                             <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
-                              {st.multipliers.slice(0, 12).map((m, mi) => (
-                                <span
-                                  key={mi}
-                                  className="rounded border border-red-500/35 bg-red-500/15 px-1.5 py-0.5 text-red-300"
+                              {visibleMults.map((m, mi) => {
+                                const ent = entries[mi];
+                                const titleText = ent
+                                  ? `#${ent.round_id} • ${formatWatDateTime(ent.at).time} WAT (step ${mi + 1})`
+                                  : `Step ${mi + 1}`;
+                                return (
+                                  <span
+                                    key={mi}
+                                    title={titleText}
+                                    className="inline-flex items-center gap-0.5 rounded border border-red-500/35 bg-red-500/15 px-1.5 py-0.5 text-red-300"
+                                  >
+                                    <span className="text-[8px] text-red-400/75">{mi + 1}:</span>
+                                    {m}x
+                                  </span>
+                                );
+                              })}
+                              {st.multipliers.length > 20 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedStreaks((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }))
+                                  }
+                                  className="rounded border border-slate-700 bg-obsidian px-1.5 py-0.5 text-[10px] text-sky-300 hover:border-sky-500/50"
                                 >
-                                  {m}x
-                                </span>
-                              ))}
-                              {st.multipliers.length > 12 && (
-                                <span className="text-slate-500">+{st.multipliers.length - 12} more</span>
+                                  {isExpanded ? 'Collapse' : `+${st.multipliers.length - 20} more`}
+                                </button>
                               )}
                               {st.break_even_multiplier && (
                                 <>
                                   <span className="text-slate-500">→</span>
-                                  <span className="rounded border border-emerald-500/50 bg-emerald-500/20 px-1.5 py-0.5 font-bold text-emerald-300">
+                                  <span
+                                    title={st.break_even_at ? `Break-even #${st.break_even_round_id} • ${formatWatDateTime(st.break_even_at).time} WAT` : undefined}
+                                    className="rounded border border-emerald-500/50 bg-emerald-500/20 px-1.5 py-0.5 font-bold text-emerald-300"
+                                  >
                                     {st.break_even_multiplier}x
                                   </span>
                                 </>

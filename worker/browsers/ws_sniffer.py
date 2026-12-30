@@ -80,7 +80,7 @@ async def default_connection_overlay_detector(page: Any, text_marker: str = "Con
     return False
 
 
-async def default_auth_wall_detector(page: Any, markers: tuple[str, ...] = ("CAPTCHA", "verify you are human", "Log in to continue", "Sign in required")) -> str | None:
+async def default_auth_wall_detector(page: Any, markers: tuple[str, ...] = ("CAPTCHA", "verify you are human", "Log in to continue", "Sign in required", "please login to start game", "login to start")) -> str | None:
     """Detect visible login walls or CAPTCHAs in page or nested iframes without bypassing."""
     for frame in getattr(page, "frames", [page]):
         try:

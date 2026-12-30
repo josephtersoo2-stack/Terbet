@@ -294,3 +294,69 @@ async def test_supervisor_launch_setup_start_and_stop_commands(tmp_path: Path):
         for pid in list(sup._provider_watchdog_tasks.keys()):
             sup._cancel_provider_watchdogs(pid)
         sup.db.close()
+
+
+@pytest.mark.asyncio
+async def test_setup_reads_balance_even_if_panel_uncalibrated_and_marks_unverified_when_missing(tmp_path):
+    from terbet_risk_core import WatchdogConfig
+    from worker.persistence.bet_journal import BetJournalRepository
+    from worker.persistence.outbox import OutboxRepository
+    from worker.providers.football import FootballAdapter
+
+    class _UncalibratedDriver:
+        async def open_game(self, page):
+            return page
+
+        async def read_balance(self, page):
+            raise RuntimeError("balance selector missing")
+
+        async def ensure_panel_ready(self, page):
+            raise RuntimeError("Auto Cashout toggle not found")
+
+    db = SqliteDatabase(tmp_path / "bal.db")
+    try:
+        db.initialize()
+        eff = resolve_effective_config(RiskConfig(), BackendCeilings(), config_version=18)
+        adapter = FootballAdapter(
+            tabs=(
+                ProviderTabSpec(
+                    provider="football",
+                    game="super_hero",
+                    url="https://www.football.com/ng/games/super-hero",
+                    parser=lambda _: None,
+                    driver=_UncalibratedDriver(),
+                ),
+            ),
+            mode=ProviderMode.OBSERVE_ONLY,
+            db=db,
+            risk_manager=FleetRiskManager(eff),
+            wallet_lock=ProviderWalletLock(),
+            watchdog=WatchdogConfig(),
+            cold_wave_policy=ColdWavePolicy(),
+            journal=BetJournalRepository(db),
+            outbox=OutboxRepository(db),
+        )
+        fake_page = MagicMock()
+        fake_page.url = "https://www.football.com/ng/games/super-hero"
+        fake_page.frames = [fake_page]
+        fake_page.on = MagicMock()
+        fake_locator = MagicMock()
+        fake_locator.first = fake_locator
+        fake_locator.count = AsyncMock(return_value=0)
+        fake_locator.is_visible = AsyncMock(return_value=False)
+        fake_page.locator = MagicMock(return_value=fake_locator)
+        fake_page.evaluate = AsyncMock(return_value="40.00")
+        adapter.attach_pages(fake_page)
+
+        tel = await adapter.setup_and_verify_tab("super_hero")
+        assert adapter.balance_ngn == Decimal("40.00")
+        assert tel["balance_verified"] is True
+        assert tel["panel_status"] == "NEEDS_CALIBRATION"
+
+        # If header reader finds nothing (e.g. only BET button/promo exists), do NOT fake balance_verified=True
+        fake_page.evaluate = AsyncMock(return_value=None)
+        tel2 = await adapter.setup_and_verify_tab("super_hero")
+        assert tel2["balance_verified"] is False
+        assert adapter.balance_ngn == Decimal("40.00")
+    finally:
+        db.close()
