@@ -579,6 +579,38 @@ class DashboardWorkerCommandView(APIView):
 
         now = timezone.now()
         issued_by = getattr(request.user, "username", "admin") or "admin"
+
+        if command_type == "SET_MODE":
+            pid = str(payload.get("provider") or "").strip().lower()
+            raw_mode = str(payload.get("mode") or "").strip().upper()
+            if pid not in ("bcgame", "football", "ilotbet"):
+                return Response({"detail": f"Invalid provider: {pid!r}"}, status=status.HTTP_400_BAD_REQUEST)
+            if raw_mode not in ("OBSERVE_ONLY", "PAPER", "LIVE"):
+                return Response({"detail": f"Invalid mode: {raw_mode!r}"}, status=status.HTTP_400_BAD_REQUEST)
+            payload = {**payload, "provider": pid, "mode": raw_mode}
+            default_g1 = {"bcgame": "crash", "football": "super_hero", "ilotbet": "best_aviator"}[pid]
+            default_g2 = "" if pid == "bcgame" else "aviator"
+            prov_obj, _ = WorkerProviderPolicy.objects.get_or_create(
+                provider=pid,
+                defaults={"game_1": default_g1, "game_2": default_g2, "mode": raw_mode, "enabled": True},
+            )
+            if prov_obj.mode != raw_mode:
+                old_mode = prov_obj.mode
+                prov_obj.mode = raw_mode
+                prov_obj.save(update_fields=["mode", "updated_at"])
+                policy = WorkerFleetPolicy.get_active()
+                if policy is not None:
+                    policy.config_version = (policy.config_version or 1) + 1
+                    policy.updated_by = issued_by
+                    policy.save(update_fields=["config_version", "updated_by", "updated_at"])
+                    WorkerPolicyAuditLog.objects.create(
+                        policy=policy,
+                        config_version=policy.config_version,
+                        changed_by=issued_by,
+                        diff_json={f"provider.{pid}.mode": {"old": old_mode, "new": raw_mode}},
+                    )
+            WorkerAccountState.objects.filter(worker=worker, provider=pid).update(mode=raw_mode)
+
         cmd = WorkerCommand.objects.create(
             worker=worker,
             command_type=command_type,

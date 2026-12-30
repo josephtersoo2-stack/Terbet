@@ -844,6 +844,15 @@ class WorkerSupervisor:
         # Start WS watchdogs immediately so odds start streaming & saving to DB right away
         self._start_provider_watchdogs(pid)
 
+        # Auto-inspect the real browser right after launch so balance, login status & panel readiness update live
+        if not self.env.mock_base_url:
+            await asyncio.sleep(2.0)
+        for gname in adapter._game_priority:
+            try:
+                await adapter.setup_tab_panel(gname)
+            except Exception as exc:
+                logger.debug("Initial panel auto-check skipped for %s/%s: %s", pid, gname, exc)
+
         return {
             "provider": pid,
             "launched": True,
@@ -864,6 +873,9 @@ class WorkerSupervisor:
                 rt.browser_running = False
                 rt.game_open = False
                 rt.panel_ready = False
+                rt.panel_config_version = None
+                rt.auth_verified = False
+                rt.balance_verified = False
                 rt.panel_status = "STOPPED"
                 rt.panel_detail = "Browser stopped by operator."
                 if rt.fsm.state not in (
@@ -1006,6 +1018,7 @@ class WorkerSupervisor:
                             rt.fsm.transition(TabState.PAUSED)
                         except StateTransitionError:
                             pass
+            await self.send_heartbeat_once()
             return "ACKED", {"paused": True}
 
         if ctype == "PAUSE_ACCOUNT":
@@ -1019,6 +1032,7 @@ class WorkerSupervisor:
                         rt.fsm.transition(TabState.PAUSED)
                     except StateTransitionError:
                         pass
+            await self.send_heartbeat_once()
             return "ACKED", {"provider": pid, "paused": True}
 
         if ctype == "PAUSE_SINGLE_TAB":
@@ -1033,6 +1047,7 @@ class WorkerSupervisor:
                     rt.fsm.transition(TabState.PAUSED)
             except StateTransitionError as exc:
                 return "REJECTED", {"reason": str(exc)}
+            await self.send_heartbeat_once()
             return "ACKED", {"provider": pid, "game": game, "paused": True}
 
         if ctype == "RESET_TAB_STEP":
@@ -1047,6 +1062,7 @@ class WorkerSupervisor:
             rt.current_step = 0
             rt.pending_trigger = None
             rt.ladder_total_staked_ngn = Decimal("0.00")
+            await self.send_heartbeat_once()
             return "ACKED", {"provider": pid, "game": game, "step": 0}
 
         if ctype == "EMERGENCY_STOP":
@@ -1061,6 +1077,7 @@ class WorkerSupervisor:
                         except StateTransitionError:
                             pass
             await self.ably.publish_event("EMERGENCY_STOP", {"reason": reason})
+            await self.send_heartbeat_once()
             return "ACKED", {"emergency_stop": True}
 
         if ctype == "SET_MODE":
@@ -1073,13 +1090,35 @@ class WorkerSupervisor:
                 adapter.mode = ProviderMode(raw_mode)
             except ValueError:
                 return "REJECTED", {"reason": f"invalid_mode:{raw_mode}"}
+            await self.send_heartbeat_once()
             return "ACKED", {"provider": pid, "mode": adapter.mode.value}
 
         if ctype == "RESUME":
             pid = str(payload.get("provider") or "").strip()
+            game = str(payload.get("game") or "").strip()
+            manual_ok = bool(payload.get("manual_resume_approved", False))
+            clear_estop = bool(payload.get("clear_emergency_stop", False))
             targets = [self.adapters[pid]] if pid in self.adapters else list(self.adapters.values())
             if pid and pid not in self.adapters:
                 return "REJECTED", {"reason": f"unknown_provider:{pid}"}
+            if game and pid and game not in self.adapters[pid].tabs:
+                return "REJECTED", {"reason": f"unknown_tab:{pid}/{game}"}
+
+            # Optionally clear Emergency Stop only if explicitly approved AND no reconciliation/UNKNOWN blockers
+            estop_cleared = False
+            if clear_estop and manual_ok and self.reconciler.is_emergency_stopped():
+                rec_blockers = [
+                    f"{a.provider_id}"
+                    for a in targets
+                    if (
+                        self.reconciler.build_resume_blockers(a.provider_id)["has_unresolved_reconciliation"]
+                        or self.reconciler.build_resume_blockers(a.provider_id)["has_bet_unknown"]
+                    )
+                ]
+                if rec_blockers:
+                    return "REJECTED", {"reason": f"unresolved_reconciliation:{','.join(rec_blockers)}"}
+                self.reconciler.set_emergency_stop(False, reason="cleared_by_dashboard_resume")
+                estop_cleared = True
 
             blocked_reasons: list[str] = []
             for adapter in targets:
@@ -1090,9 +1129,10 @@ class WorkerSupervisor:
                     has_bet_unknown=blockers["has_bet_unknown"],
                     auth_ok=adapter.auth_ok,
                     config_verified=self.config_verified,
-                    manual_resume_approved=bool(payload.get("manual_resume_approved", False)),
+                    manual_resume_approved=manual_ok,
                 )
-                for rt in adapter.tabs.values():
+                tabs_to_check = [adapter.tabs[game]] if (game and game in adapter.tabs) else list(adapter.tabs.values())
+                for rt in tabs_to_check:
                     try:
                         validate_resume(rt.fsm.state, ctx)
                     except StateTransitionError as exc:
@@ -1102,17 +1142,20 @@ class WorkerSupervisor:
                 return "REJECTED", {"reason": "; ".join(blocked_reasons)}
 
             for adapter in targets:
-                adapter.provider_halted_state = None
-                for rt in adapter.tabs.values():
+                tabs_to_resume = [adapter.tabs[game]] if (game and game in adapter.tabs) else list(adapter.tabs.values())
+                for rt in tabs_to_resume:
                     if rt.fsm.state != TabState.OBSERVING:
                         rt.fsm.resume(
                             ResumeContext(
                                 auth_ok=adapter.auth_ok,
                                 config_verified=self.config_verified,
-                                manual_resume_approved=bool(payload.get("manual_resume_approved", False)),
+                                manual_resume_approved=manual_ok,
                             )
                         )
-            return "ACKED", {"resumed": True}
+                if not any(rt.fsm.state in (TabState.PAUSED, TabState.EMERGENCY_STOP) for rt in adapter.tabs.values()):
+                    adapter.provider_halted_state = None
+            await self.send_heartbeat_once()
+            return "ACKED", {"resumed": True, "emergency_stop_cleared": estop_cleared, "provider": pid or "all", "game": game or "all"}
 
         if ctype == "CONFIG_UPDATED":
             ok = await self.sync_remote_config()

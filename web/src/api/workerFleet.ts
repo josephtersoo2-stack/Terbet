@@ -52,6 +52,9 @@ export interface TabTelemetry {
   panel_ready: boolean;
   panel_status: string;
   panel_detail: string;
+  panel_config_version?: number | null;
+  balance_verified?: boolean;
+  auth_verified?: boolean;
   detected_currency: string;
   rounds_captured: number;
   last_round_id: string | null;

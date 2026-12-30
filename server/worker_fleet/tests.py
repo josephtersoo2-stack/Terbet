@@ -1228,3 +1228,36 @@ def test_dashboard_feeds_and_exports():
 
     # Invalid format rejected
     assert staff_client.get(export_url, {"export_format": "xml"}).status_code == 400
+
+
+@pytest.mark.django_db
+def test_dashboard_set_mode_persists_provider_policy_and_validates():
+    staff = get_user_model().objects.create_superuser("ops_mode", "m@example.com", "pw123456")
+    policy = WorkerFleetPolicy.objects.create(name="Mode Test Policy", config_version=1, is_active=True)
+    worker = WorkerInstance.objects.create(worker_id="terbet-mode-01", hostname="vps", git_commit="abc")
+    prov = WorkerProviderPolicy.objects.create(provider="bcgame", game_1="crash", game_2="", mode="OBSERVE_ONLY", enabled=True)
+    WorkerAccountState.objects.create(worker=worker, provider="bcgame", mode="OBSERVE_ONLY", tab1_game="crash", tab2_game="")
+
+    client = APIClient()
+    client.force_authenticate(user=staff)
+    cmd_url = reverse("worker-dashboard-commands")
+
+    # Invalid provider / mode rejected
+    assert client.post(cmd_url, {"worker_id": "terbet-mode-01", "command_type": "SET_MODE", "payload_json": {"provider": "bad", "mode": "PAPER"}}, format="json").status_code == 400
+    assert client.post(cmd_url, {"worker_id": "terbet-mode-01", "command_type": "SET_MODE", "payload_json": {"provider": "bcgame", "mode": "YOLO"}}, format="json").status_code == 400
+
+    # Valid SET_MODE persists mode, updates account row, bumps config_version, and logs audit entry
+    with patch("worker_fleet.views.publish_fleet_event"):
+        res = client.post(
+            cmd_url,
+            {"worker_id": "terbet-mode-01", "command_type": "SET_MODE", "payload_json": {"provider": "bcgame", "mode": "PAPER"}},
+            format="json",
+        )
+    assert res.status_code == 201
+    prov.refresh_from_db()
+    policy.refresh_from_db()
+    assert prov.mode == "PAPER"
+    assert policy.config_version == 2
+    assert WorkerAccountState.objects.get(worker=worker, provider="bcgame").mode == "PAPER"
+    assert WorkerPolicyAuditLog.objects.filter(policy=policy, config_version=2, changed_by="ops_mode").count() == 1
+
