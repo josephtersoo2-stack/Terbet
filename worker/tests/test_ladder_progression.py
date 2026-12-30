@@ -464,7 +464,6 @@ async def test_separate_entry_trigger_and_auto_cashout_odds(tmp_path: Path) -> N
         )
         sup.risk_manager.update_config(custom_eff)
         bc, _, _ = _attach_adapters(sup)
-        bc.effective_config = custom_eff
         rt = bc.tabs["crash"]
 
         # 1.80 and 1.70 are BOTH < 2.00 (entry trigger), even though > 1.50 (auto cashout)
