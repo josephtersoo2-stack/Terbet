@@ -159,6 +159,12 @@ async def is_toggle_active(locator: Any) -> bool:
     if aria_pressed == "false":
         return False
 
+    aria_selected = (await locator.get_attribute("aria-selected") or "").strip().lower()
+    if aria_selected == "true":
+        return True
+    if aria_selected == "false":
+        return False
+
     data_state = (await locator.get_attribute("data-state") or "").strip().lower()
     if data_state in ("on", "checked", "active", "enabled", "true"):
         return True
