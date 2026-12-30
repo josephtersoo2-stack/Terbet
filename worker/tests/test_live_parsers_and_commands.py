@@ -62,6 +62,7 @@ def test_parse_football_super_hero_real_text_and_gzip_frames():
     assert settled is not None
     assert settled.phase == "SETTLED"
     assert settled.round_id == "5776744"
+    assert settled.next_round_id == "5776745"
     assert settled.crash_multiplier == Decimal("1.00")
 
     gz_settled = gzip.compress(b"12|5776748|1.35")
@@ -69,6 +70,7 @@ def test_parse_football_super_hero_real_text_and_gzip_frames():
     assert ev_gz is not None
     assert ev_gz.phase == "SETTLED"
     assert ev_gz.round_id == "5776748"
+    assert ev_gz.next_round_id == "5776749"
     assert ev_gz.crash_multiplier == Decimal("1.35")
 
     opening = parse_football_super_hero_frame("1|5776749|5000|5000")

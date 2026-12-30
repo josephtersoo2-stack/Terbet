@@ -154,8 +154,8 @@ def test_calibration_markers_and_redaction():
     assert SuperHeroDriver().calibration_status == CALIBRATE_ON_CONTABO
     assert BestAviatorDriver().calibration_status == CALIBRATE_ON_CONTABO
     assert BcGameCrashDriver().calibration_status == "VERIFIED_ON_CONTABO_2026_12_30"
-    assert make_ilotbet_aviator_driver().calibration_status == CALIBRATE_ON_CONTABO
-    assert make_football_aviator_driver().calibration_status == CALIBRATE_ON_CONTABO
+    assert make_ilotbet_aviator_driver().calibration_status == "VERIFIED_ON_CONTABO_FOOTBALL_2026_12_30"
+    assert make_football_aviator_driver().calibration_status == "VERIFIED_ON_CONTABO_FOOTBALL_2026_12_30"
 
     redacted = redact_url(
         "https://games.example/launch?casinoGameId=2382&gameCode=ilotbet_bestaviator&content=supersecretpayload&token=abc123"

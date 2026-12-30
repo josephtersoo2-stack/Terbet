@@ -251,20 +251,24 @@ def parse_football_super_hero_frame(payload: str | bytes) -> DecodedRoundEvent |
             round_id = parts[1].strip()
             mult = parse_crash_multiplier(parts[2].strip())
             if round_id and mult is not None:
+                nxt_id = str(int(round_id) + 1) if round_id.isdigit() else None
                 return DecodedRoundEvent(
                     round_id=round_id,
                     crash_multiplier=mult,
                     phase="SETTLED",
+                    next_round_id=nxt_id,
                     raw={"sh_code": "4"},
                 )
         elif code == "12" and len(parts) >= 3:
             round_id = parts[1].strip()
             mult = parse_crash_multiplier(parts[2].strip())
             if round_id and mult is not None:
+                nxt_id = str(int(round_id) + 1) if round_id.isdigit() else None
                 return DecodedRoundEvent(
                     round_id=round_id,
                     crash_multiplier=mult,
                     phase="SETTLED",
+                    next_round_id=nxt_id,
                     raw={"sh_code": "12"},
                 )
         elif code == "1" and len(parts) >= 2:
