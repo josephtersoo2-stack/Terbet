@@ -690,6 +690,30 @@ class BaseProviderAdapter:
             await self.on_event(settle_event[0], settle_event[1])
         if trigger_event is not None and self.on_event is not None:
             await self.on_event(trigger_event[0], trigger_event[1])
+        if (
+            trigger_event is not None
+            and self.mode == ProviderMode.LIVE
+            and rt.page is not None
+            and rt.spec.driver is not None
+            and getattr(rt.spec.driver, "prestage_on_trigger", False)
+        ):
+            async with rt.lock:
+                try:
+                    target = await rt.spec.driver.open_game(rt.page)
+                    await rt.spec.driver.prepare_and_verify_bet(
+                        target,
+                        self.effective_config.base_stake,
+                        self.effective_config.auto_cashout_multiplier,
+                    )
+                    logger.info(
+                        "PRESTAGED LIVE BET on %s/%s during inter-round gap: stake=%s auto_cashout=%sx",
+                        self.provider_id,
+                        game,
+                        self.effective_config.base_stake,
+                        self.effective_config.auto_cashout_multiplier,
+                    )
+                except Exception as exc:
+                    logger.warning("Pre-stage skipped on %s/%s: %s", self.provider_id, game, exc)
 
     async def resolve_pending_triggers_for_round(self, round_id: str) -> Trigger | None:
         """Atomically arbitrate simultaneous triggers on the same provider & round."""
@@ -1013,22 +1037,31 @@ class BaseProviderAdapter:
         if page is None:
             raise RuntimeError(f"No browser page attached for {spec.provider}/{spec.game}")
         if spec.driver is not None:
+            t0 = asyncio.get_running_loop().time()
             frame_or_page = await spec.driver.open_game(page)
             snap = await spec.driver.prepare_and_verify_bet(
                 frame_or_page,
                 stake_ngn,
                 self.effective_config.auto_cashout_multiplier,
             )
+            prep_ms = int((asyncio.get_running_loop().time() - t0) * 1000)
             logger.info(
-                "LIVE BET VERIFIED on %s/%s: stake=%s auto_cashout=%sx btn=%r — clicking Bet",
+                "LIVE BET VERIFIED on %s/%s in %dms: stake=%s auto_cashout=%sx btn=%r — clicking Bet",
                 spec.provider,
                 spec.game,
+                prep_ms,
                 snap.stake_ngn,
                 snap.auto_cashout,
                 snap.button_label,
             )
             await spec.driver.click_bet(frame_or_page)
-            logger.info("LIVE BET CLICKED on %s/%s: stake=%s", spec.provider, spec.game, snap.stake_ngn)
+            logger.info("LIVE BET CLICKED on %s/%s: stake=%s (prep=%dms)", spec.provider, spec.game, snap.stake_ngn, prep_ms)
+            try:
+                await asyncio.sleep(0.5)
+                post_bal = await spec.driver.read_balance(frame_or_page)
+                logger.info("LIVE BET POST-CLICK BAL on %s/%s: bal=%s", spec.provider, spec.game, post_bal)
+            except Exception:
+                pass
             return
         stake_el = page.locator(spec.stake_input_selector)
         await stake_el.fill(str(stake_ngn))
