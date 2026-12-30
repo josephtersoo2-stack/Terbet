@@ -847,21 +847,75 @@ export function VpsFleetSettingsPanel() {
 
       {/* 4. Entry & Cold-Wave Rules */}
       <CollapsibleSection
-        title="4. Entry & Cold-Wave Rules"
-        subtitle="Round-bound trigger thresholds, auto-snapshot step, and Step-3 cold-wave guard"
+        title="4. Entry Odds, Auto Cash Out & Cold-Wave"
+        subtitle="Entry crash odds (<), Auto Cash Out target, consecutive trigger count, and cold-wave pause"
         open={openSections.coldWave}
         onToggle={() => toggle('coldWave')}
         hasError={hasSectionError(SECTION_FIELDS.coldWave)}
       >
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          <FieldInput label="Trigger Threshold Multiplier (x)" value={draft.trigger_threshold_multiplier} onChange={(v) => setStr('trigger_threshold_multiplier', v)} error={fieldErrors.trigger_threshold_multiplier} />
-          <FieldInput label="Trigger Consecutive Rounds" type="number" value={draft.trigger_consecutive_rounds} onChange={(v) => setInt('trigger_consecutive_rounds', v)} error={fieldErrors.trigger_consecutive_rounds} />
-          <FieldInput label="Auto-Snapshot Step Threshold" type="number" value={draft.snapshot_auto_step_threshold} onChange={(v) => setInt('snapshot_auto_step_threshold', v)} error={fieldErrors.snapshot_auto_step_threshold} />
-          <FieldInput label="Cold-Wave Trigger Step" type="number" value={draft.cold_wave_trigger_step} onChange={(v) => setInt('cold_wave_trigger_step', v)} error={fieldErrors.cold_wave_trigger_step} />
-          <FieldInput label="Observation Window (rounds)" type="number" value={draft.cold_wave_observation_window} onChange={(v) => setInt('cold_wave_observation_window', v)} error={fieldErrors.cold_wave_observation_window} />
-          <FieldInput label="Cold Threshold (x)" value={draft.cold_wave_threshold} onChange={(v) => setStr('cold_wave_threshold', v)} error={fieldErrors.cold_wave_threshold} />
-          <FieldInput label="Min Cold Rounds in Window" type="number" value={draft.cold_wave_min_cold_count} onChange={(v) => setInt('cold_wave_min_cold_count', v)} error={fieldErrors.cold_wave_min_cold_count} />
-          <FieldInput label="Pause Duration (sec)" type="number" value={draft.cold_wave_pause_sec} onChange={(v) => setInt('cold_wave_pause_sec', v)} error={fieldErrors.cold_wave_pause_sec} />
+          <FieldInput
+            label="Entry Odds (< x) & Auto Cash Out (x)"
+            hint="Triggers after consecutive crashes below this odd and sets Auto Cash Out to the same value (e.g. 1.50 = enter < 1.50x, cash out at 1.50x)."
+            value={draft.trigger_threshold_multiplier}
+            onChange={(v) => setStr('trigger_threshold_multiplier', v)}
+            error={fieldErrors.trigger_threshold_multiplier}
+          />
+          <FieldInput
+            label="Consecutive Low Rounds to Enter"
+            hint="Rounds in a row that must crash below Entry Odds before placing Step 1."
+            type="number"
+            value={draft.trigger_consecutive_rounds}
+            onChange={(v) => setInt('trigger_consecutive_rounds', v)}
+            error={fieldErrors.trigger_consecutive_rounds}
+          />
+          <FieldInput
+            label="Auto-Screenshot From Step"
+            hint="Automatically capture a diagnostic screenshot at this step or higher."
+            type="number"
+            value={draft.snapshot_auto_step_threshold}
+            onChange={(v) => setInt('snapshot_auto_step_threshold', v)}
+            error={fieldErrors.snapshot_auto_step_threshold}
+          />
+          <FieldInput
+            label="Cold-Wave Check From Step"
+            hint="Martingale step where the cold-wave pause guard activates."
+            type="number"
+            value={draft.cold_wave_trigger_step}
+            onChange={(v) => setInt('cold_wave_trigger_step', v)}
+            error={fieldErrors.cold_wave_trigger_step}
+          />
+          <FieldInput
+            label="Cold-Wave Lookback (rounds)"
+            hint="How many recent rounds are checked for a cold streak."
+            type="number"
+            value={draft.cold_wave_observation_window}
+            onChange={(v) => setInt('cold_wave_observation_window', v)}
+            error={fieldErrors.cold_wave_observation_window}
+          />
+          <FieldInput
+            label="Cold Round Odds (< x)"
+            hint="Rounds crashing below this odd count as cold rounds."
+            value={draft.cold_wave_threshold}
+            onChange={(v) => setStr('cold_wave_threshold', v)}
+            error={fieldErrors.cold_wave_threshold}
+          />
+          <FieldInput
+            label="Cold Rounds Needed to Pause"
+            hint="Minimum cold rounds inside the lookback window to trigger a pause."
+            type="number"
+            value={draft.cold_wave_min_cold_count}
+            onChange={(v) => setInt('cold_wave_min_cold_count', v)}
+            error={fieldErrors.cold_wave_min_cold_count}
+          />
+          <FieldInput
+            label="Cold-Wave Pause Duration (sec)"
+            hint="Pause duration before resuming (when manual resume is off)."
+            type="number"
+            value={draft.cold_wave_pause_sec}
+            onChange={(v) => setInt('cold_wave_pause_sec', v)}
+            error={fieldErrors.cold_wave_pause_sec}
+          />
         </div>
         <div className="mt-3 grid gap-2 sm:grid-cols-3">
           <ToggleField
