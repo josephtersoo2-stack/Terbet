@@ -168,6 +168,9 @@ class ProviderRuntimeTab:
     panel_ready: bool = False
     panel_status: str = "STOPPED"
     panel_detail: str = ""
+    panel_config_version: int | None = None
+    balance_verified: bool = False
+    auth_verified: bool = False
     detected_currency: str = ""
     rounds_captured: int = 0
     last_feed_at: str | None = None
@@ -345,6 +348,7 @@ class BaseProviderAdapter:
                 if parsed_bal >= Decimal("0"):
                     self.balance_ngn = parsed_bal
                     rt.detected_currency = "NGN"
+                    rt.balance_verified = True
         except Exception:
             pass
 
@@ -356,12 +360,17 @@ class BaseProviderAdapter:
                 auth_hit = None
             if auth_hit:
                 self.auth_ok = False
+                rt.auth_verified = False
                 rt.panel_ready = False
+                rt.panel_config_version = None
                 rt.panel_status = "AUTH_REQUIRED"
                 rt.panel_detail = f"Auth/CAPTCHA visible: {auth_hit}"
                 return self.get_tab_telemetry(game)
+            self.auth_ok = True
+            rt.auth_verified = True
 
         # 4. Run GamePanelDriver non-destructive panel setup (toggles/tabs only, zero bets)
+        active_cfg_version = self.risk_manager.effective_config.config_version
         driver = rt.spec.driver
         if driver is not None:
             try:
@@ -371,20 +380,24 @@ class BaseProviderAdapter:
                     bal = await driver.read_balance(target)
                     self.balance_ngn = bal
                     rt.detected_currency = "NGN"
+                    rt.balance_verified = True
                 except Exception:
                     pass
                 rt.panel_ready = True
+                rt.panel_config_version = active_cfg_version
                 rt.panel_status = "READY"
-                rt.panel_detail = "Panel toggles, mode tabs, and NGN verified."
+                rt.panel_detail = f"Verified against policy v{active_cfg_version} (tabs, toggles & NGN OK)."
             except Exception as exc:
                 msg = str(exc).strip()[:180]
                 ws_live = bool(rt.sniffer and rt.sniffer.status.ws_frame_count > 0)
                 rt.panel_ready = False
+                rt.panel_config_version = None
                 rt.panel_status = "FEED_ONLY" if ws_live else "NEEDS_CALIBRATION"
                 rt.panel_detail = f"Odds streaming active; panel needs calibration: {msg}" if ws_live else msg
         else:
             ws_live = bool(rt.sniffer and rt.sniffer.status.ws_frame_count > 0)
             rt.panel_ready = ws_live
+            rt.panel_config_version = active_cfg_version if ws_live else None
             rt.panel_status = "READY" if ws_live else "WAITING_WS"
             rt.panel_detail = "Streaming live feed." if ws_live else "Waiting for WebSocket frames."
 
@@ -422,6 +435,9 @@ class BaseProviderAdapter:
             "panel_ready": rt.panel_ready,
             "panel_status": rt.panel_status,
             "panel_detail": rt.panel_detail,
+            "panel_config_version": rt.panel_config_version,
+            "balance_verified": rt.balance_verified,
+            "auth_verified": rt.auth_verified,
             "detected_currency": rt.detected_currency,
             "rounds_captured": rt.rounds_captured,
             "last_round_id": self.last_round_id_by_game.get(game) or None,
