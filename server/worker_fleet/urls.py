@@ -11,6 +11,8 @@ from worker_fleet.views import (
     DashboardWorkerFeedsExportView,
     DashboardWorkerFeedsView,
     DashboardWorkerOverviewView,
+    DashboardWorkerStreaksExportView,
+    DashboardWorkerStreaksView,
     WorkerCommandAckView,
     WorkerConfigView,
     WorkerHealthView,
@@ -64,6 +66,8 @@ urlpatterns = [
     path("dashboard/commands/", DashboardWorkerCommandView.as_view(), name="worker-dashboard-commands"),
     path("dashboard/feeds/", DashboardWorkerFeedsView.as_view(), name="worker-dashboard-feeds"),
     path("dashboard/feeds/export/", DashboardWorkerFeedsExportView.as_view(), name="worker-dashboard-feeds-export"),
+    path("dashboard/streaks/", DashboardWorkerStreaksView.as_view(), name="worker-dashboard-streaks"),
+    path("dashboard/streaks/export/", DashboardWorkerStreaksExportView.as_view(), name="worker-dashboard-streaks-export"),
     path(
         "dashboard/snapshots/<int:snapshot_id>/image/",
         WorkerSnapshotImageView.as_view(),

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
+  BarChart3,
   Camera,
   CheckCircle2,
   ChevronDown,
@@ -35,6 +36,7 @@ import {
   type WorkerSnapshotMeta,
 } from '../api/workerFleet';
 import { OddsFeedsPanel } from '../components/OddsFeedsPanel';
+import { OddsStreaksPanel } from '../components/OddsStreaksPanel';
 import { ProviderLoginModal } from '../components/ProviderLoginModal';
 import { VpsFleetSettingsPanel } from '../components/VpsFleetSettingsPanel';
 import { useAblyWorkerFleet } from '../hooks/useAblyWorkerFleet';
@@ -131,7 +133,7 @@ function SnapshotThumb({
 
 export function VpsFleetPage() {
   const queryClient = useQueryClient();
-  const [activeTab, setActiveTab] = useState<'monitor' | 'feeds' | 'settings'>('monitor');
+  const [activeTab, setActiveTab] = useState<'monitor' | 'feeds' | 'streaks' | 'settings'>('monitor');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [preview, setPreview] = useState<{ meta: WorkerSnapshotMeta; url: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -366,6 +368,18 @@ export function VpsFleetPage() {
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('streaks')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition ${
+              activeTab === 'streaks'
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                : 'text-slate-400 hover:text-white border border-transparent'
+            }`}
+          >
+            <BarChart3 className="h-3.5 w-3.5" />
+            Odds Streaks
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('settings')}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition ${
               activeTab === 'settings'
@@ -383,6 +397,8 @@ export function VpsFleetPage() {
         <VpsFleetSettingsPanel />
       ) : activeTab === 'feeds' ? (
         <OddsFeedsPanel />
+      ) : activeTab === 'streaks' ? (
+        <OddsStreaksPanel />
       ) : (
         <>
           {!isLoading && !policy && (
