@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import logging
+import os
+import random
 from typing import Any
 import uuid
 
@@ -209,6 +211,8 @@ class BaseProviderAdapter:
         on_event: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
         on_multiplier_tick: Callable[[str, str, str, Decimal, TabState, Decimal], Awaitable[None]] | None = None,
         on_auto_snapshot: Callable[[str, str, str], Awaitable[None]] | None = None,
+        min_bet_click_delay_sec: float | None = None,
+        max_bet_click_delay_sec: float | None = None,
     ) -> None:
         if not tabs:
             raise ValueError("Provider adapter requires at least 1 tab spec")
@@ -229,6 +233,14 @@ class BaseProviderAdapter:
         self.on_event = on_event
         self.on_multiplier_tick = on_multiplier_tick
         self.on_auto_snapshot = on_auto_snapshot
+        env_min = float(os.environ.get("TERBET_MIN_BET_CLICK_DELAY_SEC", "1.0"))
+        env_max = float(os.environ.get("TERBET_MAX_BET_CLICK_DELAY_SEC", "2.0"))
+        low = env_min if min_bet_click_delay_sec is None else float(min_bet_click_delay_sec)
+        high = env_max if max_bet_click_delay_sec is None else float(max_bet_click_delay_sec)
+        if low < 0.0 or high < low:
+            raise ValueError(f"Invalid bet click delay range [{low}, {high}]")
+        self.min_bet_click_delay_sec = low
+        self.max_bet_click_delay_sec = high
         self.auth_ok = True
         self.provider_halted_state: TabState | None = None
         self.last_multiplier_by_game: dict[str, Decimal | None] = {t.game: None for t in tabs}
@@ -1044,18 +1056,34 @@ class BaseProviderAdapter:
                 stake_ngn,
                 self.effective_config.auto_cashout_multiplier,
             )
-            prep_ms = int((asyncio.get_running_loop().time() - t0) * 1000)
+            prep_sec = asyncio.get_running_loop().time() - t0
+            prep_ms = int(prep_sec * 1000)
+            target_delay_sec = random.uniform(self.min_bet_click_delay_sec, self.max_bet_click_delay_sec)
+            jitter_sec = max(0.0, target_delay_sec - prep_sec)
+            jitter_ms = int(jitter_sec * 1000)
             logger.info(
-                "LIVE BET VERIFIED on %s/%s in %dms: stake=%s auto_cashout=%sx btn=%r — clicking Bet",
+                "LIVE BET VERIFIED on %s/%s in %dms (jitter=%dms): stake=%s auto_cashout=%sx btn=%r — clicking Bet",
                 spec.provider,
                 spec.game,
                 prep_ms,
+                jitter_ms,
                 snap.stake_ngn,
                 snap.auto_cashout,
                 snap.button_label,
             )
+            if jitter_sec > 0.0:
+                await asyncio.sleep(jitter_sec)
             await spec.driver.click_bet(frame_or_page)
-            logger.info("LIVE BET CLICKED on %s/%s: stake=%s (prep=%dms)", spec.provider, spec.game, snap.stake_ngn, prep_ms)
+            total_ms = int((asyncio.get_running_loop().time() - t0) * 1000)
+            logger.info(
+                "LIVE BET CLICKED on %s/%s: stake=%s (prep=%dms, jitter=%dms, total=%dms)",
+                spec.provider,
+                spec.game,
+                snap.stake_ngn,
+                prep_ms,
+                jitter_ms,
+                total_ms,
+            )
             try:
                 await asyncio.sleep(0.5)
                 post_bal = await spec.driver.read_balance(frame_or_page)
