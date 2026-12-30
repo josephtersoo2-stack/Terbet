@@ -9,6 +9,7 @@ import {
   Cpu,
   Database,
   HardDrive,
+  Loader2,
   LogIn,
   OctagonAlert,
   PauseCircle,
@@ -144,13 +145,16 @@ export function VpsFleetPage() {
     ilotbet: { selected: false, game_1: 'best_aviator', game_2: 'aviator' },
   });
   const [selectionSeeded, setSelectionSeeded] = useState(false);
+  const [startingProviders, setStartingProviders] = useState<Record<string, number>>({});
 
   const { relayMode, presentWorkers, liveTicks, lastAck, clearLastAck } = useAblyWorkerFleet(true);
+
+  const hasStartingProviders = Object.keys(startingProviders).length > 0;
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['worker-dashboard-overview'],
     queryFn: fetchWorkerDashboardOverview,
-    refetchInterval: relayMode === 'connected' ? 15_000 : 4_000,
+    refetchInterval: hasStartingProviders ? 2_000 : relayMode === 'connected' ? 15_000 : 4_000,
   });
 
   useEffect(() => {
@@ -173,7 +177,20 @@ export function VpsFleetPage() {
       setToast(`Dispatched ${cmd.command_type} (${cmd.status}) to ${cmd.worker_id}`);
       void queryClient.invalidateQueries({ queryKey: ['worker-dashboard-overview'] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (variables.command_type === 'LAUNCH_BROWSERS') {
+        const list = (variables.payload_json?.providers as Array<{ provider?: string }> | undefined) ?? [];
+        const failedIds = new Set(list.map((item) => item.provider).filter(Boolean));
+        if (failedIds.size > 0) {
+          setStartingProviders((prev) => {
+            const next = { ...prev };
+            for (const pid of failedIds) {
+              if (pid) delete next[pid];
+            }
+            return next;
+          });
+        }
+      }
       setToast(err instanceof Error ? `Command failed: ${err.message}` : 'Command failed');
     },
   });
@@ -199,6 +216,18 @@ export function VpsFleetPage() {
   ) => {
     if (!workerId) return;
     if (confirmText && !window.confirm(confirmText)) return;
+    if (command_type === 'LAUNCH_BROWSERS') {
+      const list = (payload_json.providers as Array<{ provider?: string }> | undefined) ?? [];
+      const now = Date.now();
+      const targetIds = list.map((item) => item.provider).filter((p): p is string => Boolean(p));
+      if (targetIds.length > 0) {
+        setStartingProviders((prev) => {
+          const next = { ...prev };
+          for (const pid of targetIds) next[pid] = now;
+          return next;
+        });
+      }
+    }
     commandMutation.mutate({ worker_id: workerId, command_type, payload_json });
   };
 
@@ -228,6 +257,7 @@ export function VpsFleetPage() {
     const runningTabs = tels.filter((t) => t.browser_running);
     const anyRunning = runningTabs.length > 0;
     const allRunning = gameNames.length > 0 && runningTabs.length === gameNames.length;
+    const isStarting = Boolean(startingProviders[pid] && !allRunning);
     const readyTabs = runningTabs.filter(
       (t) =>
         t.panel_ready &&
@@ -250,9 +280,7 @@ export function VpsFleetPage() {
       acc && (acc.auth_ok === false || acc.state === 'AUTH_REQUIRED' || acc.state === 'LOGIN_REQUIRED')
     );
     const authVerified = anyRunning && !needsLogin && tels.some((t) => t.auth_verified === true || t.panel_ready);
-    const balanceVerified =
-      tels.some((t) => t.balance_verified === true || t.panel_ready) ||
-      Boolean(acc && acc.balance_ngn && acc.balance_ngn !== '50000.00');
+    const balanceVerified = tels.some((t) => t.balance_verified === true || t.panel_ready);
     const pausedTabs = runningTabs.filter((t) => t.state === 'PAUSED');
     const allPaused = anyRunning && pausedTabs.length === runningTabs.length;
     const effectiveMode: WorkerProviderMode =
@@ -267,6 +295,7 @@ export function VpsFleetPage() {
       runningTabs,
       anyRunning,
       allRunning,
+      isStarting,
       readyTabs,
       allPanelsVerified,
       needsReverify,
@@ -278,6 +307,49 @@ export function VpsFleetPage() {
       effectiveMode,
     };
   };
+
+  // Clear "Starting browser..." state once all tabs confirm browser_running, a launch fails, or after 90s safety timeout
+  useEffect(() => {
+    const entries = Object.entries(startingProviders);
+    if (entries.length === 0) return;
+    const now = Date.now();
+    const toClear: string[] = [];
+    for (const [pid, startedAt] of entries) {
+      const snap = getProviderSnapshot(pid);
+      if (snap.allRunning || now - startedAt > 90_000) {
+        toClear.push(pid);
+        continue;
+      }
+      // If a LAUNCH_BROWSERS command issued at/after startedAt was rejected/expired, clear immediately
+      const failedCmd = (data?.commands ?? []).find((c) => {
+        if (c.command_type !== 'LAUNCH_BROWSERS') return false;
+        if (c.status !== 'REJECTED' && c.status !== 'EXPIRED') return false;
+        const issuedMs = c.issued_at ? new Date(c.issued_at).getTime() : 0;
+        if (issuedMs + 5_000 < startedAt) return false;
+        return true;
+      });
+      if (failedCmd) {
+        toClear.push(pid);
+      }
+    }
+    if (toClear.length > 0) {
+      setStartingProviders((prev) => {
+        const next = { ...prev };
+        for (const pid of toClear) delete next[pid];
+        return next;
+      });
+    }
+  }, [data?.accounts, data?.commands, startingProviders]);
+
+  // Trigger immediate overview refresh whenever a LAUNCH_BROWSERS ACK lands
+  useEffect(() => {
+    if (lastAck?.command_type === 'LAUNCH_BROWSERS') {
+      void refetch();
+      if (lastAck.status !== 'ACKED') {
+        setStartingProviders({});
+      }
+    }
+  }, [lastAck, refetch]);
 
   const allProviderIds = policy?.providers.length
     ? policy.providers.map((p) => p.provider)
@@ -689,17 +761,19 @@ export function VpsFleetPage() {
           {(['bcgame', 'football', 'ilotbet'] as const).map((pid) => {
             const sel = selectedProviders[pid] ?? { selected: false, game_1: '', game_2: '' };
             const snap = getProviderSnapshot(pid);
-            const miniStatus = isEmergencyStopped && snap.anyRunning
-              ? { text: 'E-Stop', cls: 'border-red-500/50 bg-red-500/15 text-red-300' }
-              : snap.allPanelsVerified && !snap.allPaused
-                ? { text: 'Ready', cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' }
-                : snap.allPaused
-                  ? { text: 'Paused', cls: 'border-amber-500/40 bg-amber-500/15 text-amber-300' }
-                  : snap.needsLogin
-                    ? { text: 'Login Req', cls: 'border-amber-500/40 bg-amber-500/15 text-amber-300' }
-                    : snap.anyRunning
-                      ? { text: 'Running', cls: 'border-sky-500/40 bg-sky-500/15 text-sky-300' }
-                      : { text: 'Stopped', cls: 'border-slate-700 bg-slate-800/80 text-slate-400' };
+            const miniStatus = snap.isStarting
+              ? { text: 'Starting...', cls: 'border-sky-500/50 bg-sky-500/20 text-sky-200 animate-pulse' }
+              : isEmergencyStopped && snap.anyRunning
+                ? { text: 'E-Stop', cls: 'border-red-500/50 bg-red-500/15 text-red-300' }
+                : snap.allPanelsVerified && !snap.allPaused
+                  ? { text: 'Ready', cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' }
+                  : snap.allPaused
+                    ? { text: 'Paused', cls: 'border-amber-500/40 bg-amber-500/15 text-amber-300' }
+                    : snap.needsLogin
+                      ? { text: 'Login Req', cls: 'border-amber-500/40 bg-amber-500/15 text-amber-300' }
+                      : snap.anyRunning
+                        ? { text: 'Running', cls: 'border-sky-500/40 bg-sky-500/15 text-sky-300' }
+                        : { text: 'Stopped', cls: 'border-slate-700 bg-slate-800/80 text-slate-400' };
             return (
               <div
                 key={pid}
@@ -757,6 +831,15 @@ export function VpsFleetPage() {
               <Play className="h-3.5 w-3.5" />
               1. Select a Provider
             </button>
+          ) : selectedSnaps.some((s) => s.isStarting) ? (
+            <button
+              type="button"
+              disabled
+              className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/50 bg-sky-500/20 px-3.5 py-2 text-xs font-semibold text-sky-200 cursor-wait"
+            >
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              1. Starting browser...
+            </button>
           ) : selectedStopped.length === 0 ? (
             <span className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-300">
               <CheckCircle2 className="h-3.5 w-3.5" />
@@ -771,7 +854,7 @@ export function VpsFleetPage() {
             >
               <Play className="h-3.5 w-3.5" />
               {pendingCommandType === 'LAUNCH_BROWSERS'
-                ? 'Starting...'
+                ? 'Starting browser...'
                 : selectedRunning.length > 0
                   ? `1. Start ${selectedStopped.length} Stopped Browser${selectedStopped.length > 1 ? 's' : ''}`
                   : '1. Start Selected Browsers'}
@@ -967,8 +1050,18 @@ export function VpsFleetPage() {
                       </button>
                     )}
 
-                    {/* Stop / Stopped + Start */}
-                    {anyRunning ? (
+                    {/* Starting browser... / Stop / Stopped + Start */}
+                    {snap.isStarting ? (
+                      <button
+                        type="button"
+                        disabled
+                        title={`Starting ${providerId} browser — waiting for all tabs to report ready`}
+                        className="inline-flex items-center gap-1 rounded-lg border border-sky-500/50 bg-sky-500/20 px-2 py-1 text-[10px] font-semibold text-sky-200 cursor-wait"
+                      >
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        Starting browser...
+                      </button>
+                    ) : anyRunning ? (
                       <button
                         type="button"
                         disabled={!workerId || commandMutation.isPending}

@@ -136,6 +136,14 @@ def _build_streak_record(
         "date_wat": _wat_date(first_dt),
         "duration_sec": duration_sec,
         "multipliers": [str(m.quantize(MULT_QUANT, rounding=ROUND_HALF_UP)) for m in mults],
+        "round_entries": [
+            {
+                "round_id": r.round_id,
+                "multiplier": str(Decimal(str(r.crash_multiplier)).quantize(MULT_QUANT, rounding=ROUND_HALF_UP)),
+                "at": _format_wat(dt),
+            }
+            for r, dt, _ in cold_rows
+        ],
         "min_multiplier": str(min_mult),
         "avg_multiplier": str(avg_mult),
         "break_even_round_id": be_round_id,
@@ -295,6 +303,7 @@ def compute_streaks_analytics(
             else "0.00"
         )
         cur_streak_rec = game_streaks[-1] if (game_streaks and game_streaks[-1]["status"] == "ONGOING") else None
+        last_streak_rec = game_streaks[-1] if game_streaks else None
         last_row, last_dt, _ = items[-1]
 
         game_summaries.append(
@@ -314,6 +323,7 @@ def compute_streaks_analytics(
                 "avg_streak": avg_streak,
                 "current_streak": cur_streak_rec["length"] if cur_streak_rec else 0,
                 "current_streak_multipliers": cur_streak_rec["multipliers"] if cur_streak_rec else [],
+                "last_streak": last_streak_rec,
                 "over_max_steps_count": game_over_max,
                 "last_round_id": last_row.round_id,
                 "last_multiplier": str(Decimal(str(last_row.crash_multiplier)).quantize(MULT_QUANT, rounding=ROUND_HALF_UP)),
@@ -379,6 +389,33 @@ def compute_streaks_analytics(
     filtered_streaks.sort(key=lambda s: (s["end_at"] or "", s["start_round_id"]), reverse=True)
     capped_streaks = filtered_streaks[: max(1, min(limit, 500))]
 
+    # Chronological stream of individual < threshold odds ("how they came")
+    cold_events: list[dict[str, Any]] = []
+    for st in filtered_streaks:
+        run_len = int(st["length"])
+        entries = st.get("round_entries") or []
+        for idx_pos, entry in enumerate(entries, start=1):
+            at_iso = entry.get("at") or st["start_at"]
+            cold_events.append(
+                {
+                    "provider": st["provider"],
+                    "game": st["game"],
+                    "round_id": entry["round_id"],
+                    "multiplier": entry["multiplier"],
+                    "at": at_iso,
+                    "date_wat": at_iso[:10] if at_iso else st["date_wat"],
+                    "run_index": idx_pos,
+                    "run_length": run_len,
+                    "run_status": st["status"],
+                    "break_even_round_id": st["break_even_round_id"],
+                    "break_even_multiplier": st["break_even_multiplier"],
+                    "break_even_at": st["break_even_at"],
+                }
+            )
+    cold_events.sort(key=lambda e: (e["at"] or "", e["round_id"]), reverse=True)
+    matching_cold_events = len(cold_events)
+    capped_cold_events = cold_events[: max(1, min(limit, 500))]
+
     daily_rows: list[dict[str, Any]] = []
     for day_key in sorted(daily_buckets.keys(), reverse=True):
         db = daily_buckets[day_key]
@@ -421,10 +458,12 @@ def compute_streaks_analytics(
             "avg_streak": avg_streak_all,
             "over_max_steps_count": over_max_steps_all,
             "matching_streak_rows": len(filtered_streaks),
+            "matching_cold_events": matching_cold_events,
         },
         "game_summaries": game_summaries,
         "distribution": distribution_rows,
         "step_survival": step_survival,
         "daily_breakdown": daily_rows,
         "streaks": capped_streaks,
+        "cold_events": capped_cold_events,
     }

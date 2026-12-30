@@ -1390,9 +1390,17 @@ def test_dashboard_odds_streaks_gap_detection_breakeven_and_export():
     gs = body["game_summaries"][0]
     assert gs["current_streak"] == 1
     assert gs["current_streak_multipliers"] == ["1.12"]
+    assert gs["last_streak"]["status"] == "ONGOING"
+    assert gs["last_streak"]["multipliers"] == ["1.12"]
     assert body["streaks"][0]["status"] == "ONGOING"
     assert body["streaks"][1]["length"] == 2 and body["streaks"][1]["break_even_multiplier"] == "1.60"
     assert body["streaks"][2]["length"] == 3 and body["streaks"][2]["break_even_multiplier"] == "2.10"
+    assert [e["multiplier"] for e in body["streaks"][2]["round_entries"]] == ["1.10", "1.20", "1.40"]
+    assert [e["round_id"] for e in body["streaks"][2]["round_entries"]] == ["100", "101", "102"]
+    assert body["overview"]["matching_cold_events"] == 6
+    assert [e["round_id"] for e in body["cold_events"]] == ["113", "111", "110", "102", "101", "100"]
+    assert body["cold_events"][0]["run_index"] == 1 and body["cold_events"][0]["run_status"] == "ONGOING"
+    assert body["cold_events"][3]["run_index"] == 3 and body["cold_events"][3]["break_even_multiplier"] == "2.10"
 
     # CSV export
     csv_res = client.get(export_url, {"threshold": "1.50", "provider": "bcgame"})
